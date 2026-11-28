@@ -13,7 +13,7 @@ from narration_prompts import (
     COMPACT_OUTLINE, COMPLETE_NARRATION_POLICY, NARRATION_REPAIR_SYSTEM, NARRATION_SYSTEM, OUTLINE_RULES,
     edit_lengths, outline_omission_limit, user_prompt,
 )
-from workflow import spoken_characters
+from workflow import spoken_characters, strip_parenthetical
 
 
 NARRATOR_CONTEXT = (
@@ -732,8 +732,9 @@ class Editor:
             req_open_name = True if not style_rules else bool(style_rules['opening'].get('requireInstitutionInOpening', True))
             mention_once = True if not style_rules else bool(style_rules['opening'].get('institutionMentionOnce', True))
             if 0 in targets and req_open_name and (name := user['机构名称']):
+                spoken_name = strip_parenthetical(name).strip() or name
                 once_note = '，全文只说一次。' if mention_once else '。'
-                protected.append(f'第 1 段自然说出完整机构名称「{name}」{once_note}')
+                protected.append(f'第 1 段须直接说出机构口播名「{spoken_name}」（严禁带括号，也不要把括号内的地名插在机构名中间）{once_note}')
             if closing_hook:
                 if adapt_hook:
                     protected.append(f'最后一段基于数字人固定片尾钩子「{closing_hook}」，须严格保留人物称呼、数字、引流关键词与原意，并转为地道广东话（粤语）口语（禁括号）。')

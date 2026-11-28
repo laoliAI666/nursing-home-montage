@@ -15,7 +15,7 @@ from duration import DurationRevision, budget_issue, initial_budget, script_unit
 from narration_timing import MINUTE_TARGET
 from narration_editor import SIMILARITY_LIMIT, banned_word_warnings, narration_issues, paragraphs, similarity_issue
 from narration_prompts import COMPLETE_NARRATION_POLICY, outline_omission_limit, variations
-from workflow import spoken_characters
+from workflow import spoken_characters, strip_parenthetical
 
 
 NON_RECOVERABLE_HINTS = (
@@ -475,12 +475,13 @@ class Production:
                     if cta_re.search(parts[idx]):
                         notes.append(f'第 {idx + 1} 段正文不要包含结尾留言/咨询引导，咨询动作只留在最后一段。')
                         positions.add(idx)
+            spoken_inst = strip_parenthetical(context['institutionName']).strip() or context['institutionName']
             name = spoken_characters(context['institutionName'])
             if complete and name:
                 body_parts = parts[:-1] if bound_hook and len(parts) > 1 else parts
                 mentions = [index for index, part in enumerate(body_parts) if name in spoken_characters(part)]
                 if req_open_name and (not mentions or mentions[0] != 0):
-                    notes.append('开头需要自然说出机构名称（不含括号及括号内说明）。')
+                    notes.append(f'开头第 1 段须直接说出机构口播名「{spoken_inst}」（不要带括号，也不要把括号内的地名插在机构名中间）。')
                     positions.add(0)
                 if mention_once and sum(spoken_characters(part).count(name) for part in body_parts) > 1:
                     notes.append('机构名称只说一次，保留开头的介绍。')
@@ -551,8 +552,26 @@ class Production:
                     feedback = str(exc)
                     continue
             repairs = 4 if generation == 0 or complete else 0
+            prev_total = None
             for repair in range(repairs + 1):
                 notes, targets = issues_for(parts)
+                cur_total = sum(paragraph_sizes(parts))
+                if notes and prev_total is not None:
+                    if cur_total > budget['maxUnits'] and cur_total >= prev_total - 8:
+                        need_cut = cur_total - budget['maxUnits'] + 15
+                        omission = outline_omission_limit(task.get('narrationPolicy'), len(facts), rules)
+                        notes.append(
+                            f'注意：你上一轮几乎没有压缩字数（仅从 {prev_total} 字降到 {cur_total} 字），本次必须实质删减至少 {need_cut} 字！'
+                            '请直接删去宣传理念套话、修饰语与冗长并列清单（同类空间或服务只留 1–2 个代表项），'
+                            + (f'允许省去最多 {omission} 个次要提纲项，' if omission else '')
+                            + '务必把修改后的段落严格压到「替换段落字数.合计最多」以内。'
+                        )
+                    elif cur_total < budget['minUnits'] and cur_total <= prev_total + 8:
+                        need_add = budget['minUnits'] - cur_total + 12
+                        notes.append(
+                            f'注意：你上一轮几乎没有补充字数（仅从 {prev_total} 字变到 {cur_total} 字），本次必须实质补充至少 {need_add} 字有原文依据的具体服务或空间细节。'
+                        )
+                prev_total = cur_total
                 if not notes and draft_only:
                     log['textReadyUnits'] = sum(paragraph_sizes(parts))
                     self.write(receipt, log)
