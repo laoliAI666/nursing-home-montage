@@ -523,7 +523,10 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
         d=read(cached)
         if d.get('sha256')==sha(audio) and d.get('textSha256')==digest(text) and d.get('passed') and str(d.get('dialect') or '')==dialect:return d
     cache=Path.home()/cfg['alignment']['local_cache'];model_path=str(cache) if cache.exists() else cfg['alignment']['model']
-    model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=cfg['alignment']['threads'])
+    try:
+        model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=cfg['alignment']['threads'],local_files_only=True)
+    except Exception:
+        model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=cfg['alignment']['threads'])
     cc=OpenCC('t2s');expected=phonemes(text)
     def recognize(hint, hotwords=None):
         opts={'hotwords': hotwords} if hotwords else {}

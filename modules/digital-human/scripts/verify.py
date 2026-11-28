@@ -23,10 +23,18 @@ def compare_text(expected, recognized):
             "comparison": "Mandarin phonemes without tones; homophones allowed; ASR is not human listening."}
 
 
-def check_audio(path, text, settings, directory):
+def load_whisper_model(model_name, cpu_threads):
     from faster_whisper import WhisperModel
-    model = WhisperModel(settings["asr_model"], device="cpu", compute_type="int8",
-                         cpu_threads=settings["cpu_threads"])
+    try:
+        return WhisperModel(model_name, device="cpu", compute_type="int8",
+                            cpu_threads=cpu_threads, local_files_only=True)
+    except Exception:
+        return WhisperModel(model_name, device="cpu", compute_type="int8",
+                            cpu_threads=cpu_threads)
+
+
+def check_audio(path, text, settings, directory):
+    model = load_whisper_model(settings["asr_model"], settings["cpu_threads"])
     segments, info = model.transcribe(str(path), language=settings["language"], beam_size=5, vad_filter=True)
     segments = [{"start": s.start, "end": s.end, "text": s.text} for s in segments]
     recognized = "".join(s["text"] for s in segments)
