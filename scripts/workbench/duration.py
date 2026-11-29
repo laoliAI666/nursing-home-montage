@@ -86,7 +86,10 @@ def revised_plan(plan, edits):
         if not new and index != 1:
             raise ValueError('请保留第 1 个开场句。')
         sentence = deepcopy(rows[index - 1])
-        sentence['text'] = text.strip()
+        new_text = text.strip()
+        if sentence.get('text') != new_text:
+            sentence.pop('subtitleText', None)
+        sentence['text'] = new_text
         sentence.pop('captions', None)
         new.append(sentence)
         previous = index
@@ -231,6 +234,14 @@ class DurationRevision:
                     raise ValueError('按指定序号逐项改写，保留每一行。')
                 edits_by_index.update(updates)
                 plan = revised_plan(current,list(edits_by_index.values()))
+                if bound_dialect:
+                    from voice_dialects import adapts_closing_hook_for_dialect, uses_mandarin_subtitles_for_dialect
+                    if uses_mandarin_subtitles_for_dialect(bound_dialect):
+                        bound_hook = worker.closing_hook_for(self.task, worker.row['index'])
+                        worker.editor.populate_mandarin_subtitles(
+                            plan, bound_dialect,
+                            bound_hook=bound_hook if adapts_closing_hook_for_dialect(bound_dialect) else '',
+                        )
                 for i, edit in edits_by_index.items():
                     path = edit.get('path')
                     if isinstance(path, str) and path in media and 1 < i < len(rows):

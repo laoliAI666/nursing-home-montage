@@ -180,7 +180,7 @@ def _validate_plan_typography(plan, cfg):
         font_specs=[ui_font]
     inst=plan['institution']
     all_text=(
-        ''.join(strip_parenthetical(s['text']) for s in plan['sentences'])
+        ''.join(strip_parenthetical(s.get('subtitleText') or s['text']) for s in plan['sentences'])
         +''.join(''.join(c.get('lines',[])) for s in plan['sentences'] for c in s.get('captions',[]))
         +str(inst.get('name',''))+str(inst.get('displayName',''))+str(inst.get('headline',''))
         +''.join(lb for _,lb in labels)
@@ -266,7 +266,10 @@ def validate_plan(job):
             if i==0 and row['kind']!='video':raise ValueError('Opening shots must be real video')
             if kind=='cta' and row['kind']!='video':raise ValueError('Closing hook must continue real moving footage')
             if shot.get('sourceStart',0)<0 or shot.get('weight',1)<=0:raise ValueError('Invalid shot start or weight')
-        if s.get('captions') and ''.join(clean(c['text']) for c in s['captions'])!=clean(s['text']):raise ValueError('Captions must cover the complete original sentence')
+        if 'subtitleText' in s and s['subtitleText'] is not None:
+            if not isinstance(s['subtitleText'],str) or not clean(s['subtitleText']):raise ValueError('Subtitle text cannot be empty')
+        expected_caption_clean=clean(s['subtitleText']) if s.get('subtitleText') else clean(s['text'])
+        if s.get('captions') and ''.join(clean(c['text']) for c in s['captions'])!=expected_caption_clean:raise ValueError('Captions must cover the complete original sentence')
         for c in s.get('captions',[]):
             if clean(''.join(c['lines']))!=clean(c['text']) or not 1<=len(c['lines'])<=2:raise ValueError('Caption lines must preserve wording and use 1–2 lines')
     _validate_plan_typography(plan,cfg)

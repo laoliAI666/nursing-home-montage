@@ -23,7 +23,10 @@ def audit(job):
         if any('约'+n in ''.join(quotes) for n in numbers) and not any(w in text for w in ('约','大约','左右')):warnings.append(location+'：原文数值为约数，请保留确定程度。')
         items.append({'location':location,'text':text,'factIds':ids,'quotations':quotes})
     for i,s in enumerate(plan.get('sentences',[])):
-        if s.get('kind','fact')=='fact':add(f'sentences[{i}]',s['text'],s.get('factIds',[]))
+        if s.get('kind','fact')=='fact':
+            add(f'sentences[{i}]',s['text'],s.get('factIds',[]))
+            if isinstance(s.get('subtitleText'),str) and s['subtitleText'].strip() and s['subtitleText'].strip()!=s['text'].strip():
+                add(f'sentences[{i}].subtitleText',s['subtitleText'],s.get('factIds',[]))
     cover=plan.get('cover',{})
     for i,label in enumerate(cover.get('labels',[])):add(f'cover.labels[{i}]',label['text'],label.get('factIds',[]))
     publication=plan.get('publication',{})

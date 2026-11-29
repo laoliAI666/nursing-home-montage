@@ -112,6 +112,16 @@ def _map_dialect_characters(raw_chars, expected, raw_text, clean, phonemes):
     return mapped
 
 
+def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes, *, group_offset=0):
+    """Map spoken character timings to a parallel standard-Mandarin display subtitle sentence."""
+    mapped = _map_dialect_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes)
+    if group_offset:
+        for item in mapped:
+            if item.get('numberGroup') is not None:
+                item['numberGroup'] = item['numberGroup'] + group_offset
+    return mapped
+
+
 def character_map(data, text, clean, phonemes):
     words=[w for row in data['segments'] for w in row.get('words',[])]
     groups=[];i=0

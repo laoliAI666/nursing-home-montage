@@ -64,6 +64,53 @@ _MANDARIN_HOOK_MARKERS = re.compile(
     r'我是|我们|这里|这儿|这家|这个|这段|给你|和你|我的|没有|看完|看看|想要|怎么|什么|为什么|哪里|在评论区|评论区里|喜欢的话|的(?=[，。！？!?,.\s]|$)'
 )
 
+_CANTONESE_SUBTITLE_MARKERS = re.compile(
+    r'佢哋|佢|喺|嘅|睇下|睇|冇|畀|咗|啲|唔系|唔使|唔|呢度|呢间|呢个|同埋|仲有'
+)
+
+
+def uses_mandarin_subtitles_for_dialect(dialect):
+    """Return True when spoken TTS uses dialect vernacular while on-screen subtitles stay standard Mandarin."""
+    return normalize_dialect(dialect) == 'yue'
+
+
+def mandarin_subtitle_issue(subtitle_text, spoken_text, dialect):
+    """Validate standard Mandarin display subtitle against the spoken dialect sentence."""
+    if not uses_mandarin_subtitles_for_dialect(dialect):
+        return ''
+    sub = str(subtitle_text or '').strip()
+    spoken = str(spoken_text or '').strip()
+    if not sub:
+        return '标准普通话字幕不能为空。'
+    if re.search(r'[（()）]', sub):
+        return '标准普通话字幕禁止包含括号。'
+    expected_nums = re.findall(r'\d+(?:\.\d+)?', spoken)
+    missing_nums = [num for num in dict.fromkeys(expected_nums) if num not in sub]
+    if missing_nums:
+        return f'标准普通话字幕遗漏了原口播中的数字（{"、".join(missing_nums)}）。'
+    found = _CANTONESE_SUBTITLE_MARKERS.findall(sub)
+    if found:
+        return f'标准普通话字幕仍残留粤语口语词（{"、".join(dict.fromkeys(found))}），请转为标准普通话。'
+    return ''
+
+
+def vision_review_dialect_guidance(dialect):
+    """Return extra vision-review instructions so dialect terms or Mandarin-subtitle pairing are not misflagged."""
+    code = normalize_dialect(dialect)
+    if not code:
+        return ''
+    if code == 'yue':
+        return (
+            '【方言说明】本条为广东话（粤语）配音视频，画面字幕默认采用标准普通话原稿以便全国观众阅读；'
+            '若封面或画面个别位置出现常见粤语口语词（如「睇/睇下/佢哋/喺/嘅/同/冇/畀/呢度」），属于正常方言表达，'
+            '切勿将其误判为错别字、乱码或语言混用错误。请重点核查文字是否裁切、遮挡、黑屏、错人或明显事实错误。'
+        )
+    label = dialect_label(code, short=True)
+    return (
+        f'【方言说明】本条为{label}配音视频，字幕采用标准中文以便观众阅读，若画面个别用语含合规方言表达属于正常设计，'
+        '请重点核查文字是否裁切、遮挡、黑屏或错人。'
+    )
+
 
 def normalize_dialect(value):
     if value is None:

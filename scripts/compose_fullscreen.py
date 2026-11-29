@@ -5,11 +5,20 @@ from fontTools import subset
 from fontTools.ttLib import TTFont
 from caption_layout import Typography,reflow
 from platform_ui import select_profiles,lowest_box,audit
-from workflow import read,write,settings,clean,phonemes,sha,SKILL
+from workflow import read,write,settings,clean,phonemes,sha,strip_parenthetical,SKILL
 from alignment import character_map
 from composition import scaffold
 import project_config as pc
 import style_registry as sr
+
+
+def _rendered_subtitle_corpus(job):
+    plan_path = job / 'plan.json'
+    if plan_path.is_file():
+        sentences = read(plan_path).get('sentences') or []
+        if any(isinstance(s.get('subtitleText'), str) and s['subtitleText'].strip() for s in sentences):
+            return '\n'.join(strip_parenthetical(s.get('subtitleText') or s.get('text', '')) for s in sentences)
+    return (job / 'narration.txt').read_text(encoding='utf-8')
 
 
 def character_times(job):
@@ -463,7 +472,7 @@ def _compose_styled(job, cfg, template_id):
     )
     all_text = (
         ''.join(''.join(c['lines']) for c in cues)
-        + (job / 'narration.txt').read_text(encoding='utf-8')
+        + _rendered_subtitle_corpus(job)
         + json.dumps(inst, ensure_ascii=False)
         + ''.join(str(c[2]) for c in timeline['chapters'])
         + extra_ui_chars
@@ -606,7 +615,7 @@ def compose(job):
     write(job/'avatars.json',avatars)
     # Use the approved reference geometry while sharing the one current media scaffold.
     inst=read(job/'institution.json');timeline=read(job/'natural-timeline.json')
-    all_text=''.join(''.join(c['lines']) for c in cues)+(job/'narration.txt').read_text()+json.dumps(inst,ensure_ascii=False)+''.join(str(c[2]) for c in timeline['chapters'])
+    all_text=''.join(''.join(c['lines']) for c in cues)+_rendered_subtitle_corpus(job)+json.dumps(inst,ensure_ascii=False)+''.join(str(c[2]) for c in timeline['chapters'])
     font_styles=font_subset(job,'OrangeRounded',match['file'],match.get('index'),all_text)
     label_metrics=None
     roles=cfg['template'].get('overrides',{}).get('fonts',{})

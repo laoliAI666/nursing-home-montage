@@ -71,7 +71,7 @@ def find_font(cfg):
 def caption_parts(s, typography, protected, characters, cursor, *, focus_terms=()):
     if s.get('captions'):return s['captions']
     result=[]
-    display_text=strip_parenthetical(s['text'])
+    display_text=strip_parenthetical(s.get('subtitleText') or s['text'])
     clauses=re.split(r'[，,；;：:。！？!?]',display_text)
     merged=[]
     for clause in clauses:
@@ -193,13 +193,35 @@ def build(job):
     inst_parts=tuple(part for field in ('displayName','name') for part in re.split(r'[·•（）()\s]+',inst[field]) if part)
     protected={*CARE_TERMS,*inst_parts}
     brand_focus=tuple(p for p in inst_parts if len(p)>=2 and p not in ('老年公寓','养老院','养老机构'))
+    has_custom_subtitles=any(
+        isinstance(s.get('subtitleText'),str) and s['subtitleText'].strip() and clean(s['subtitleText'])!=clean(s['text'])
+        for s in plan['sentences']
+    )
+    if has_custom_subtitles:
+        from alignment import map_display_characters
+        display_chars=[];group_offset=0
+        for s,(first,last) in zip(plan['sentences'],ranges):
+            sent_spoken=chars[first:last]
+            sub_raw=strip_parenthetical(s.get('subtitleText') or s['text']).strip()
+            sub_clean=clean(sub_raw)
+            if sub_clean==clean(s['text']):
+                piece=[{**c,'numberGroup':(c['numberGroup']+group_offset) if c.get('numberGroup') is not None else None} for c in sent_spoken]
+            else:
+                piece=map_display_characters(sent_spoken,sub_clean,sub_raw,clean,phonemes,group_offset=group_offset)
+            max_ng=max((c['numberGroup'] for c in piece if c.get('numberGroup') is not None),default=group_offset-1)
+            group_offset=max(group_offset,max_ng+1)
+            display_chars.extend(piece)
+        display_canonical=''.join(c['c'] for c in display_chars)
+    else:
+        display_chars=chars
+        display_canonical=canonical
     cues=[];cursor=0
     for s in plan['sentences']:
-        for c in caption_parts(s,typography,protected,chars,cursor,focus_terms=brand_focus):
+        for c in caption_parts(s,typography,protected,display_chars,cursor,focus_terms=brand_focus):
             n=len(clean(c['text']))
-            if clean(c['text'])!=canonical[cursor:cursor+n]:raise ValueError('Caption draft dropped/changed words; edit the plan')
-            if not safe_boundary(chars,cursor) or not safe_boundary(chars,cursor+n):raise ValueError('字幕不能从数字内部切开；合并该数字所在字幕后重新 build，复用原配音。')
-            cues.append({**c,'focus':c.get('focus',''),'start':round(chars[cursor]['start']+offset,4),'speechEnd':round(chars[cursor+n-1]['end']+offset,4),'canonicalRange':[cursor,cursor+n]});cursor+=n
+            if clean(c['text'])!=display_canonical[cursor:cursor+n]:raise ValueError('Caption draft dropped/changed words; edit the plan')
+            if not safe_boundary(display_chars,cursor) or not safe_boundary(display_chars,cursor+n):raise ValueError('字幕不能从数字内部切开；合并该数字所在字幕后重新 build，复用原配音。')
+            cues.append({**c,'focus':c.get('focus',''),'start':round(display_chars[cursor]['start']+offset,4),'speechEnd':round(display_chars[cursor+n-1]['end']+offset,4),'canonicalRange':[cursor,cursor+n]});cursor+=n
     for i,c in enumerate(cues):
         next_start=cues[i+1]['start'] if i+1<len(cues) else total
         c['end']=round(min(c['speechEnd']+.2,next_start-.025),6) if i+1<len(cues) else total
@@ -207,7 +229,7 @@ def build(job):
         if c['duration']<=.2:raise ValueError('Caption has too little reading time; merge its wording with a neighbour')
     write(job/'captions.json',cues)
     write(job/'caption-source.json',cues)
-    write(job/'caption-characters.json',{'sourceAudioSha256':v['sha256'],'characters':[{**c,'start':c['start']+offset,'end':c['end']+offset} for c in chars]})
+    write(job/'caption-characters.json',{'sourceAudioSha256':v['sha256'],'characters':[{**c,'start':c['start']+offset,'end':c['end']+offset} for c in display_chars]})
     def stamp(t):
         ms=round(t*1000);h,ms=divmod(ms,3600000);m,ms=divmod(ms,60000);s,ms=divmod(ms,1000);return f'{h:02}:{m:02}:{s:02},{ms:03}'
     (job/'subtitles.srt').write_text('\n\n'.join(str(i+1)+'\n'+stamp(c['start'])+' --> '+stamp(c['end'])+'\n'+'\n'.join(c['lines']) for i,c in enumerate(cues))+'\n', encoding='utf-8')

@@ -749,6 +749,16 @@ class Production:
         if name == 'content':
             self.pipe.review(self.item, self.lease, name, self.editor.content_review(self.job, answer))
             return
+        runtime_dialect = str(self.read(self.job / 'runtime.json', {}).get('settings', {}).get('voice', {}).get('dialect') or '').strip()
+        if not runtime_dialect:
+            try:
+                runtime_dialect = self.voice_dialect_for(self.app.task(self.row['taskId']), self.row['index'])
+            except Exception:
+                runtime_dialect = ''
+        dialect_vision_note = ''
+        if runtime_dialect:
+            from voice_dialects import vision_review_dialect_guidance
+            dialect_vision_note = vision_review_dialect_guidance(runtime_dialect)
         if name == 'provider':
             frames = []
             for avatar in self.read(self.job / 'avatars.json'):
@@ -762,13 +772,14 @@ class Production:
             )
         elif name == 'layout':
             frames = sorted((self.job / 'qc-layout').glob('*.png'))
-            instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面是否与内容协调。'
+            instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面是否与内容协调。' + dialect_vision_note
         else:
             frames = self.read(self.job / 'verification.json')['renderedReviewFrames']
-            instructions = '核查所有实际成片帧，包括封面首帧、正文次帧、切镜与字幕差异。发现黑屏、错人、裁切或遮挡应拒绝。'
+            instructions = '核查所有实际成片帧，包括封面首帧、正文次帧、切镜与字幕差异。发现黑屏、错人、裁切或遮挡应拒绝。' + dialect_vision_note
+        review_ctx = {**answer, 'voiceDialect': runtime_dialect} if (runtime_dialect and isinstance(answer, dict)) else answer
         findings = []
         try:
-            evidence, note = self.editor.review_frames(self.job, frames, instructions, answer, findings=findings)
+            evidence, note = self.editor.review_frames(self.job, frames, instructions, review_ctx, findings=findings)
         except (OSError, ValueError) as exc:
             self.checkpoint()
             self.pipe.visual_advice(self.item, self.lease, name, findings,

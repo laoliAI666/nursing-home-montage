@@ -800,7 +800,7 @@ class Editor:
                    if target == MINUTE_TARGET and not (revised or prefs or task.get('requirements')) else '')
         if spoken is not None and task.get('narrationPolicy') == COMPLETE_NARRATION_POLICY:
             result = self.bind_narration(spoken, context, facts, evidence, prefs, feedback, candidate,
-                                         task.get('publicationOverride', {}))
+                                         task.get('publicationOverride', {}), dialect=bound_dialect)
         elif spoken is not None:
             result = self.ask(
                 '为已经写好的 paragraphs 配真实镜头、事实编号、封面和发布文案。'
@@ -927,6 +927,10 @@ class Editor:
             self.repair_shots(sentence, selected, fact_media, moving=i == 0 or sentence.get('kind') == 'cta',
                               avoid_paths=prev_paths)
         self.ensure_shot_variety_and_coverage(sentences, selected, fact_media)
+        if bound_dialect:
+            from voice_dialects import uses_mandarin_subtitles_for_dialect
+            if uses_mandarin_subtitles_for_dialect(bound_dialect):
+                self.populate_mandarin_subtitles(plan, bound_dialect, bound_hook=bound_hook if adapt_hook else '')
         if revised:
             text = ''.join(s['text'] for s in sentences)
             if ''.join(revised.split()) != ''.join(text.split()):
@@ -972,15 +976,78 @@ class Editor:
         return plan, {**angles, 'factCoverage': [f for f in used if f in expected], 'mode': 'topic' if authorization else 'comprehensive',
                       'topicAuthorization': authorization}
 
-    def bind_narration(self, spoken, context, facts, evidence, preference, feedback, candidate, publication):
+    def populate_mandarin_subtitles(self, plan, dialect, *, bound_hook=''):
+        """Ensure Cantonese-spoken plans carry verified standard-Mandarin display subtitles (TVB mode)."""
+        from voice_dialects import mandarin_subtitle_issue, uses_mandarin_subtitles_for_dialect
+        if not uses_mandarin_subtitles_for_dialect(dialect):
+            return
+        sentences = plan.get('sentences') or []
+        if not sentences:
+            return
+        # Bound Mandarin closing hook stays verbatim (stripped of parentheses) as the CTA subtitle.
+        if bound_hook and sentences[-1].get('kind') == 'cta':
+            sentences[-1]['subtitleText'] = strip_parenthetical(bound_hook).strip()
+        for s in sentences:
+            if isinstance(s.get('subtitleText'), str):
+                s['subtitleText'] = strip_parenthetical(s['subtitleText']).strip()
+        pending = [
+            i for i, s in enumerate(sentences)
+            if mandarin_subtitle_issue(s.get('subtitleText'), s.get('text'), dialect)
+        ]
+        if not pending:
+            return
+        feedback = ''
+        for _ in range(2):
+            items = [{'index': i + 1, 'spoken': sentences[i]['text']} for i in pending]
+            try:
+                resp = self.ask(
+                    '将以下广东话（粤语）口播逐句转为对应的标准普通话字幕，方便听不懂粤语的观众阅读。'
+                    '严格逐句 1 对 1 对应，保留原句顺序、全部机构正式名称、地名、服务专名与所有数字（一字不漏，绝不增删事实，禁止加括号）。'
+                    '仅将粤语口语词自然转为等义标准普通话（如：睇/睇下→看/看看、佢/佢哋→它/他们、喺→在、嘅→的、系/唔系→是/不是、同/同埋→和、呢度/呢间→这里/这家、冇→没有、畀→给、咗→了、啲→些、仲/仲有→还/还有、亦→也、唔使→不用）。'
+                    '返回 JSON {"subtitles":[{"index":1,"text":"标准普通话字幕"}]}，每个指定 index 返回一次。',
+                    {'sentences': items, 'feedback': feedback},
+                    max_tokens=2000,
+                )
+            except Exception:
+                return
+            rows = resp.get('subtitles') if isinstance(resp, dict) else None
+            if not isinstance(rows, list):
+                return
+            by_idx = {r['index'] - 1: str(r.get('text') or '').strip() for r in rows if isinstance(r, dict) and type(r.get('index')) is int}
+            still_bad = []
+            notes = []
+            for i in pending:
+                cand = strip_parenthetical(by_idx.get(i, '')).strip()
+                err = mandarin_subtitle_issue(cand, sentences[i]['text'], dialect)
+                if not err:
+                    sentences[i]['subtitleText'] = cand
+                else:
+                    still_bad.append(i)
+                    notes.append(f'第 {i + 1} 句：{err}')
+            if not still_bad:
+                return
+            pending = still_bad
+            feedback = '；'.join(notes)
+
+    def bind_narration(self, spoken, context, facts, evidence, preference, feedback, candidate, publication, *, dialect=''):
         segments = {str(i + 1): text for i, text in enumerate(spoken)}
         estimated_seconds = {str(i + 1): round(max(2.2, len(spoken_characters(text)) / 3.4), 1)
                              for i, text in enumerate(spoken)}
         media = {f'M{i + 1}': shot for i, shot in enumerate(context.get('media', []))}
+        from voice_dialects import uses_mandarin_subtitles_for_dialect
+        need_mandarin_subs = bool(dialect and uses_mandarin_subtitles_for_dialect(dialect))
+        sub_rule = (
+            '【港剧模式：粤语配音 + 标准普通话字幕】本条音频为广东话（粤语）口播，每个 segments 条目须额外提供 subtitleText 字段：'
+            '将该小节粤语口播自然转为等义标准普通话字幕（如 睇下→看看、佢哋→他们、喺→在、嘅→的、系→是、同/同埋→和、呢度/呢间→这里/这家、冇→没有、畀→给、咗→了、啲→些、仲→还、亦→也），'
+            '严格保留全部机构名、地名、服务专名和数字，禁止括号或增删事实；plan.cover.main_title 和 plan.publication 也使用标准普通话。'
+            if need_mandarin_subs else ''
+        )
         result = self.ask(
             '给已经定稿的口播小节选镜头、绑定原文、编写封面和发布文案。spokenSegments 的每个编号恰好返回一次，'
-            '用 segments 对象相同的数字键，禁止合并、拆分或改写台词。每条记录含 label、factIds、shots；'
+            '用 segments 对象相同的数字键，禁止合并、拆分或改写台词。每条记录含 label、factIds、shots'
+            + ('、subtitleText' if need_mandarin_subs else '') + '；'
             'label 为该小节的简短章节标签（2 至 10 个常用汉字，不含换行、括号或特殊符号）；'
+            + sub_rule +
             'factIds 根据实际台词匹配，核心事实优先用 f 编号，其他可用 e 编号。每个事实小节需有来源。'
             '首尾只选有运动的真实视频。画面直接呈现台词事实时在 match 填 direct，否则填 context 并在 description 说明仅作背景。'
             'shots 的 path 填 mediaById 里的 M 开头编号，另填原片起始秒 sourceStart、相对时长 weight 和 description。'
@@ -988,13 +1055,13 @@ class Editor:
             '第 1 小节（开头）配约 2 秒一个的快切运动实拍混剪（例如 6–8 秒开头配 3–4 个不同运动视频，吸引观众停留）；正文单镜头不超过 4 秒，长句配 2–4 个不同素材，避免单段视频长时间停留、循环播放或短闪切；'
             '相邻两个小节的首尾以及同一小节内部，禁止连续使用同一段素材（同一 M 编号），优先轮换本机构其他相关实拍。'
             'plan.institution 填 name、displayName、headline，后两项最多 12 字。'
-            'plan.cover 填不带分行标记的 main_title 字符串和恰好三个 labels，每项含 text、source 和视频提帧秒 time。'
+            'plan.cover 填不带分行标记（严禁使用 / 或换行符）的 main_title 字符串和恰好三个 labels，每项含 text、source 和视频提帧秒 time。'
             '每枚封面标签 text 严格控制在 2 至 5 个汉字内（如“院区环境”“居住空间”“活动空间”），超过 5 个汉字会放不下。'
             '封面 source 填能直接支持标签的 M 开头素材编号，不使用 f 或 e 开头的事实编号。'
             '按锁定稿实际开场确定封面标题，综合稿用综合标题或忠实的开场切入，不能用次要事实重新指定整条主题。'
             'plan.publication 填 title、description、五个不同的 topics，数字用 factIds 引用原文。'
             '三项策划角度填具体语义。综合稿的 topicAuthorization 必须为空字符串；用户明确要求专题时才填对应原话。'
-            '返回 {"segments":{"1":{"label":"小节","factIds":["f1"],"shots":[]}},'
+            '返回 {"segments":{"1":{"label":"小节",' + ('"subtitleText":"标准普通话字幕",' if need_mandarin_subs else '') + '"factIds":["f1"],"shots":[]}},'
             '"plan":{"institution":{},"cover":{},"publication":{}},"openingAngle":"","structure":"","coverAngle":"",'
             '"topicAuthorization":""}。\n' + self.rules('covers'),
             {**{key: value for key, value in context.items() if key != 'media'},
@@ -1026,8 +1093,11 @@ class Editor:
         if not isinstance(cover, dict):
             raise PlanError('封面需要主标题和三个素材标签。', candidate)
         title = cover.get('main_title')
-        if isinstance(title, dict) and isinstance(title.get('text'), str):
+        if isinstance(title, str):
+            cover['main_title'] = re.sub(r'(?<=[\u4e00-\u9fff])\s*/\s*(?=[\u4e00-\u9fff])', '', title).strip()
+        elif isinstance(title, dict) and isinstance(title.get('text'), str):
             # Keep the model's title text and let the existing layout place the lines.
+            title['text'] = re.sub(r'(?<=[\u4e00-\u9fff])\s*/\s*(?=[\u4e00-\u9fff])', '', title['text']).strip()
             title.pop('lines', None)
             words = title.get('highlights')
             if isinstance(words, list):
