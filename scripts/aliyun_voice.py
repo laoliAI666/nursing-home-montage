@@ -193,26 +193,60 @@ def split_tts_chunks(text, max_chars=48):
     return chunks
 
 
+def _trim_pcm_s16le(raw_bytes, sample_rate=24000, *, threshold=64, pre_ms=85, post_ms=175, is_first=False, is_last=False):
+    """Trim only pure digital zero padding while keeping generous pre/post-roll so soft glides (e.g. '入' jap6) are never clipped."""
+    import array
+    import sys
+    samples = array.array('h')
+    samples.frombytes(raw_bytes)
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    n = len(samples)
+    if n == 0:
+        return raw_bytes
+    first = 0
+    while first < n and abs(samples[first]) <= threshold:
+        first += 1
+    if first >= n:
+        return raw_bytes
+    last = n - 1
+    while last > first and abs(samples[last]) <= threshold:
+        last -= 1
+    pre_samples = int(sample_rate * (0.04 if is_first else pre_ms / 1000.0))
+    post_samples = int(sample_rate * (0.14 if is_last else post_ms / 1000.0))
+    start_idx = max(0, first - pre_samples)
+    end_idx = min(n, last + 1 + post_samples)
+    trimmed = samples[start_idx:end_idx]
+    need_tail = max(0, (last + 1 + post_samples) - n)
+    if need_tail > 0 and not is_last:
+        trimmed.extend([0] * need_tail)
+    if sys.byteorder != 'little':
+        trimmed.byteswap()
+    return trimmed.tobytes()
+
+
 def _concat_mp3_chunks(blobs, sample_rate=24000):
     if len(blobs) == 1:
         return blobs[0]
     with tempfile.TemporaryDirectory(prefix='aliyun-tts-chunks-') as tmp:
         root = Path(tmp)
         pcm_parts = []
+        total = len(blobs)
         for idx, blob in enumerate(blobs):
             mp3_path = root / f'chunk-{idx:03d}.mp3'
             pcm_path = root / f'chunk-{idx:03d}.pcm'
             mp3_path.write_bytes(blob)
-            af = (
-                'silenceremove=start_periods=1:start_silence=0.03:start_threshold=-46dB,'
-                'areverse,silenceremove=start_periods=1:start_silence=0.16:start_threshold=-46dB,areverse'
-            )
             subprocess.run(
-                ['ffmpeg', '-y', '-v', 'error', '-i', str(mp3_path), '-vn', '-af', af,
+                ['ffmpeg', '-y', '-v', 'error', '-i', str(mp3_path), '-vn',
                  '-ar', str(sample_rate), '-ac', '1', '-f', 's16le', str(pcm_path)],
                 check=True,
             )
-            pcm_parts.append(pcm_path.read_bytes())
+            pcm_parts.append(
+                _trim_pcm_s16le(
+                    pcm_path.read_bytes(), sample_rate=sample_rate,
+                    is_first=(idx == 0), is_last=(idx == total - 1),
+                )
+            )
         merged_pcm = root / 'merged.pcm'
         merged_mp3 = root / 'merged.mp3'
         merged_pcm.write_bytes(b''.join(pcm_parts))
