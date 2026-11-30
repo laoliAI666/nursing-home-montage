@@ -247,6 +247,18 @@ class Pipeline:
                     if tempo := result.get('tempoAdjustment'):
                         self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
                                        f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
+                    voice_warnings = (
+                        result.get('reviewWarnings')
+                        or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
+                        or []
+                    )
+                    if isinstance(voice_warnings, list) and voice_warnings:
+                        self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
+                        for note in voice_warnings:
+                            if str(note).strip():
+                                self.app.event(row['taskId'], str(note), 'warning')
+                    elif 'voice' in self.read(job / 'review-notices.json', {}):
+                        self.save_notices(job, 'voice', [])
                     self.calibrate_person_pace(job)
                 while (code==2 or result.get('pending')) and time.monotonic()+10<deadline:
                     # Poll the same registered provider task; no model round trip.

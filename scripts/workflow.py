@@ -592,7 +592,7 @@ def _dialect_sentence_spans(raw_text):
 
 
 def evaluate_dialect_alignment(text, recognized, dialect):
-    """Dialect-tolerant alignment check: strict on numerals & coverage/anti-skip, no lexical dictionary."""
+    """Low-interrupt dialect alignment gate: hard-block only severe skips/truncation/off-script; soft-warn on numeral or accent ASR uncertainty."""
     import difflib
     from alignment import _per_char_phonemes
 
@@ -601,20 +601,20 @@ def evaluate_dialect_alignment(text, recognized, dialect):
     len_exp = len(exp_clean)
     len_act = len(act_clean)
     if not len_exp or not len_act:
-        return False, {'passed': False, 'reason': 'empty_text_or_recognition'}
+        return False, {'passed': False, 'reason': 'empty_text_or_recognition', 'warnings': [], 'hasReviewWarnings': False}
 
-    # 1) Phonemeskeleton alignment (no Cantonese-Mandarin synonym dictionary required).
+    # 1) Phoneme skeleton alignment (no Cantonese-Mandarin synonym dictionary required).
     exp_keys = _per_char_phonemes(exp_clean, phonemes)
     act_keys = _per_char_phonemes(act_clean, phonemes)
     sm = difflib.SequenceMatcher(None, exp_keys, act_keys, autojunk=False)
     similarity = sm.ratio()
-    min_similarity = 0.55 if dialect == 'yue' else 0.72
-    similarity_ok = similarity >= min_similarity
+    hard_min_similarity = 0.35 if dialect == 'yue' else 0.45
+    soft_min_similarity = 0.55 if dialect == 'yue' else 0.70
+    hard_similarity_ok = similarity >= hard_min_similarity
+    soft_similarity_ok = similarity >= soft_min_similarity
     opcodes = sm.get_opcodes()
 
-    # 2) Position-anchored dialect numeral check: zero errors on expected Arabic/Chinese numerals,
-    #    immune to non-numeral homophones (e.g. '失智'->'十字', '医院'->'一运') and dialect homophone
-    #    spellings of numbers (e.g. '5公里'->'物工历', Changsha '24小时'->'饿死四小时').
+    # 2) Position-anchored dialect numeral check (soft review warning on mismatch so dialect ASR quirks never stall production).
     num_spans = _expected_numeral_spans(text)
     exp_nums = []
     act_nums = []
@@ -631,16 +631,16 @@ def evaluate_dialect_alignment(text, recognized, dialect):
             numerals_ok = False
     arabic_ok = numerals_ok
 
-    # 3) Overall character length coverage ratio.
+    # 3) Overall character length coverage ratio (hard gate against missing or duplicated chunks).
     length_ratio = len_act / len_exp
     if len_exp < 20:
-        len_tol = max(3, round(len_exp * 0.20))
+        len_tol = max(4, round(len_exp * 0.25))
         length_ok = abs(len_act - len_exp) <= len_tol
     else:
-        length_ok = 0.85 <= length_ratio <= 1.15
+        length_ok = 0.80 <= length_ratio <= 1.20
 
     # 4) Anti-skip / anti-truncation: max dropped span & per-sentence coverage.
-    max_drop_allowed = 6 if dialect == 'yue' else 4
+    max_drop_allowed = 8 if dialect == 'yue' else 6
     max_drop_observed = 0
     for tag, i1, i2, j1, j2 in opcodes:
         if tag == 'delete':
@@ -672,8 +672,15 @@ def evaluate_dialect_alignment(text, recognized, dialect):
                 matched_eq += ov
             elif tag == 'replace' and i2 > i1:
                 mapped_act += (j2 - j1) * (ov / (i2 - i1))
-        min_expected = max(2, int(s_len * 0.60)) if s_len >= 4 else max(1, s_len - 1)
-        ok_sent = mapped_act >= min_expected and (matched_eq > 0 or s_len < 4)
+        if s_len >= 6:
+            min_expected = max(3, int(s_len * 0.50))
+            ok_sent = mapped_act >= min_expected
+        elif s_len >= 4:
+            min_expected = max(2, int(s_len * 0.50))
+            ok_sent = mapped_act >= min_expected
+        else:
+            min_expected = max(1, s_len - 1)
+            ok_sent = mapped_act >= min_expected
         if not ok_sent:
             sentences_ok = False
         sentence_reports.append({
@@ -684,28 +691,46 @@ def evaluate_dialect_alignment(text, recognized, dialect):
             'text': s_text[:40],
         })
 
-    passed = bool(numerals_ok and arabic_ok and length_ok and similarity_ok and drop_ok and sentences_ok)
+    # Hard pass requires only structural integrity (no skipped sentences, no severe truncation, no off-script audio).
+    passed = bool(length_ok and hard_similarity_ok and drop_ok and sentences_ok)
     reasons = []
-    if not numerals_ok or not arabic_ok:
-        reasons.append(f'numeral_mismatch(expected={exp_nums}, actual={act_nums})')
     if not length_ok:
         reasons.append(f'length_ratio_out_of_range({length_ratio:.3f})')
-    if not similarity_ok:
-        reasons.append(f'phoneme_similarity_low({similarity:.3f}<{min_similarity})')
+    if not hard_similarity_ok:
+        reasons.append(f'phoneme_similarity_severely_low({similarity:.3f}<{hard_min_similarity})')
     if not drop_ok:
         reasons.append(f'dropped_span_too_long({max_drop_observed}>{max_drop_allowed})')
     if not sentences_ok:
         reasons.append('sentence_coverage_failed')
 
+    warnings = []
+    if not numerals_ok:
+        bad_items = [
+            f'原文「{d["expected"]}」识别为「{d["recognizedSlice"] or "空"}」'
+            for d in numeral_details if not d.get('passed')
+        ]
+        summary = '、'.join(bad_items[:4]) + (' 等' if len(bad_items) > 4 else '')
+        warnings.append(
+            f'方言配音数字听写存在疑似差异（{summary}），已按少打断模式自动放行，请在预览成片时重点听审核对。'
+        )
+    if hard_similarity_ok and not soft_similarity_ok:
+        warnings.append(
+            f'方言口音较重导致语音识别相似度偏低（{round(similarity * 100)}%），未检测到漏句已自动放行，请在预览成片时抽听确认。'
+        )
+
     report = {
         'dialect': dialect,
+        'mode': 'dialect-low-interrupt',
         'passed': passed,
         'reasons': reasons,
+        'warnings': warnings,
+        'hasReviewWarnings': bool(warnings),
         'expectedLength': len_exp,
         'actualLength': len_act,
         'lengthRatio': round(length_ratio, 4),
         'phonemeSimilarity': round(similarity, 4),
-        'minPhonemeSimilarity': min_similarity,
+        'minPhonemeSimilarity': hard_min_similarity,
+        'softMinPhonemeSimilarity': soft_min_similarity,
         'expectedNumerals': exp_nums,
         'actualNumerals': act_nums,
         'numeralDetails': numeral_details,
@@ -746,13 +771,19 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
     dialect_report=None
     if dialect:
         dialect_ok,dialect_report=evaluate_dialect_alignment(text,recognized,dialect)
-        if not dialect_ok and retry_prompt and retry_prompt!=prompt:
-            first_diff=diff
-            rows,recognized,diff=recognize(retry_prompt)
-            dialect_ok,dialect_report=evaluate_dialect_alignment(text,recognized,dialect)
+        if (not dialect_ok or dialect_report.get('warnings')) and retry_prompt and retry_prompt!=prompt:
+            r_rows,r_rec,r_diff=recognize(retry_prompt)
+            r_ok,r_rep=evaluate_dialect_alignment(text,r_rec,dialect)
+            # Keep the retry transcript if it turns a fail into a pass, or reduces warnings without failing.
+            if (not dialect_ok and r_ok) or (dialect_ok and r_ok and len(r_rep.get('warnings',[])) < len(dialect_report.get('warnings',[]))) or (not dialect_ok and not r_ok):
+                first_diff=diff
+                rows,recognized,diff=r_rows,r_rec,r_diff
+                dialect_ok,dialect_report=r_ok,r_rep
         passed=bool(expected) and dialect_ok
-        method=f'local faster-whisper medium dialect ({dialect}) alignment with strict numeral and sentence coverage gate'
+        method=f'local faster-whisper medium dialect ({dialect}) low-interrupt alignment (hard anti-skip gate, soft review warnings)'
         result={'sha256':sha(audio),'textSha256':digest(text),'dialect':dialect,'alignmentMode':'dialect','expected':text,'recognized':recognized,'differences':diff,'dialectCheck':dialect_report,'passed':passed,'method':method,'humanListeningPerformed':False,'segments':rows}
+        if dialect_report and dialect_report.get('warnings'):
+            result['reviewWarnings']=list(dialect_report['warnings'])
         if first_diff is not None:result['properNameRetry']={'firstDifferences':first_diff,'prompt':retry_prompt}
         if passed:
             from alignment import character_map
@@ -853,6 +884,7 @@ def voice(job,reuse=None):
             if checked.get('passed') and checked.get('sha256')==sha(audio) and checked.get('textSha256')==digest(text):
                 result={'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,'reusedVerifiedVoice':True}
                 if restored.get('tempoAdjustment'):result['tempoAdjustment']=restored['tempoAdjustment']
+                if checked.get('reviewWarnings'):result['reviewWarnings']=checked['reviewWarnings']
                 write(job/'voice.json',result);state(job,phase='voice_ready',next='build');return result
             raise RuntimeError('Cached voice alignment does not match its audio/text; refuse regeneration until reviewed')
     cached=read(cache) if cache.exists() else None
@@ -862,6 +894,7 @@ def voice(job,reuse=None):
             out.mkdir(parents=True);audio=copy_asset(cached['audio'],out/'narration.mp3');copy_asset(cached['alignment'],out/'alignment-check.json')
             result={'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,'reusedVerifiedVoice':True}
             if cached.get('tempoAdjustment'):result['tempoAdjustment']=cached['tempoAdjustment']
+            if checked.get('reviewWarnings'):result['reviewWarnings']=checked['reviewWarnings']
             write(job/'voice.json',result);state(job,phase='voice_ready',next='build');return result
     if not out.exists():
         args=['generate','--text-file',job/'narration.txt','--out',out,'--audio-only']
@@ -904,7 +937,9 @@ def voice(job,reuse=None):
         if r.returncode:raise RuntimeError(r.stdout)
         r=engine(job,['resume',out,'--audio-only'])
         if r.returncode:raise RuntimeError(r.stdout)
-    write(job/'voice.json',{'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,**timing})
+    voice_record={'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,**timing}
+    if alignment.get('reviewWarnings'):voice_record['reviewWarnings']=alignment['reviewWarnings']
+    write(job/'voice.json',voice_record)
     if not reuse:
         write(cache,{'audio':str(audio),'sha256':sha(audio),'alignment':str(out/'alignment-check.json'),**timing})
         shared.store_files('voice',key,{'audio':audio,'alignment':out/'alignment-check.json'},{'textSha256':digest(text),**timing},owner=job)

@@ -1301,7 +1301,7 @@ function renderOnboarding() {
 function previewReviewNotices(result) {
   const notices = result?.reviewNotices || [];
   if (!notices.length) return '';
-  const names = {content:'口播文案', cover:'封面', provider:'数字人原片', layout:'排版', contrast:'对比度', final:'成片'};
+  const names = {content:'口播文案', voice:'配音核对', shots:'画面分镜', cover:'封面', provider:'数字人原片', layout:'排版', contrast:'对比度', final:'成片'};
   return `<details class="panel preview-review-notices"><summary>制作复核提醒（${notices.length}）</summary><ul>${notices.map(({stage,text})=>`<li><strong>${E(names[stage] || '画面')}</strong> ${E(text)}</li>`).join('')}</ul></details>`;
 }
 function renderPreview() {
