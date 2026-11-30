@@ -154,33 +154,49 @@ def normalize_tts_text(text):
     return out
 
 
-def split_tts_chunks(text, max_chars=48):
-    """Split long scripts at sentence boundaries into short speaker-anchored segments (~6-11s each)."""
+def split_tts_chunks(text, max_chars=48, *, dialect=None):
+    """Split long scripts at sentence boundaries into short speaker-anchored segments.
+
+    In dialect mode, keep each sentence in its own short chunk (~15-32 chars) so every sentence
+    re-anchors language_hints cleanly and avoids long-range Mandarin drift or skipped clauses.
+    """
     cleaned = normalize_tts_text(text)
     if not cleaned:
         return []
-    if _net_len(cleaned) <= max_chars:
+    is_dialect = bool(str(dialect or '').strip())
+    eff_max = 32 if is_dialect else max_chars
+    single_limit = 34 if is_dialect else 62
+    clause_limit = 32 if is_dialect else 52
+    if _net_len(cleaned) <= eff_max and (not is_dialect or len(re.findall(r'[。！？!?；;]', cleaned)) <= 1):
         return [cleaned]
     raw_sentences = [s.strip() for s in re.split(r'(?<=[。！？!?；;])', cleaned) if s.strip()]
     units = []
     for sent in raw_sentences:
-        if _net_len(sent) <= 62:
+        if _net_len(sent) <= single_limit:
             units.append(sent)
             continue
         clauses = [c.strip() for c in re.split(r'(?<=[，,：:])', sent) if c.strip()]
         buf = ''
         for cl in clauses:
-            if buf and _net_len(buf) + _net_len(cl) > 52:
+            if buf and _net_len(buf) + _net_len(cl) > clause_limit:
                 units.append(buf)
                 buf = cl
             else:
                 buf += cl
         if buf:
             units.append(buf)
+    if is_dialect:
+        chunks = []
+        for unit in units:
+            if chunks and _net_len(unit) < 7 and _net_len(chunks[-1]) + _net_len(unit) <= single_limit:
+                chunks[-1] += unit
+            else:
+                chunks.append(unit)
+        return chunks
     chunks = []
     cur = ''
     for unit in units:
-        if cur and _net_len(cur) + _net_len(unit) > max_chars:
+        if cur and _net_len(cur) + _net_len(unit) > eff_max:
             chunks.append(cur)
             cur = unit
         else:
@@ -191,6 +207,96 @@ def split_tts_chunks(text, max_chars=48):
         else:
             chunks.append(cur)
     return chunks
+
+
+_MANDARIN_DRIFT_DIALECTS = frozenset({'changsha', 'chongqing', 'shaanxi'})
+
+
+def _load_chunk_whisper_model():
+    """Load local cached faster-whisper medium model offline; return None if unavailable."""
+    try:
+        from faster_whisper import WhisperModel
+    except Exception:
+        return None
+    cache = Path.home() / '.cache/watch/models/medium'
+    model_path = str(cache) if cache.exists() else 'medium'
+    try:
+        return WhisperModel(model_path, device='cpu', compute_type='int8', cpu_threads=6, local_files_only=True)
+    except Exception:
+        return None
+
+
+def _clean_zh_alnum(text):
+    """Lightweight Chinese/alnum normalization matching spoken_characters for chunk integrity checks."""
+    try:
+        from workflow import clean as wf_clean
+        return wf_clean(text)
+    except Exception:
+        return ''.join(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', str(text or ''))).lower()
+
+
+def _inspect_chunk_audio(model, audio_bytes, expected_text, dialect):
+    """Run local offline Whisper on one dialect chunk to catch skipped clauses or Mandarin drift."""
+    import difflib
+    try:
+        from opencc import OpenCC
+        cc = OpenCC('t2s')
+    except Exception:
+        cc = None
+    with tempfile.TemporaryDirectory(prefix='aliyun-chunk-qc-') as tmp:
+        mp3_path = Path(tmp) / 'chunk.mp3'
+        mp3_path.write_bytes(audio_bytes)
+        parts, _ = model.transcribe(
+            str(mp3_path), language='zh', beam_size=5, word_timestamps=True, vad_filter=False
+        )
+        words = []
+        rec_parts = []
+        for seg in parts:
+            txt = cc.convert(seg.text) if cc else seg.text
+            rec_parts.append(txt)
+            for w in (seg.words or []):
+                words.append(float(w.probability))
+    recognized = ''.join(rec_parts)
+    exp_clean = _clean_zh_alnum(expected_text)
+    act_clean = _clean_zh_alnum(recognized)
+    len_exp = len(exp_clean)
+    len_act = len(act_clean)
+    len_ratio = (len_act / len_exp) if len_exp else 1.0
+    char_ratio = difflib.SequenceMatcher(None, exp_clean, act_clean, autojunk=False).ratio() if (len_exp and len_act) else 0.0
+    avg_prob = (sum(words) / len(words)) if words else 0.0
+
+    issue = ''
+    if len_exp >= 6 and len_act == 0:
+        issue = 'empty_recognition'
+    elif len_exp >= 10 and (len_ratio < 0.78 or len_ratio > 1.25 or (len_exp - len_act) >= 5):
+        issue = 'truncated_or_skipped'
+    elif (
+        str(dialect or '').strip().lower() in _MANDARIN_DRIFT_DIALECTS
+        and len_exp >= 14
+        and char_ratio >= 0.86
+        and avg_prob >= 0.90
+    ):
+        issue = 'mandarin_drift'
+    return {
+        'ok': not issue,
+        'issue': issue,
+        'expectedLen': len_exp,
+        'actualLen': len_act,
+        'lenRatio': round(len_ratio, 3),
+        'charRatio': round(char_ratio, 3),
+        'avgProb': round(avg_prob, 3),
+    }
+
+
+def _chunk_candidate_rank(qc, dialect):
+    """Lower tuple is better: prefer complete length first, then stronger dialect (lower Mandarin char match)."""
+    issue = qc.get('issue', '')
+    severe = 1 if issue in ('empty_recognition', 'truncated_or_skipped') else 0
+    drift = 1 if issue == 'mandarin_drift' else 0
+    len_err = abs(1.0 - float(qc.get('lenRatio', 1.0)))
+    if str(dialect or '').strip().lower() in _MANDARIN_DRIFT_DIALECTS:
+        return (severe, drift, round(len_err, 2), float(qc.get('charRatio', 1.0)))
+    return (severe, drift, round(len_err, 2), -float(qc.get('charRatio', 0.0)))
 
 
 def _trim_pcm_s16le(raw_bytes, sample_rate=24000, *, threshold=64, pre_ms=85, post_ms=175, is_first=False, is_last=False):
@@ -258,7 +364,8 @@ def _concat_mp3_chunks(blobs, sample_rate=24000):
         return merged_mp3.read_bytes()
 
 
-def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None):
+def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None):
+    import os
     target_model = model_id(model)
     normalized = normalize_tts_text(text)
     if not normalized:
@@ -267,11 +374,26 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None):
     if dialect:
         from voice_dialects import aliyun_synthesis_params
         dialect_params = aliyun_synthesis_params(dialect, target_model)
-    chunks = split_tts_chunks(normalized, max_chars=48) if target_model == 'qwen-audio-3.1-tts-plus' else [normalized]
+    chunks = (
+        split_tts_chunks(normalized, max_chars=48, dialect=dialect)
+        if target_model == 'qwen-audio-3.1-tts-plus'
+        else [normalized]
+    )
+    if verify_chunks is None:
+        verify_chunks = (
+            target_model == 'qwen-audio-3.1-tts-plus'
+            and bool(dialect)
+            and _net_len(normalized) >= 60
+            and os.environ.get('MONTAGE_DISABLE_CHUNK_GUARD') != '1'
+        )
+    qc_model = _load_chunk_whisper_model() if verify_chunks else None
+    max_chunk_retries = 2 if qc_model is not None else 0
+
     blobs = []
     req_ids = []
     first_payload = None
-    for chunk_text in chunks:
+    chunk_guard_log = []
+    for idx, chunk_text in enumerate(chunks):
         payload_input = {
             'text': chunk_text, 'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
             'rate': max(0.5, min(2.0, 1 + speech_rate / 100)),
@@ -280,18 +402,52 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None):
         payload = {'model': target_model, 'input': payload_input}
         if first_payload is None:
             first_payload = payload
-        result = request('SpeechSynthesizer', workspace, key, payload)
-        url = result['output'].get('audio', {}).get('url')
-        if not isinstance(url, str) or not url:
-            raise RuntimeError('阿里百炼未返回合成音频。')
-        blobs.append(download_audio(url))
-        if result.get('request_id'):
-            req_ids.append(str(result['request_id']))
+
+        best_blob = None
+        best_rid = None
+        best_qc = None
+        attempts_log = []
+        for attempt in range(max_chunk_retries + 1):
+            result = request('SpeechSynthesizer', workspace, key, payload)
+            url = result['output'].get('audio', {}).get('url')
+            if not isinstance(url, str) or not url:
+                raise RuntimeError('阿里百炼未返回合成音频。')
+            blob = download_audio(url)
+            rid = str(result['request_id']) if result.get('request_id') else None
+            if qc_model is None:
+                best_blob, best_rid = blob, rid
+                break
+            try:
+                qc = _inspect_chunk_audio(qc_model, blob, chunk_text, dialect)
+            except Exception:
+                best_blob, best_rid = blob, rid
+                break
+            attempts_log.append({'attempt': attempt + 1, **qc})
+            if best_qc is None or _chunk_candidate_rank(qc, dialect) < _chunk_candidate_rank(best_qc, dialect):
+                best_blob, best_rid, best_qc = blob, rid, qc
+            if qc['ok']:
+                break
+        blobs.append(best_blob)
+        if best_rid:
+            req_ids.append(best_rid)
+        if attempts_log:
+            chunk_guard_log.append({
+                'index': idx,
+                'attempts': len(attempts_log),
+                'retried': len(attempts_log) > 1,
+                'selected': best_qc,
+                'history': attempts_log,
+            })
+
     if len(chunks) == 1:
+        if chunk_guard_log:
+            first_payload = {**first_payload, 'chunkGuard': chunk_guard_log}
         return blobs[0], first_payload, (req_ids[0] if req_ids else None)
     audit_payload = {
         'model': target_model,
         'input': {**first_payload['input'], 'text': normalized},
         'chunks': chunks,
     }
+    if chunk_guard_log:
+        audit_payload['chunkGuard'] = chunk_guard_log
     return _concat_mp3_chunks(blobs, sample_rate=24000), audit_payload, ','.join(req_ids) or None
