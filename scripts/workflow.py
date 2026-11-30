@@ -347,6 +347,33 @@ _NON_NUMERIC_YI_RE = re.compile(
     r'(?<![0-9零一二两三四五六七八九十百千万亿])一(?:下|起|样|直|般|定|些|边|齐|阵|啲|点|个|间|位|条|句|站|旁|侧|角|块|会|会儿|旦|经|向|贯|致|律|并|同|概|味|心|手|口|眼|步|声|把|片|套|份|种|类|项|处|家)'
 )
 
+_NON_NUMERIC_SHIFEN_RE = re.compile(
+    r'(?<![0-9零一二两三四五六七八九十百千万亿])十分(?![0-9零一二两三四五六七八九十百千万亿钟])'
+)
+
+# Mutually disjoint 0-9 / unit phoneme sets covering Mandarin homophones (e.g. '五'->'物' wu)
+# and systematic dialect shifts (e.g. Changsha/Chongqing '二十四'->'饿死四' e-si-si, '六'->lu/lou, '百'->bo/bei).
+_DIALECT_NUMERAL_PHONEMES = {
+    '零': frozenset({'ling', 'lin', 'ning', 'nin'}),
+    '一': frozenset({'yi', 'yao'}),
+    '二': frozenset({'er', 'e', 'liang', 'lian', 'nian'}),
+    '两': frozenset({'liang', 'lian', 'nian', 'er', 'e'}),
+    '三': frozenset({'san', 'shan', 'sang'}),
+    '四': frozenset({'si', 'sei'}),
+    '五': frozenset({'wu', 'ngu', 'ng'}),
+    '六': frozenset({'liu', 'lu', 'lou'}),
+    '七': frozenset({'qi', 'ci'}),
+    '八': frozenset({'ba'}),
+    '九': frozenset({'jiu', 'gou'}),
+    '十': frozenset({'shi', 'si', 'se'}),
+    '百': frozenset({'bai', 'bo', 'bei', 'be'}),
+    '千': frozenset({'qian', 'qin'}),
+    '万': frozenset({'wan', 'man'}),
+    '亿': frozenset({'yi'}),
+    '点': frozenset({'dian'}),
+}
+_NUMERAL_CHARS = frozenset(_DIALECT_NUMERAL_PHONEMES.keys())
+
 
 def _extract_numeral_tokens(raw_text):
     """Extract normalized numeral tokens while ignoring colloquial non-quantitative '一X' idioms."""
@@ -377,7 +404,7 @@ def _extract_numeral_tokens(raw_text):
             raw_all_nums.append(piece)
     # 3) Mask colloquial non-quantitative '一X' and '十分' (meaning 'very') for strict numeral stream comparison.
     masked = _NON_NUMERIC_YI_RE.sub(' ', expanded)
-    masked = re.sub(r'(?<![0-9零一二两三四五六七八九十百千万亿])十分(?![0-9零一二两三四五六七八九十百千万亿钟])', ' ', masked)
+    masked = _NON_NUMERIC_SHIFEN_RE.sub(' ', masked)
     tokens = []
     for m in re.finditer(r'[零一二两三四五六七八九十百千万亿点]+', masked):
         piece = m.group(0).replace('两', '二').strip('点')
@@ -385,6 +412,169 @@ def _extract_numeral_tokens(raw_text):
             continue
         tokens.append(piece)
     return arabic_spoken, tokens, raw_all_nums
+
+
+def _expected_numeral_spans(raw_text):
+    """Locate quantitative numeral tokens and their exact [start, end) character ranges in clean(raw_text)."""
+    from opencc import OpenCC
+    s = strip_parenthetical(OpenCC('t2s').convert(raw_text or '')).replace('〇', '零')
+    digits = '零一二三四五六七八九'
+    flags = [False] * len(s)
+
+    def _apply(pattern, repl_fn):
+        nonlocal s, flags
+        out_chars, out_flags = [], []
+        pos = 0
+        for m in re.finditer(pattern, s):
+            out_chars.append(s[pos:m.start()])
+            out_flags.extend(flags[pos:m.start()])
+            rep = repl_fn(m)
+            out_chars.append(rep)
+            out_flags.extend([True] * len(rep))
+            pos = m.end()
+        out_chars.append(s[pos:])
+        out_flags.extend(flags[pos:])
+        s = ''.join(out_chars)
+        flags = out_flags
+
+    _apply(r'\d{4}(?=年)', lambda m: ''.join(digits[int(c)] for c in m[0]))
+    _apply(r'\d+\.\d+', lambda m: integer_zh(m[0].split('.')[0]) + '点' + ''.join(digits[int(c)] for c in m[0].split('.')[1]))
+    _apply(r'\d+', lambda m: integer_zh(m[0]))
+
+    masked = [False] * len(s)
+    for pat in (_NON_NUMERIC_YI_RE, _NON_NUMERIC_SHIFEN_RE):
+        for m in pat.finditer(s):
+            if not any(flags[m.start():m.end()]):
+                for idx in range(m.start(), m.end()):
+                    masked[idx] = True
+
+    clean_pos = []
+    cur = 0
+    for ch in s:
+        if '\u3400' <= ch <= '\u9fff' or (ch.isascii() and ch.isalpha()):
+            clean_pos.append(cur)
+            cur += 1
+        else:
+            clean_pos.append(None)
+
+    spans = []
+    i, n = 0, len(s)
+    while i < n:
+        if s[i] in _NUMERAL_CHARS and not masked[i]:
+            b_start = i
+            while i < n and s[i] in _NUMERAL_CHARS and not masked[i]:
+                i += 1
+            b_end = i
+            while b_start < b_end and s[b_start] == '点':
+                b_start += 1
+            while b_end > b_start and s[b_end - 1] == '点':
+                b_end -= 1
+            if b_start < b_end:
+                c_start = clean_pos[b_start]
+                c_end = clean_pos[b_end - 1] + 1
+                raw_piece = s[b_start:b_end]
+                spans.append((c_start, c_end, raw_piece, raw_piece.replace('两', '二')))
+        else:
+            i += 1
+    return spans
+
+
+def _slice_matches_numeral(raw_piece, act_sub_keys):
+    if len(act_sub_keys) != len(raw_piece):
+        return False
+    for ch, ph in zip(raw_piece, act_sub_keys):
+        allowed = _DIALECT_NUMERAL_PHONEMES.get(ch)
+        if not allowed or ph not in allowed:
+            return False
+    return True
+
+
+def _verify_dialect_numeral_span(c_start, c_end, raw_piece, norm_piece, act_clean, act_keys, opcodes):
+    """Verify one expected numeral span at its aligned position in recognized speech."""
+    exp_len = c_end - c_start
+    left_ins, right_ins = [], []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == 'insert':
+            ins_txt = act_clean[j1:j2]
+            if i1 == c_start and any(ch in _NUMERAL_CHARS and ch != '点' for ch in ins_txt):
+                left_ins.extend(range(j1, j2))
+            elif i1 == c_end and any(ch in _NUMERAL_CHARS and ch != '点' for ch in ins_txt):
+                right_ins.extend(range(j1, j2))
+
+    single_unequal = None
+    act_indices = []
+    has_delete = False
+    left_expanded_end = None
+    right_expanded_start = None
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == 'insert':
+            continue
+        if tag == 'replace' and (j2 - j1) > (i2 - i1):
+            if i2 == c_start:
+                left_expanded_end = j2
+            if i1 == c_end:
+                right_expanded_start = j1
+        ov1, ov2 = max(c_start, i1), min(c_end, i2)
+        if ov2 <= ov1:
+            continue
+        if tag == 'delete':
+            has_delete = True
+            continue
+        ne, na = i2 - i1, j2 - j1
+        if tag == 'equal' or ne == na:
+            s_j = j1 + (ov1 - i1)
+            e_j = j1 + (ov2 - i1)
+            act_indices.extend(range(s_j, e_j))
+        else:
+            left_pad = ov1 - i1
+            right_pad = i2 - ov2
+            s_j = min(j2, j1 + left_pad)
+            e_j = max(s_j, j2 - right_pad)
+            act_indices.extend(range(s_j, e_j))
+            if i1 <= c_start and c_end <= i2 and (left_pad > 0 or right_pad > 0):
+                single_unequal = (j1, j2, s_j)
+
+    if not left_ins and left_expanded_end is not None and left_expanded_end > 0:
+        prev_ch = act_clean[left_expanded_end - 1]
+        if prev_ch in _NUMERAL_CHARS and prev_ch != '点':
+            left_ins.append(left_expanded_end - 1)
+    if not right_ins and right_expanded_start is not None and right_expanded_start < len(act_clean):
+        next_ch = act_clean[right_expanded_start]
+        if next_ch in _NUMERAL_CHARS and next_ch != '点':
+            right_ins.append(right_expanded_start)
+
+    full_idx = left_ins + act_indices + right_ins
+    matched = (not has_delete) and _slice_matches_numeral(raw_piece, [act_keys[j] for j in full_idx])
+    if not matched and not left_ins and not right_ins and not has_delete and single_unequal is not None:
+        j1, j2, base_s = single_unequal
+        for delta in (-1, 1):
+            cand_s = base_s + delta
+            cand_e = cand_s + exp_len
+            if j1 <= cand_s and cand_e <= j2:
+                left_adj_num = cand_s > j1 and act_clean[cand_s - 1] in _NUMERAL_CHARS and act_clean[cand_s - 1] != '点'
+                right_adj_num = cand_e < j2 and act_clean[cand_e] in _NUMERAL_CHARS and act_clean[cand_e] != '点'
+                if not left_adj_num and not right_adj_num and _slice_matches_numeral(raw_piece, act_keys[cand_s:cand_e]):
+                    full_idx = list(range(cand_s, cand_e))
+                    matched = True
+                    break
+
+    slice_str = ''.join(act_clean[j] for j in full_idx)
+    slice_phs = [act_keys[j] for j in full_idx]
+    if matched:
+        return True, norm_piece, {
+            'expected': norm_piece,
+            'recognizedSlice': slice_str,
+            'phonemes': slice_phs,
+            'passed': True,
+        }
+    num_sub = ''.join(ch for ch in slice_str if ch in _NUMERAL_CHARS).replace('两', '二').strip('点')
+    bad_tok = num_sub if num_sub and num_sub != norm_piece else (slice_str or '∅')
+    return False, bad_tok, {
+        'expected': norm_piece,
+        'recognizedSlice': slice_str,
+        'phonemes': slice_phs,
+        'passed': False,
+    }
 
 
 def _dialect_sentence_spans(raw_text):
@@ -413,20 +603,35 @@ def evaluate_dialect_alignment(text, recognized, dialect):
     if not len_exp or not len_act:
         return False, {'passed': False, 'reason': 'empty_text_or_recognition'}
 
-    # 1) Strict numeral check: zero errors on Arabic and Chinese numerals.
-    exp_arabic, exp_nums, _ = _extract_numeral_tokens(text)
-    _, act_nums, act_raw_nums = _extract_numeral_tokens(recognized)
-    numerals_ok = (exp_nums == act_nums)
-    # Double-check all explicit Arabic numerals appear in exact order inside act_raw_nums.
-    arabic_ok = True
-    if exp_arabic:
-        it = iter(act_raw_nums)
-        for tok in exp_arabic:
-            if not any(tok == candidate or tok in candidate for candidate in it):
-                arabic_ok = False
-                break
+    # 1) Phonemeskeleton alignment (no Cantonese-Mandarin synonym dictionary required).
+    exp_keys = _per_char_phonemes(exp_clean, phonemes)
+    act_keys = _per_char_phonemes(act_clean, phonemes)
+    sm = difflib.SequenceMatcher(None, exp_keys, act_keys, autojunk=False)
+    similarity = sm.ratio()
+    min_similarity = 0.55 if dialect == 'yue' else 0.72
+    similarity_ok = similarity >= min_similarity
+    opcodes = sm.get_opcodes()
 
-    # 2) Overall character length coverage ratio.
+    # 2) Position-anchored dialect numeral check: zero errors on expected Arabic/Chinese numerals,
+    #    immune to non-numeral homophones (e.g. '失智'->'十字', '医院'->'一运') and dialect homophone
+    #    spellings of numbers (e.g. '5公里'->'物工历', Changsha '24小时'->'饿死四小时').
+    num_spans = _expected_numeral_spans(text)
+    exp_nums = []
+    act_nums = []
+    numeral_details = []
+    numerals_ok = True
+    for c_start, c_end, raw_piece, norm_piece in num_spans:
+        exp_nums.append(norm_piece)
+        ok_span, act_tok, detail = _verify_dialect_numeral_span(
+            c_start, c_end, raw_piece, norm_piece, act_clean, act_keys, opcodes
+        )
+        act_nums.append(act_tok)
+        numeral_details.append(detail)
+        if not ok_span:
+            numerals_ok = False
+    arabic_ok = numerals_ok
+
+    # 3) Overall character length coverage ratio.
     length_ratio = len_act / len_exp
     if len_exp < 20:
         len_tol = max(3, round(len_exp * 0.20))
@@ -434,16 +639,7 @@ def evaluate_dialect_alignment(text, recognized, dialect):
     else:
         length_ok = 0.85 <= length_ratio <= 1.15
 
-    # 3) Phoneme skeleton similarity (no Cantonese-Mandarin synonym dictionary required).
-    exp_keys = _per_char_phonemes(exp_clean, phonemes)
-    act_keys = _per_char_phonemes(act_clean, phonemes)
-    sm = difflib.SequenceMatcher(None, exp_keys, act_keys, autojunk=False)
-    similarity = sm.ratio()
-    min_similarity = 0.55 if dialect == 'yue' else 0.72
-    similarity_ok = similarity >= min_similarity
-
     # 4) Anti-skip / anti-truncation: max dropped span & per-sentence coverage.
-    opcodes = sm.get_opcodes()
     max_drop_allowed = 6 if dialect == 'yue' else 4
     max_drop_observed = 0
     for tag, i1, i2, j1, j2 in opcodes:
@@ -512,6 +708,7 @@ def evaluate_dialect_alignment(text, recognized, dialect):
         'minPhonemeSimilarity': min_similarity,
         'expectedNumerals': exp_nums,
         'actualNumerals': act_nums,
+        'numeralDetails': numeral_details,
         'numeralsPassed': bool(numerals_ok and arabic_ok),
         'maxDroppedSpan': max_drop_observed,
         'maxDroppedAllowed': max_drop_allowed,
