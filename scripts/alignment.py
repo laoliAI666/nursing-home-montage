@@ -112,9 +112,82 @@ def _map_dialect_characters(raw_chars, expected, raw_text, clean, phonemes):
     return mapped
 
 
-def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes, *, group_offset=0):
+def _split_clean_clauses(raw_text, clean):
+    text = str(raw_text or '')
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(r'（[^（）]*）|\([^()]*\)', '', text)
+    clauses = []
+    for part in re.split(r'[，,；;：:。！？!?]+', text):
+        cleaned = clean(part)
+        if cleaned:
+            clauses.append((part.strip(), cleaned))
+    return clauses
+
+
+def _clamp_span_bounds(mapped, span_start, span_end):
+    if not mapped:
+        return
+    g0 = mapped[0].get('numberGroup')
+    if g0 is None:
+        mapped[0]['start'] = min(mapped[0]['start'], span_start)
+        mapped[0]['end'] = max(mapped[0]['start'], mapped[0]['end'])
+    else:
+        s0 = min(mapped[0]['start'], span_start)
+        for item in mapped:
+            if item.get('numberGroup') != g0:
+                break
+            item['start'] = s0
+    gn = mapped[-1].get('numberGroup')
+    if gn is None:
+        mapped[-1]['end'] = max(mapped[-1]['end'], span_end)
+        mapped[-1]['start'] = min(mapped[-1]['start'], mapped[-1]['end'])
+    else:
+        en = max(mapped[-1]['end'], span_end)
+        for item in reversed(mapped):
+            if item.get('numberGroup') != gn:
+                break
+            item['end'] = en
+
+
+def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes, *, group_offset=0, raw_spoken_text=None):
     """Map spoken character timings to a parallel standard-Mandarin display subtitle sentence."""
-    mapped = _map_dialect_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes)
+    if len(spoken_chars) >= 10 and len(expected_clean) < len(spoken_chars) * 0.72:
+        raise ValueError(
+            f'标准普通话字幕字数（{len(expected_clean)} 字）明显少于原口播（{len(spoken_chars)} 字），'
+            '存在漏句导致字幕断档风险；请补全 subtitleText 后重新构建。'
+        )
+    mapped = None
+    if raw_spoken_text:
+        spk_clauses = _split_clean_clauses(raw_spoken_text, clean)
+        sub_clauses = _split_clean_clauses(raw_display_text, clean)
+        if (
+            len(spk_clauses) >= 2
+            and len(spk_clauses) == len(sub_clauses)
+            and sum(len(c[1]) for c in spk_clauses) == len(spoken_chars)
+            and sum(len(c[1]) for c in sub_clauses) == len(expected_clean)
+        ):
+            pieces = []
+            s_cur = 0
+            local_offset = 0
+            for (_, s_cl), (d_raw, d_cl) in zip(spk_clauses, sub_clauses):
+                s_slice = spoken_chars[s_cur:s_cur + len(s_cl)]
+                s_cur += len(s_cl)
+                part = _map_dialect_characters(s_slice, d_cl, d_raw, clean, phonemes)
+                _clamp_span_bounds(part, s_slice[0]['start'], s_slice[-1]['end'])
+                if local_offset:
+                    for item in part:
+                        if item.get('numberGroup') is not None:
+                            item['numberGroup'] = item['numberGroup'] + local_offset
+                max_g = max((item['numberGroup'] for item in part if item.get('numberGroup') is not None), default=local_offset - 1)
+                local_offset = max(local_offset, max_g + 1)
+                pieces.extend(part)
+            if len(pieces) == len(expected_clean):
+                mapped = pieces
+    if mapped is None:
+        mapped = _map_dialect_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes)
+    _clamp_span_bounds(mapped, spoken_chars[0]['start'], spoken_chars[-1]['end'])
     if group_offset:
         for item in mapped:
             if item.get('numberGroup') is not None:

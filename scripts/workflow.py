@@ -268,6 +268,11 @@ def validate_plan(job):
             if shot.get('sourceStart',0)<0 or shot.get('weight',1)<=0:raise ValueError('Invalid shot start or weight')
         if 'subtitleText' in s and s['subtitleText'] is not None:
             if not isinstance(s['subtitleText'],str) or not clean(s['subtitleText']):raise ValueError('Subtitle text cannot be empty')
+            dialect_code=str(cfg.get('voice',{}).get('dialect') or '').strip().lower()
+            if dialect_code and not (i==len(plan['sentences'])-1 and kind=='cta' and plan.get('closingHookSelection')):
+                from voice_dialects import mandarin_subtitle_issue
+                sub_err=mandarin_subtitle_issue(s['subtitleText'],s['text'],dialect_code)
+                if sub_err:raise ValueError(f'sentences[{i}].subtitleText 不合格：{sub_err}')
         expected_caption_clean=clean(s['subtitleText']) if s.get('subtitleText') else clean(s['text'])
         if s.get('captions') and ''.join(clean(c['text']) for c in s['captions'])!=expected_caption_clean:raise ValueError('Captions must cover the complete original sentence')
         for c in s.get('captions',[]):

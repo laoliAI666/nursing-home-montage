@@ -984,35 +984,49 @@ class Editor:
         sentences = plan.get('sentences') or []
         if not sentences:
             return
+        locked_last = False
         # Bound Mandarin closing hook stays verbatim (stripped of parentheses) as the CTA subtitle.
         if bound_hook and sentences[-1].get('kind') == 'cta':
             sentences[-1]['subtitleText'] = strip_parenthetical(bound_hook).strip()
+            locked_last = True
         for s in sentences:
             if isinstance(s.get('subtitleText'), str):
                 s['subtitleText'] = strip_parenthetical(s['subtitleText']).strip()
         pending = [
             i for i, s in enumerate(sentences)
-            if mandarin_subtitle_issue(s.get('subtitleText'), s.get('text'), dialect)
+            if not (locked_last and i == len(sentences) - 1)
+            and mandarin_subtitle_issue(s.get('subtitleText'), s.get('text'), dialect)
         ]
         if not pending:
             return
         feedback = ''
+        last_error = ''
         for _ in range(2):
-            items = [{'index': i + 1, 'spoken': sentences[i]['text']} for i in pending]
+            items = [
+                {
+                    'index': i + 1,
+                    'spoken': sentences[i]['text'],
+                    'clauses': [c.strip() for c in re.split(r'(?<=[，,；;：:。！？!?])', sentences[i]['text']) if c.strip()],
+                }
+                for i in pending
+            ]
             try:
                 resp = self.ask(
-                    '将以下广东话（粤语）口播逐句转为对应的标准普通话字幕，方便听不懂粤语的观众阅读。'
-                    '严格逐句 1 对 1 对应，保留原句顺序、全部机构正式名称、地名、服务专名与所有数字（一字不漏，绝不增删事实，禁止加括号）。'
-                    '仅将粤语口语词自然转为等义标准普通话（如：睇/睇下→看/看看、佢/佢哋→它/他们、喺→在、嘅→的、系/唔系→是/不是、同/同埋→和、呢度/呢间→这里/这家、冇→没有、畀→给、咗→了、啲→些、仲/仲有→还/还有、亦→也、唔使→不用）。'
+                    '将以下广东话（粤语）口播逐句、逐分句转为对应的标准普通话字幕，方便听不懂粤语的观众阅读。'
+                    '严格逐句、逐逗号分句 1 对 1 完整对应：对照 clauses 里的每一个分句依次译出，保留原句顺序、全部机构正式名称、地名、服务专名与所有数字（一字不漏，绝不缩写后半句、绝不增删事实，禁止加括号）。'
+                    '转换后的普通话字幕字数须与原粤语口播字数基本一致（偏差不超过 20%）。'
+                    '仅将粤语口语词自然转为等义标准普通话（如：睇/睇下→看/看看、佢/佢哋→它/他们、你哋→你们、喺→在、嘅→的、系/唔系→是/不是、同/同埋→和、呢度/呢间→这里/这家、冇→没有、畀→给、咗→了、啲→些、仲/仲有→还/还有、亦→也、唔使→不用、倾下偈→聊聊天、落楼行下→下楼走走）。'
                     '返回 JSON {"subtitles":[{"index":1,"text":"标准普通话字幕"}]}，每个指定 index 返回一次。',
                     {'sentences': items, 'feedback': feedback},
-                    max_tokens=2000,
+                    max_tokens=2500,
                 )
-            except Exception:
-                return
+            except Exception as exc:
+                last_error = str(exc)
+                break
             rows = resp.get('subtitles') if isinstance(resp, dict) else None
             if not isinstance(rows, list):
-                return
+                last_error = '模型未按格式返回 subtitles 数组'
+                break
             by_idx = {r['index'] - 1: str(r.get('text') or '').strip() for r in rows if isinstance(r, dict) and type(r.get('index')) is int}
             still_bad = []
             notes = []
@@ -1028,6 +1042,18 @@ class Editor:
                 return
             pending = still_bad
             feedback = '；'.join(notes)
+            last_error = feedback
+        from voice_dialects import deterministic_mandarin_subtitle
+        unresolved = []
+        for i in pending:
+            fallback_sub = deterministic_mandarin_subtitle(sentences[i]['text'])
+            err = mandarin_subtitle_issue(fallback_sub, sentences[i]['text'], dialect)
+            if not err:
+                sentences[i]['subtitleText'] = fallback_sub
+            else:
+                unresolved.append(f'第 {i + 1} 句：{err}')
+        if unresolved:
+            raise PlanError('标准普通话字幕未通过完整性核验：' + '；'.join(unresolved))
 
     def bind_narration(self, spoken, context, facts, evidence, preference, feedback, candidate, publication, *, dialect=''):
         segments = {str(i + 1): text for i, text in enumerate(spoken)}
@@ -1038,8 +1064,8 @@ class Editor:
         need_mandarin_subs = bool(dialect and uses_mandarin_subtitles_for_dialect(dialect))
         sub_rule = (
             '【港剧模式：粤语配音 + 标准普通话字幕】本条音频为广东话（粤语）口播，每个 segments 条目须额外提供 subtitleText 字段：'
-            '将该小节粤语口播自然转为等义标准普通话字幕（如 睇下→看看、佢哋→他们、喺→在、嘅→的、系→是、同/同埋→和、呢度/呢间→这里/这家、冇→没有、畀→给、咗→了、啲→些、仲→还、亦→也），'
-            '严格保留全部机构名、地名、服务专名和数字，禁止括号或增删事实；plan.cover.main_title 和 plan.publication 也使用标准普通话。'
+            '将该小节粤语口播按每一个分句 1 对 1 完整转为等义标准普通话字幕（如 睇下→看看、佢哋→他们、你哋→你们、喺→在、嘅→的、系→是、同/同埋→和、呢度/呢间→这里/这家、冇→没有、畀→给、咗→了、啲→些、仲→还、亦→也、倾下偈→聊聊天、落楼行下→下楼走走），'
+            '长句含多个逗号/分号分句时必须逐分句完整写出，严禁只翻前半句或把后半句缩写成“等场地/等服务”，字数须与原粤语口播基本一致，严格保留全部机构名、地名、服务专名和数字，禁止括号或增删事实；plan.cover.main_title 和 plan.publication 也使用标准普通话。'
             if need_mandarin_subs else ''
         )
         result = self.ask(

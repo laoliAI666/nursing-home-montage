@@ -85,7 +85,10 @@ def sample_audio(sample):
 
 
 def create(workspace, key, model, prefix, audio):
-    result = enrollment(workspace, key, 'create_voice', target_model=model_id(model), prefix=prefix, audio=audio)
+    result = enrollment(
+        workspace, key, 'create_voice',
+        target_model=model_id(model), prefix=prefix, audio=audio, language_hints=['zh'],
+    )
     voice = result.get('voice_id')
     if not isinstance(voice, str) or not voice:
         raise RuntimeError('阿里百炼未返回音色 ID。')
@@ -130,18 +133,131 @@ def download_audio(url):
     return data
 
 
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def _net_len(text):
+    return len(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', str(text or '')))
+
+
+def normalize_tts_text(text):
+    """Strip hard newlines that trigger prosody/timbre resets in Qwen-Audio TTS."""
+    lines = [re.sub(r'[ \t]+', ' ', s).strip() for s in re.split(r'[\r\n]+', str(text or '')) if s.strip()]
+    if not lines:
+        return ''
+    out = lines[0]
+    for piece in lines[1:]:
+        sep = '' if re.search(r'[，,；;：:。！？!?、]$', out) else '，'
+        out = out + sep + piece
+    return out
+
+
+def split_tts_chunks(text, max_chars=48):
+    """Split long scripts at sentence boundaries into short speaker-anchored segments (~6-11s each)."""
+    cleaned = normalize_tts_text(text)
+    if not cleaned:
+        return []
+    if _net_len(cleaned) <= max_chars:
+        return [cleaned]
+    raw_sentences = [s.strip() for s in re.split(r'(?<=[。！？!?；;])', cleaned) if s.strip()]
+    units = []
+    for sent in raw_sentences:
+        if _net_len(sent) <= 62:
+            units.append(sent)
+            continue
+        clauses = [c.strip() for c in re.split(r'(?<=[，,：:])', sent) if c.strip()]
+        buf = ''
+        for cl in clauses:
+            if buf and _net_len(buf) + _net_len(cl) > 52:
+                units.append(buf)
+                buf = cl
+            else:
+                buf += cl
+        if buf:
+            units.append(buf)
+    chunks = []
+    cur = ''
+    for unit in units:
+        if cur and _net_len(cur) + _net_len(unit) > max_chars:
+            chunks.append(cur)
+            cur = unit
+        else:
+            cur += unit
+    if cur:
+        if chunks and _net_len(cur) < 8 and _net_len(chunks[-1]) + _net_len(cur) <= 64:
+            chunks[-1] += cur
+        else:
+            chunks.append(cur)
+    return chunks
+
+
+def _concat_mp3_chunks(blobs, sample_rate=24000):
+    if len(blobs) == 1:
+        return blobs[0]
+    with tempfile.TemporaryDirectory(prefix='aliyun-tts-chunks-') as tmp:
+        root = Path(tmp)
+        pcm_parts = []
+        for idx, blob in enumerate(blobs):
+            mp3_path = root / f'chunk-{idx:03d}.mp3'
+            pcm_path = root / f'chunk-{idx:03d}.pcm'
+            mp3_path.write_bytes(blob)
+            af = (
+                'silenceremove=start_periods=1:start_silence=0.03:start_threshold=-46dB,'
+                'areverse,silenceremove=start_periods=1:start_silence=0.16:start_threshold=-46dB,areverse'
+            )
+            subprocess.run(
+                ['ffmpeg', '-y', '-v', 'error', '-i', str(mp3_path), '-vn', '-af', af,
+                 '-ar', str(sample_rate), '-ac', '1', '-f', 's16le', str(pcm_path)],
+                check=True,
+            )
+            pcm_parts.append(pcm_path.read_bytes())
+        merged_pcm = root / 'merged.pcm'
+        merged_mp3 = root / 'merged.mp3'
+        merged_pcm.write_bytes(b''.join(pcm_parts))
+        subprocess.run(
+            ['ffmpeg', '-y', '-v', 'error', '-f', 's16le', '-ar', str(sample_rate), '-ac', '1',
+             '-i', str(merged_pcm), '-c:a', 'libmp3lame', '-b:a', '160k', str(merged_mp3)],
+            check=True,
+        )
+        return merged_mp3.read_bytes()
+
+
 def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None):
     target_model = model_id(model)
-    payload_input = {
-        'text': text, 'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
-        'rate': max(0.5, min(2.0, 1 + speech_rate / 100)),
-    }
+    normalized = normalize_tts_text(text)
+    if not normalized:
+        raise ValueError('合成文本不能为空。')
+    dialect_params = {}
     if dialect:
         from voice_dialects import aliyun_synthesis_params
-        payload_input.update(aliyun_synthesis_params(dialect, target_model))
-    payload = {'model': target_model, 'input': payload_input}
-    result = request('SpeechSynthesizer', workspace, key, payload)
-    url = result['output'].get('audio', {}).get('url')
-    if not isinstance(url, str) or not url:
-        raise RuntimeError('阿里百炼未返回合成音频。')
-    return download_audio(url), payload, result.get('request_id')
+        dialect_params = aliyun_synthesis_params(dialect, target_model)
+    chunks = split_tts_chunks(normalized, max_chars=48) if target_model == 'qwen-audio-3.1-tts-plus' else [normalized]
+    blobs = []
+    req_ids = []
+    first_payload = None
+    for chunk_text in chunks:
+        payload_input = {
+            'text': chunk_text, 'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
+            'rate': max(0.5, min(2.0, 1 + speech_rate / 100)),
+            **dialect_params,
+        }
+        payload = {'model': target_model, 'input': payload_input}
+        if first_payload is None:
+            first_payload = payload
+        result = request('SpeechSynthesizer', workspace, key, payload)
+        url = result['output'].get('audio', {}).get('url')
+        if not isinstance(url, str) or not url:
+            raise RuntimeError('阿里百炼未返回合成音频。')
+        blobs.append(download_audio(url))
+        if result.get('request_id'):
+            req_ids.append(str(result['request_id']))
+    if len(chunks) == 1:
+        return blobs[0], first_payload, (req_ids[0] if req_ids else None)
+    audit_payload = {
+        'model': target_model,
+        'input': {**first_payload['input'], 'text': normalized},
+        'chunks': chunks,
+    }
+    return _concat_mp3_chunks(blobs, sample_rate=24000), audit_payload, ','.join(req_ids) or None

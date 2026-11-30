@@ -274,7 +274,7 @@ def build(job):
             if sub_clean==clean(s['text']):
                 piece=[{**c,'numberGroup':(c['numberGroup']+group_offset) if c.get('numberGroup') is not None else None} for c in sent_spoken]
             else:
-                piece=map_display_characters(sent_spoken,sub_clean,sub_raw,clean,phonemes,group_offset=group_offset)
+                piece=map_display_characters(sent_spoken,sub_clean,sub_raw,clean,phonemes,group_offset=group_offset,raw_spoken_text=s['text'])
             max_ng=max((c['numberGroup'] for c in piece if c.get('numberGroup') is not None),default=group_offset-1)
             group_offset=max(group_offset,max_ng+1)
             display_chars.extend(piece)

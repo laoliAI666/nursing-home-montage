@@ -65,8 +65,78 @@ _MANDARIN_HOOK_MARKERS = re.compile(
 )
 
 _CANTONESE_SUBTITLE_MARKERS = re.compile(
-    r'佢哋|佢|喺|嘅|睇下|睇|冇|畀|咗|啲|唔系|唔使|唔|呢度|呢间|呢个|同埋|仲有'
+    r'佢哋|佢|你哋|我哋|喺|嘅|睇下|睇|冇|畀|咗|啲乜|啲|唔系|唔使|唔|呢度|呢间|呢个|同埋|仲有|点样|点解|倾下偈|倾偈'
 )
+
+
+def _strip_parens(text):
+    out = str(text or '')
+    prev = None
+    while prev != out:
+        prev = out
+        out = re.sub(r'（[^（）]*）|\([^()]*\)', '', out)
+    return out
+
+
+def _net_char_count(text):
+    return len(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', _strip_parens(text)))
+
+
+_DETERMINISTIC_YUE_TO_ZH = (
+    ('你哋嘅', '你们的'),
+    ('佢哋嘅', '他们的'),
+    ('我哋嘅', '我们的'),
+    ('包啲乜', '包含什么'),
+    ('啲乜', '些什么'),
+    ('落楼行下', '下楼走走'),
+    ('倾下偈', '聊聊天'),
+    ('倾偈', '聊天'),
+    ('就得喇', '就可以了'),
+    ('就得啦', '就可以了'),
+    ('就得', '就行'),
+    ('你哋', '你们'),
+    ('佢哋', '他们'),
+    ('我哋', '我们'),
+    ('唔系', '不是'),
+    ('唔使', '不用'),
+    ('唔同', '不同'),
+    ('呢间', '这家'),
+    ('呢度', '这里'),
+    ('呢个', '这个'),
+    ('呢啲', '这些'),
+    ('嗰啲', '那些'),
+    ('同埋', '和'),
+    ('仲有', '还有'),
+    ('睇下', '看看'),
+    ('睇完', '看完'),
+    ('讲下', '说说'),
+    ('行下', '走走'),
+    ('分咗', '分了'),
+    ('摆啲', '摆些'),
+    ('点样', '怎么'),
+    ('点解', '为什么'),
+    ('边度', '哪里'),
+    ('今日', '今天'),
+    ('嘅', '的'),
+    ('喺', '在'),
+    ('冇', '没有'),
+    ('畀', '给'),
+    ('咗', '了'),
+    ('啲', '些'),
+    ('睇', '看'),
+    ('佢', '它'),
+    ('唔', '不'),
+)
+
+
+def deterministic_mandarin_subtitle(spoken_text):
+    """Clause-preserving 1-to-1 Cantonese -> Mandarin fallback that never drops clauses or numbers."""
+    out = _strip_parens(spoken_text).strip()
+    for src, dst in _DETERMINISTIC_YUE_TO_ZH:
+        out = out.replace(src, dst)
+    out = re.sub(r'(?<![体联关直派嫡世])系(?![统列数])', '是', out)
+    out = re.sub(r'(?<![共陪合协连随赞认不相反大一胡死])同(?![行学事伴胞意志步期时样等仁龄居情类款门窗桌床屋层区院])', '和', out)
+    return out
 
 
 def uses_mandarin_subtitles_for_dialect(dialect):
@@ -91,6 +161,29 @@ def mandarin_subtitle_issue(subtitle_text, spoken_text, dialect):
     found = _CANTONESE_SUBTITLE_MARKERS.findall(sub)
     if found:
         return f'标准普通话字幕仍残留粤语口语词（{"、".join(dict.fromkeys(found))}），请转为标准普通话。'
+    n_spk = _net_char_count(spoken)
+    n_sub = _net_char_count(sub)
+    if n_spk >= 8:
+        ratio = n_sub / n_spk
+        min_ratio = 0.78 if n_spk >= 14 else 0.72
+        max_ratio = 1.32 if n_spk >= 14 else 1.40
+        if ratio < min_ratio:
+            return (
+                f'标准普通话字幕字数过少（仅 {n_sub} 字，原粤语口播 {n_spk} 字），存在漏翻后半句或删减分句问题；'
+                '请按原句所有分句逐一 1 对 1 完整转为标准普通话，严禁缩写或省略后半句。'
+            )
+        if ratio > max_ratio:
+            return (
+                f'标准普通话字幕字数过多（{n_sub} 字，原粤语口播 {n_spk} 字），存在额外扩写；'
+                '请仅做 1 对 1 等义转换，不要补充原句没有的内容。'
+            )
+    spk_clauses = [c for c in re.split(r'[，,；;：:。！？!?]+', _strip_parens(spoken)) if _net_char_count(c) >= 4]
+    sub_clauses = [c for c in re.split(r'[，,；;：:。！？!?]+', _strip_parens(sub)) if _net_char_count(c) >= 4]
+    if len(spk_clauses) >= 2 and len(sub_clauses) < len(spk_clauses) and n_sub < n_spk * 0.90:
+        return (
+            f'标准普通话字幕分句数不足（仅 {len(sub_clauses)} 个分句，原粤语口播有 {len(spk_clauses)} 个分句），'
+            '请按原句逗号/分号逐分句完整写出普通话字幕，不得合并或漏掉后半句。'
+        )
     return ''
 
 
