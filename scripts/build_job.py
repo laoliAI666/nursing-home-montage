@@ -30,8 +30,8 @@ def _pick_focus(lines, typography, institution_terms=()):
                     return term
     return ''
 
-def _opening_avatar_window(text, first, last, chars, duration, fps, max_seconds=10.0):
-    """End opening digital human after the 1st complete sentence, capped at max_seconds."""
+def _opening_avatar_window(text, first, last, chars, duration, fps, max_seconds=10.0, *, min_seconds=0.0):
+    """End opening digital human after the 1st complete sentence, within [min_seconds, max_seconds]."""
     text = strip_parenthetical(text)
     cut = last
     avatar_text = text
@@ -46,6 +46,45 @@ def _opening_avatar_window(text, first, last, chars, duration, fps, max_seconds=
             return duration
         return min(math.ceil((chars[idx - 1]['end'] + .16) * fps) / fps, chars[idx]['start'] - .02)
     end = end_for(cut)
+    eff_min = min(min_seconds, max_seconds) if (min_seconds and max_seconds) else (min_seconds or 0.0)
+    if eff_min > 0 and end < eff_min and cut < last:
+        sent_ends = [m.end() for m in re.finditer(r'[。！？!?]', text)]
+        if not sent_ends or sent_ends[-1] < len(text):
+            sent_ends.append(len(text))
+        chosen = None
+        overshot = False
+        for pos in sent_ends:
+            n = len(clean(text[:pos]))
+            if not (cut - first) < n <= (last - first):
+                continue
+            cand_end = end_for(first + n)
+            if max_seconds and cand_end > max_seconds:
+                overshot = True
+                break
+            chosen = (first + n, cand_end, text[:pos].strip())
+            if cand_end >= eff_min:
+                break
+        if chosen is not None and chosen[1] >= eff_min:
+            cut, end, avatar_text = chosen
+        elif overshot:
+            clause_pick = None
+            for m in re.finditer(r'[，,；;。！？!?]', text):
+                n = len(clean(text[:m.end()]))
+                if not (cut - first) < n <= (last - first):
+                    continue
+                cand_end = end_for(first + n)
+                if max_seconds and cand_end > max_seconds:
+                    break
+                if cand_end >= eff_min:
+                    clause_pick = (first + n, cand_end, text[:m.end()].strip())
+                    if cand_end >= min(max_seconds or cand_end, 5.0):
+                        break
+            if clause_pick is not None:
+                cut, end, avatar_text = clause_pick
+            elif chosen is not None:
+                cut, end, avatar_text = chosen
+        elif chosen is not None:
+            cut, end, avatar_text = chosen
     if max_seconds and end > max_seconds:
         # Prefer the latest clause boundary within max_seconds (at least 3s).
         best_cut, best_end, best_text = None, None, None
@@ -60,6 +99,34 @@ def _opening_avatar_window(text, first, last, chars, duration, fps, max_seconds=
             cut, end, avatar_text = best_cut, best_end, best_text
         else:
             end = math.floor(max_seconds * fps) / fps
+    return cut, end, avatar_text
+
+
+def _resolve_opening_avatar_window(sentences, ranges, chars, duration, fps, max_seconds=10.0, min_seconds=4.2):
+    """Extend opening presenter across adjacent opening sentences when sentence 0 is shorter than min_seconds."""
+    first, last = ranges[0]
+    cut, end, avatar_text = _opening_avatar_window(
+        sentences[0]['text'], first, last, chars, duration, fps, max_seconds, min_seconds=min_seconds
+    )
+    eff_min = min(min_seconds, max_seconds) if (min_seconds and max_seconds) else (min_seconds or 0.0)
+    if eff_min <= 0 or end >= eff_min or len(sentences) <= 1:
+        return cut, end, avatar_text
+    combined = strip_parenthetical(sentences[0]['text']).strip()
+    for idx in range(1, len(sentences)):
+        piece = strip_parenthetical(sentences[idx]['text']).strip()
+        if not piece:
+            continue
+        sep = '' if (not combined or re.search(r'[，,；;：:。！？!?]$', combined)) else '，'
+        combined = combined + sep + piece
+        cand_last = ranges[idx][1]
+        cut, end, avatar_text = _opening_avatar_window(
+            combined, first, cand_last, chars, duration, fps, max_seconds, min_seconds=min_seconds
+        )
+        if end >= eff_min:
+            break
+        full_end = duration if cand_last >= len(chars) else chars[cand_last - 1]['end']
+        if max_seconds and full_end >= max_seconds:
+            break
     return cut, end, avatar_text
 
 def find_font(cfg):
@@ -305,11 +372,14 @@ def build(job):
     if mode in ('closing','both') and len(ranges)-1 not in indices:indices.append(len(ranges)-1)
     avatars=[]
     max_opening=cfg['avatar'].get('max_opening_seconds',10.0)
+    min_opening=cfg['avatar'].get('min_opening_seconds',4.2)
     for si in indices:
         first,last=ranges[si];prev_end=chars[first-1]['end'] if first else 0
         start=0 if si==0 else max(prev_end+.02,chars[first]['start']-cfg['avatar']['sentence_padding'])
         if si==0:
-            cut,end,avatar_text=_opening_avatar_window(plan['sentences'][si]['text'],first,last,chars,duration,fps,max_opening)
+            cut,end,avatar_text=_resolve_opening_avatar_window(
+                plan['sentences'],ranges,chars,duration,fps,max_opening,min_opening
+            )
             last_char_end=chars[min(cut,len(chars))-1]['end']
         else:
             end=duration if si==len(ranges)-1 else min(math.ceil((chars[last-1]['end']+.16)*fps)/fps,chars[last]['start']-.02)

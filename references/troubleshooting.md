@@ -20,7 +20,7 @@ ASR识别同音字不等于TTS读错。差异查看audio-check.json、alignment-
 
 ## 服务资源与凭据
 
-保留原始供应商code、message、request_id、resource和speaker绑定信息（脱敏），按当前接口文档核对。not granted优先查对应资源授权；resource mismatched还可能是资源／音色绑定不匹配，不能把55000000固定解释为未开通。适配和中转详见service-runtime.md。
+保留原始供应商code、message、request_id、resource和speaker绑定信息（脱敏），按当前接口文档核对。not granted优先查对应资源授权；resource mismatched还可能是资源／音色绑定不匹配，不能把55000000固定解释为未开通。OmniHuman 2.0（`realman_avatar_picture_omni20_cvtob`）底层模型要求驱动音频不少于 4 秒，开头窗口优先自然顺延相邻短句，仍不足 4.1 秒时自动补静音垫底并在抠像时按原句时长裁回。适配和中转详见service-runtime.md。
 
 ## 字体与交付
 

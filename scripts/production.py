@@ -58,6 +58,12 @@ def avatars(job,wait_seconds=45):
                 cache_avatar(job,key,c)
                 c=restore_avatar(job,key,record_path.parent)
                 write(record_path,c);completed.append(a['id']);continue
+        if run_dir.exists() and (run_dir/'run.json').is_file():
+            s=read(run_dir/'run.json')
+            if s.get('phase') in ('failed','submit_rejected'):
+                import time
+                archived=job/'runs'/(f"avatar-{a['id']}-{s['phase']}-{int(time.time())}-{os.urandom(2).hex()}")
+                run_dir.rename(archived)
         if run_dir.exists():
             s=read(run_dir/'run.json')
             if s['text']!=a['text']:raise RuntimeError('Avatar text changed; use a new version')

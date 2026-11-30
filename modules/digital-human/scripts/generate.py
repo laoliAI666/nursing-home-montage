@@ -25,7 +25,21 @@ def emit(value):
     print(json.dumps(sanitized(value), ensure_ascii=False, indent=2), flush=True)
 
 
-def ensure_audio(directory, state, imported=None):
+MIN_OMNI20_AUDIO_SECONDS = 4.1
+
+
+def _min_provider_audio_seconds(cfg, audio_only=False):
+    if audio_only:
+        return 0.0
+    avatar_cfg = (cfg or {}).get("avatar") or {}
+    explicit = avatar_cfg.get("min_audio_seconds")
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    req_key = str(avatar_cfg.get("req_key") or "")
+    return MIN_OMNI20_AUDIO_SECONDS if "omni20" in req_key else 0.0
+
+
+def ensure_audio(directory, state, imported=None, *, audio_only=False):
     cfg = state["config"]
     if not state.get("tts"):
         if imported:
@@ -52,10 +66,14 @@ def ensure_audio(directory, state, imported=None):
             emit({"status": "audio_needs_review", "run_dir": str(directory), "check": result,
                   "next": "修正发音后 revise；实际完成听审/独立核验后才可用 review 记录依据。"})
             return False
-    if state.get("submitted_audio"):
-        return True
-    duration = audio_duration(state["tts"]["file"])
+    min_audio = _min_provider_audio_seconds(cfg, audio_only=audio_only)
     target = state.get("target_seconds")
+    if target is not None and min_audio > 0 and target < 4.0:
+        raise RuntimeError("当前数字人模型要求音频时长至少 4 秒；请将 target_seconds 设为 4 秒及以上。")
+    if state.get("submitted_audio"):
+        if audio_only or target is not None or state.get("submitted_duration", 0) >= min_audio - 0.02:
+            return True
+    duration = audio_duration(state["tts"]["file"])
     if target is not None:
         if duration > target + 0.001 or target - duration > cfg["verification"]["max_tail_padding_seconds"]:
             state["phase"] = "duration_conflict"
@@ -67,6 +85,8 @@ def ensure_audio(directory, state, imported=None):
     args = ["ffmpeg", "-y", "-v", "error", "-i", state["tts"]["file"]]
     if target is not None:
         args += ["-af", f"apad=whole_dur={target}", "-t", target]
+    elif min_audio > 0 and duration < min_audio:
+        args += ["-af", f"apad=whole_dur={min_audio}", "-t", str(min_audio)]
     args += ["-vn", "-ar", "44100", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "160k", submitted]
     command(args)
     actual = audio_duration(submitted)
@@ -92,7 +112,7 @@ def continue_run(directory, state, wait_seconds, audio_only=False, imported=None
     if state["phase"] in ("submitting", "submission_unknown", "failed", "submit_rejected"):
         raise RuntimeError("此记录需要先核查失败/提交状态；不会自动重复提交。")
     if not state.get("task_id"):
-        if not ensure_audio(directory, state, imported):
+        if not ensure_audio(directory, state, imported, audio_only=audio_only):
             return 3
         if audio_only:
             emit({"status": "audio_ready", "audio": state["submitted_audio"], "run_dir": str(directory)})
