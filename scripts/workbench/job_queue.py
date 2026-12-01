@@ -271,7 +271,10 @@ class JobQueue:
             data,row=self.checked(ident,lease)
             self.reject_stopped_report(data,row)
             if row['status']!='running':raise ValueError('请由独立子 Agent 先 accept 领取，或结束已报告的作业')
-            if status=='needs_input' and not question:raise ValueError('需要补充时必须提供具体问题')
+            if status=='needs_input':
+                detail = str(question or '').strip()
+                message = (f'{message}：{detail}' if detail and detail not in str(message or '') else (detail or message or '当前条制作中断，可重试'))
+                status, question = 'failed', None
             if status=='completed':
                 if row['kind']=='planning':self.app.planning.verify(self.app.task(row['taskId']))
                 else:self.app.verify_job(Path(row['job']))
@@ -339,7 +342,6 @@ class JobQueue:
                 allow_non_head = self.app.workbench_host == 'local' and row.get('settled')
                 if not allow_non_head and (not head or head['id']!=ident):raise ValueError('只能处理队首，不能插队或越过更早的作业')
                 if row['status'] not in BLOCKED and not (action=='retry' and row['status']=='timed_out' and row.get('settled')):raise ValueError('当前作业无需重试')
-                if action=='retry' and row['status']=='needs_input':raise ValueError('请先在页面答复当前问题，再继续这一条')
                 if action=='answer':
                     if row['status']!='needs_input' or not str(answer or '').strip():raise ValueError('请填写当前问题的补充信息')
                     if row.get('answerPending'):raise ValueError('补充已保存，正在等待本条执行者结束')
@@ -387,10 +389,10 @@ class JobQueue:
                 except (OSError,ValueError):message='结束已确认，但交付核验发生变化，请检查后重试'
                 else:status='completed';message='制作与退出均已确认，可继续后续队列'
             if local and row['status']=='needs_input':
-                status='queued' if row.get('answerPending') else 'needs_input'
-                message='补充已保存，继续当前序号' if row.get('answerPending') else row['message']
-                if row.get('answerPending'):
-                    row.update(answerPending=False,question=None)
+                status='queued' if row.get('answerPending') else 'failed'
+                message='按原序号继续当前作业' if row.get('answerPending') else (row.get('question') or row['message'])
+                row.update(answerPending=False,question=None)
+                if status=='queued':
                     row.pop('deadline',None);row.pop('timeoutMinutes',None)
             if local and row['status']=='failed':
                 status='failed';message=row['message']
@@ -434,7 +436,7 @@ class JobQueue:
         prompt+=f"\n本条由独立原生子 Agent 执行，只处理这一条；不能派生 Agent。先读取 {self.app.skill/'references/workbench-channel.md'}，用原生文件 accept 领取，再用 run 请求执行。普通制作步骤与接口轮询由本地连续执行器完成；遇到内容、原片、排版及成片关卡时必须实际检查再记录审核。阶段0素材、1文案分镜、2配音数字人、3画面封面、4渲染检查、5打包。手工进度用本条带租约 op=report，不虚增百分比。\n"
         prompt+=f"\n仅在用户明确指定无页面且没有 HTTP 文件接收服务时，使用相同队列的 CLI：{prefix} accept {row['id']} --lease {shlex.quote(row['lease'])} --worker-id {row['id']}-g{row['generation']}；随后 {prefix} run {row['id']} --lease {shlex.quote(row['lease'])} --action ACTION。ACTION 与原生文件通道相同。需要审核时增加 --review-kind KIND --note-file 实际复核说明.txt --frames 实际检查帧。无页面模式不启动 HTTP。不要在有原生文件服务时先试 Bash。\n"
         prompt += '\n画面复核优先用联系图批量检查整体，再单独打开有疑点或文字看不清的原尺寸帧；合并可独立进行的读图与查询，避免重复成功步骤。仍保存并检查规范要求的素材、字幕与成片检查帧，不降低核验标准。\n'
-        prompt += '\n工作台任务需要用户决定时，用 needs_input 和 question 把完整问题及选项发到任务页，收到回执后立即退出。不要在宿主聊天里另开提问弹窗。恢复时读取 request.json 的 answer 和 answerQuestion，结合原问题理解数字选项或简短答复。\n'
+        prompt += '\n制作过程保持无人值守，基于已核验原文和素材自主完成，不要在任务页或聊天里向用户追问。确有无法恢复的错误时报告 failed 并说明原因。\n'
         if row['kind']=='video' and self.app.task(row['taskId']).get('planningRequired'):
             prompt += f"\n整批策划已批准。本条 plan.json 与 inventory.json 已准备，不重新 inventory、不另写一套文案；读取 {self.app.planning.folder(self.app.task(row['taskId']))/'approved.json'} 的索引及本条计划即可。需要改变已批准内容时报告问题，不静默改写。\n"
         prompt += f"\n优先使用本地原生文件通道：读取 {self.app.skill/'references/workbench-channel.md'}。本条 id={row['id']}，lease={row['lease']}，workerId={row['id']}-g{row['generation']}。先发送 accept。阶段执行用 op=run，逐视频 action=advance；只在返回 needs_review 时实际检查并记录对应审核，再继续 advance。策划使用 prepare-planning / planning-check。普通轮询由本地连续执行器完成。无需依赖 WorkBuddy 的 Bash/命令代理，不能自行绕过任何权限拒绝。\n"

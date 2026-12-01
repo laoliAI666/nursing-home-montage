@@ -143,8 +143,8 @@ renderTasks = function () {
   taskInstitution = st.institutionId;
   taskQuery = st.q;
 
-  main.innerHTML = `${heading('制作任务', '进度、补充信息与交付，都在这里接着处理。', `<a class="primary" href="#create">${icon('plus')} 新建制作</a>`)}
-    <div class="filter-tabs task-tabs" role="group" aria-label="按任务状态筛选">${[['all', '全部任务'], ['active', '进行中'], ['needs_input', '待补充'], ['pending', '待开始 / 已中断'], ['awaiting_acceptance', '待验收'], ['accepted', '已验收'], ['cancelled', '已停止']].map(([id, name]) =>
+  main.innerHTML = `${heading('制作任务', '进度、重试与交付，都在这里接着处理。', `<a class="primary" href="#create">${icon('plus')} 新建制作</a>`)}
+    <div class="filter-tabs task-tabs" role="group" aria-label="按任务状态筛选">${[['all', '全部任务'], ['active', '进行中'], ['pending', '待开始 / 已中断'], ['awaiting_acceptance', '待验收'], ['accepted', '已验收'], ['cancelled', '已停止']].map(([id, name]) =>
       `<button type="button" data-action="tasks-filter-paged" data-filter="${id}" class="${st.status === id ? 'active' : ''}" aria-pressed="${st.status === id}">${name}</button>`
     ).join('')}</div>
     <div class="page-tools paged-tools">

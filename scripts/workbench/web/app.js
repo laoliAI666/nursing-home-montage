@@ -37,8 +37,8 @@ let state, route = 'create', selectedTask, editPerson, personEditorDialog = null
 let createDraft = {};
 const main = $('#main');
 const labels = {create:'制作工作台', works:'我的作品', people:'我的数字人', settings:'服务设置', onboarding:'首次使用指南', task:'制作详情', preview:'成品预览'};
-const statusLabels = {draft:'待开始', queued:'等待接手', running:'制作中', needs_input:'需要补充', failed:'执行中断', interrupted:'可继续', cancelled:'已停止', timed_out:'制作超时', stopping:'正在停止', completed:'已完成'};
-function statusClass(status) { return status === 'completed' ? '' : ['needs_input','billing_hold','interrupted','queued','draft','stopping'].includes(status) ? 'warn' : ['failed','cancelled','timed_out'].includes(status) ? 'error' : 'neutral'; }
+const statusLabels = {draft:'待开始', queued:'等待接手', running:'制作中', needs_input:'执行中断', failed:'执行中断', interrupted:'可继续', cancelled:'已停止', timed_out:'制作超时', stopping:'正在停止', completed:'已完成'};
+function statusClass(status) { return status === 'completed' ? '' : ['billing_hold','interrupted','queued','draft','stopping'].includes(status) ? 'warn' : ['failed','needs_input','cancelled','timed_out'].includes(status) ? 'error' : 'neutral'; }
 function badge(text, cls = '') { return `<span class="badge ${cls}">${E(text)}</span>`; }
 function notify(message, error = false) { const el = $('#toast'); clearTimeout(toastTimer); el.textContent = message; el.classList.toggle('error', error); el.hidden = false; toastTimer = setTimeout(() => el.hidden = true, error ? 6500 : 3800); }
 async function api(path, data, options = {}) {
@@ -1261,11 +1261,9 @@ function renderTask() {
   const media = t.results.filter(r=>r.video);
   const running = ['queued','running','stopping'].includes(t.status);
   main.innerHTML = `<a href="#works" class="back-link">${icon('arrow-right')} 返回我的作品</a><div class="detail-top"><div><h1>${E(t.title)}</h1><p>${E(t.personName)} · ${t.count} 条视频 · ${new Date(t.created * 1000).toLocaleString('zh-CN')}</p></div><div>${badge(statusLabels[t.status],statusClass(t.status))} <button class="secondary" data-action="open-folder" data-id="${t.id}">${icon('folder')} 打开文件夹</button></div></div><div id="task-stages">${stages(t.phase,running)}</div><div class="detail-layout"><div><section class="panel"><div id="task-current">${taskCurrent(t)}</div><div id="task-controls">${taskControls(t)}</div><div class="section-heading" style="margin-top:25px"><h2 style="font-size:13px">制作动态</h2><span class="subtle" style="font-size:11px">只显示实际制作记录</span></div><div class="event-log" id="event-log">${eventLog(t)}</div><details class="task-brief"><summary>查看本次制作要求</summary><p>${E(t.requirements || '按机构素材完整介绍，使用默认制作规范。')}</p>${t.facts ? `<p>${E(t.facts)}</p>` : ''}<div class="path">素材：${E(t.source)}<br>工程：${E(t.job)}</div></details></section></div><div id="task-preview">${media.length||!Object.keys(t.productDeletions||{}).length?previewPanel(media[0]||t.results[0],t):''}${media.length&&['completed','awaiting_acceptance','accepted'].includes(t.status) ? `<div class="panel" style="margin-top:20px"><h2 style="font-size:15px">带上作品，去发布吧。</h2><p class="subtle">发布包包含视频、封面和发布文案。封面与内容可直接在工作台修改。</p>${media.map(r => `<a class="primary wide" href="${E(r.package)}" download>${icon('download')} 下载${t.count > 1 ? '第 ' + (r.index + 1) + ' 条' : ''}发布包</a>`).join('')}</div>` : ''}</div></div>`;
-  bindAnswer();
 }
-function taskCurrent(t) {return `<div class="current-step"><span>${icon(['completed','awaiting_acceptance','accepted'].includes(t.status) ? 'check' : t.status === 'needs_input' ? 'help' : 'clapper')}</span><div><h2>${['completed','awaiting_acceptance','accepted'].includes(t.status) ? '制作完成，故事准备好了。' : t.status === 'draft' ? '要求已保存，准备开始。' : t.status === 'needs_input' ? '补充一点信息，就能继续。' : E(state.config.phases[Math.min(t.phase,5)])}</h2><p>${E(t.message)}</p></div></div>`;}
+function taskCurrent(t) {return `<div class="current-step"><span>${icon(['completed','awaiting_acceptance','accepted'].includes(t.status) ? 'check' : 'clapper')}</span><div><h2>${['completed','awaiting_acceptance','accepted'].includes(t.status) ? '制作完成，故事准备好了。' : t.status === 'draft' ? '要求已保存，准备开始。' : E(state.config.phases[Math.min(t.phase,5)])}</h2><p>${E(t.message)}</p></div></div>`;}
 function taskControls(t) {
-  if (t.status === 'needs_input') return `<form id="answer-form" class="question-box"><h3>需要你确认</h3><p>${E(t.question || '请补充本次制作需要的信息。')}</p><textarea name="answer" aria-label="补充制作所需的信息" placeholder="在此填写答复" required></textarea><button type="submit" class="primary">提交答复 ${icon('arrow-right')}</button></form>`;
   if (t.status === 'stopping') return '<p class="inline-note">已请求停止，等待当前阶段结束。已有文件和云端任务 ID 会保留。</p>';
   if (['running','queued'].includes(t.status)) return `<button class="danger-button" data-action="cancel-task" data-id="${t.id}">${icon('stop')} 请求停止制作</button><p class="form-help">已提交的云端任务会保留，恢复时先查询已有结果。</p>`;
   if (!['completed','awaiting_acceptance','accepted'].includes(t.status)) {
@@ -1284,7 +1282,6 @@ function refreshEventLog(log, task) {
   log.innerHTML = eventLog(task);
   log.scrollTop = scrollTop <= 2 ? 0 : Math.max(0, scrollTop + log.scrollHeight - scrollHeight);
 }
-function bindAnswer() {const form = $('#answer-form'); if(form)form.addEventListener('submit', async e => {e.preventDefault();await busy(form.querySelector('button'), async () => {try {await api(`/api/tasks/${selectedTask}/answer`,{answer:form.elements.answer.value});await refresh(false);renderTask();}catch(err){notify(err.message,true);}});});}
 function renderOnboarding() {
   const local = state.config.agent.mode === 'local';
   const steps = [
@@ -1301,7 +1298,7 @@ function renderOnboarding() {
 function previewReviewNotices(result) {
   const notices = result?.reviewNotices || [];
   if (!notices.length) return '';
-  const names = {content:'口播文案', voice:'配音核对', shots:'画面分镜', cover:'封面', provider:'数字人原片', layout:'排版', contrast:'对比度', final:'成片'};
+  const names = {content:'口播文案', duration:'时长提醒', voice:'配音核对', shots:'画面分镜', cover:'封面', provider:'数字人原片', layout:'排版', contrast:'对比度', final:'成片'};
   return `<details class="panel preview-review-notices"><summary>制作复核提醒（${notices.length}）</summary><ul>${notices.map(({stage,text})=>`<li><strong>${E(names[stage] || '画面')}</strong> ${E(text)}</li>`).join('')}</ul></details>`;
 }
 function renderPreview() {

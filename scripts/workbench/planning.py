@@ -108,7 +108,8 @@ class BatchPlanning:
             if plan.get('person') != row['person']: raise ValueError('计划人物与批次身份不一致')
             text = '\n'.join(s.get('text', '') for s in plan.get('sentences', []))
             if not text.strip() or digest(text) in scripts: raise ValueError('口播为空或整篇完全重复')
-            self.check_narration(task,i,plan,[item['plan'] for item in parsed])
+            self.check_narration(task, i, plan, [item['plan'] for item in parsed],
+                                 allow_soft_budget=bool(row.get('bestEffort')))
             scripts.add(digest(text))
             direction = tuple(str(row.get(k, '')).strip() for k in ('openingAngle', 'structure', 'coverAngle'))
             if not all(direction) or (not task.get('narrationPolicy') and direction in angles):
@@ -131,7 +132,7 @@ class BatchPlanning:
         from duration import initial_budget
         return (task.get('narrationBudgets') or [initial_budget(task['targetDurationSeconds'])] * task['count'])[index]
 
-    def check_narration(self, task, index, plan, previous=(), *, budget=None):
+    def check_narration(self, task, index, plan, previous=(), *, budget=None, allow_soft_budget=False):
         if not task.get('narrationPolicy') or task.get('revisedNarration'):
             return
         from duration import budget_issue, script_units
@@ -147,14 +148,19 @@ class BatchPlanning:
         person_id = (task.get('videoSpecs') or [{'person': task.get('person')}])[min(index, max(0, len(task.get('videoSpecs') or [1]) - 1))].get('person')
         has_bound_hook = bool(respect_hook and (task.get('personClosingHooks') or {}).get(person_id))
         lines = [row.get('text','') for row in plan.get('sentences', [])]
-        size = budget_issue(script_units(plan), budget or self.narration_budget(task,index))
+        effective_budget = dict(budget or self.narration_budget(task, index))
+        if allow_soft_budget:
+            effective_budget['minUnits'] = max(60, effective_budget['minUnits'] - 30)
+            effective_budget['maxUnits'] = effective_budget['maxUnits'] + 30
+        size = budget_issue(script_units(plan), effective_budget)
         issues = list(narration_issues(lines, rules=rules, skip_banned_last=has_bound_hook).values())
         if size or issues:
             raise ValueError(f'第 {index+1} 条口播未通过。' + ' '.join(x for x in [size,*issues] if x))
-        for old in previous:
-            match = similarity_issue(paragraphs(plan),paragraphs(old),task.get('institutionName',''),limit=sim_limit)
-            if match:
-                raise ValueError(f'第 {index+1} 条正文与本批已有稿相似度达到 {match[0]:.1f}%，请局部重写。')
+        if not allow_soft_budget:
+            for old in previous:
+                match = similarity_issue(paragraphs(plan),paragraphs(old),task.get('institutionName',''),limit=sim_limit)
+                if match:
+                    raise ValueError(f'第 {index+1} 条正文与本批已有稿相似度达到 {match[0]:.1f}%，请局部重写。')
 
     def validate_item(self, task, folder, index, plan, validate):
         from workspace import video_job

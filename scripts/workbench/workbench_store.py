@@ -857,7 +857,7 @@ class WorkbenchStore:
             if status == "active":
                 clauses.append("status IN ('running','queued','stopping')")
             elif status == "pending":
-                clauses.append("status IN ('draft','interrupted','failed')")
+                clauses.append("status IN ('draft','interrupted','failed','needs_input')")
             elif status == "completed":
                 clauses.append("status IN ('completed','partial','awaiting_acceptance','accepted')")
             elif status == "cancelled":

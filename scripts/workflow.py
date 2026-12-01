@@ -839,6 +839,8 @@ def fit_voice_duration(audio, out, cfg, target):
         return audio, {}
     rate = minute_tempo(original, lead, fps) if target == MINUTE_TARGET else None
     if rate is None or rate <= 1:
+        if os.environ.get('MONTAGE_ALLOW_DURATION_OVERRUN') == '1':
+            return audio, {}
         return audio, {'durationAdjustmentRequired':duration}
 
     sped = out/'narration-tempo.mp3'
@@ -848,6 +850,8 @@ def fit_voice_duration(audio, out, cfg, target):
     fitted = frame_duration(decoded_duration(temp), lead, fps)
     if not within_target(fitted, target):
         temp.unlink()
+        if os.environ.get('MONTAGE_ALLOW_DURATION_OVERRUN') == '1':
+            return audio, {}
         return audio, {'durationAdjustmentRequired':duration}
     temp.replace(sped)
     return sped, {'tempoAdjustment':{'rate':rate,'beforeSeconds':duration,'afterSeconds':fitted,

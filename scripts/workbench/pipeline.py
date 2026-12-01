@@ -131,8 +131,11 @@ class Pipeline:
         task = self.app.task(row['taskId'])
         target = task.get('targetDurationSeconds')
         env.pop('MONTAGE_TARGET_DURATION_SECONDS', None)
+        env.pop('MONTAGE_ALLOW_DURATION_OVERRUN', None)
         if action == 'voice' and target is not None:
             env['MONTAGE_TARGET_DURATION_SECONDS'] = str(target)
+            if self.read(job / 'duration-revision.json', {}).get('acceptedOutsideTarget'):
+                env['MONTAGE_ALLOW_DURATION_OVERRUN'] = '1'
         if row['kind'] == 'video' and (output := delivery_folder(task,row['index'])):
             env['MONTAGE_WORKBENCH_DELIVERY'] = str(output)
         else:
@@ -221,11 +224,12 @@ class Pipeline:
             if current['status']=='stopping':
                 self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
             if step in journal['steps']: continue
-            if step == 'build' and target is not None and (job/'voice.json').is_file():
+            accepted_outside = bool(self.read(job / 'duration-revision.json', {}).get('acceptedOutsideTarget'))
+            if step == 'build' and target is not None and not accepted_outside and (job/'voice.json').is_file():
                 duration = measured_duration(job, self.read)
                 if not within_target(duration, target, legacy_minute=legacy_minute):
                     return {'state':'revise_duration','duration':duration,'target':target}
-            if step in ('final-review', 'package') and target is not None:
+            if step in ('final-review', 'package') and target is not None and not accepted_outside:
                 rendered = self.read(job/'verification.json', {}).get('duration')
                 if rendered is not None and not within_target(rendered, target, legacy_minute=legacy_minute):
                     raise ValueError(f'成片实测 {rendered:.1f} 秒，本条要求 {duration_rule(target)}。')
@@ -366,17 +370,24 @@ class Pipeline:
                 if not person or person.get('speaker') != voice_cfg.get('speaker'):
                     return
                 existing = person.get('narration_reference') or {}
-                if (existing.get('speaker') == person.get('speaker')
-                        and existing.get('speech_rate') == person.get('speech_rate')
-                        and (existing.get('voice_dialect') or '') == (person.get('voice_dialect') or '')
-                        and existing.get('baseline')):
+                same_voice = (
+                    existing.get('speaker') == person.get('speaker')
+                    and existing.get('speech_rate') == person.get('speech_rate')
+                    and (existing.get('voice_dialect') or '') == (person.get('voice_dialect') or '')
+                )
+                if same_voice and existing.get('baseline'):
                     return
-                if (existing.get('speaker') == person.get('speaker')
-                        and existing.get('speech_rate') == person.get('speech_rate')
-                        and (existing.get('voice_dialect') or '') == (person.get('voice_dialect') or '')
-                        and existing.get('characters_per_second')):
-                    return
-                lower, upper = max(140, round(54 * cps)), round(68 * cps)
+                prev_cps = existing.get('characters_per_second') if same_voice else None
+                prev_samples = int(existing.get('samples') or 1) if (same_voice and isinstance(prev_cps, (int, float))) else 0
+                if isinstance(prev_cps, (int, float)) and 1.5 <= prev_cps <= 8.0 and prev_samples > 0:
+                    alpha = max(0.3, 1.0 / (prev_samples + 1))
+                    smoothed_cps = round(prev_cps * (1.0 - alpha) + cps * alpha, 5)
+                    samples = min(prev_samples + 1, 50)
+                else:
+                    smoothed_cps = cps
+                    samples = 1
+                lower = max(140, round(58 * smoothed_cps))
+                upper = max(lower + 25, round(68 * smoothed_cps))
                 person['narration_reference'] = {
                     'purpose': '工作台按实测配音自动校准的写稿容量参考；人物、方言或语速变化后自动更新。',
                     'speaker': person.get('speaker'),
@@ -384,8 +395,10 @@ class Pipeline:
                     'voice_dialect': person.get('voice_dialect') or '',
                     'spoken_characters': spoken,
                     'voice_duration_seconds': round(raw_seconds, 3),
-                    'characters_per_second': cps,
-                    'draft_characters': round(61 * cps),
+                    'characters_per_second': smoothed_cps,
+                    'last_characters_per_second': cps,
+                    'samples': samples,
+                    'draft_characters': round(62 * smoothed_cps),
                     'draft_character_range': [lower, upper],
                     'target_duration_seconds': [55, 70],
                 }

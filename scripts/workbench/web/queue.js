@@ -124,9 +124,7 @@ function queueButton(row,options={}){
     return (cancelling?'<button class="text-button" disabled aria-label="取消已提交，等待执行者退出确认">取消中</button>':'<span class="subtle">制作完成，等待执行者退出</span>')+confirm+inspect;
   }
   if(row.status==='billing_hold')return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${row.settled?'':'disabled'}>充值后继续</button>`+cancel;
-  if(['failed','interrupted'].includes(row.status))return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${!row.settled?'disabled':''}>${!row.settled?'等待当前制作结束':planning?'重试策划':'重试当前条'}</button>`+cancel+inspect;
-  if(row.answerPending)return '<span class="subtle">补充已保存，等待当前制作结束</span>'+inspect;
-  if(row.status==='needs_input')return `<a class="secondary" href="#task/${row.taskId}">补充信息</a>`+cancel+inspect;
+  if(['failed','interrupted','needs_input'].includes(row.status))return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${!row.settled?'disabled':''}>${!row.settled?'等待当前制作结束':planning?'重试策划':'重试当前条'}</button>`+cancel+inspect;
   return row.status==='queued'&&!planning?`<button class="text-button" data-action="queue-cancel" data-id="${row.id}">取消排队</button>`:cancel+inspect;
 }
 function queueStatusLabel(row){
@@ -197,12 +195,11 @@ function overviewAlerts(queue, head, groups) {
   const billing = queue.items.filter(row=>row.kind==='video'&&row.status==='billing_hold');
   const alerts = [];
   if (queue.paused && head) {
-    const title = head.status==='needs_input' ? '队首需要补充信息'
-      : head.kind==='planning' ? '批次策划中断' : '队首制作中断';
+    const title = head.kind==='planning' ? '批次策划中断' : '队首制作中断';
     const message = queueDisplayMessage(head).split('\n',1)[0].trim();
     const summary = message.length > 100 ? message.slice(0,100)+'…' : message;
     alerts.push(overviewNotice(title,summary,
-      `<a class="text-button" href="${queueItemLink(head)}">查看并处理 ${icon('arrow-right')}</a>`,head.status==='failed'));
+      `<a class="text-button" href="${queueItemLink(head)}">查看并处理 ${icon('arrow-right')}</a>`,['failed','needs_input'].includes(head.status)));
   }
   if (billing.length) {
     alerts.push(overviewNotice(`MiniMax 余额不足 · ${billing.length} 条视频等待充值`,
@@ -210,7 +207,7 @@ function overviewAlerts(queue, head, groups) {
   }
   const shownTask = queue.paused ? head?.taskId : null;
   if (groups.attention.some(task=>task.id!==shownTask && task.status!=='billing_hold')) {
-    alerts.push(overviewNotice('还有批次需要处理','查看中断、超时或待补充信息的批次。',
+    alerts.push(overviewNotice('还有批次需要处理','查看中断或超时的批次。',
       '<button class="text-button" data-action="overview-open" data-metric="attention">查看待处理</button>'));
   }
   return alerts.join('');
@@ -357,9 +354,8 @@ function taskAnswerNotice(t) {
 }
 taskControls=function(t){
   if(t.queueItems?.length){
-    if(t.status==='needs_input')return taskAnswerNotice(t)||taskControlsBeforeQueue(t);
-    if(inFlight.includes(t.status))return `${taskAnswerNotice(t)}<button class="danger-button" data-action="cancel-task" data-id="${t.id}">取消本批剩余制作</button><p class="form-help">当前条需等确认停止；本批尚未开始的条目直接取消，已有成品保留。</p>`;
-    if(['failed','interrupted'].includes(t.status))return `<button class="primary" data-action="start-task" data-id="${t.id}">继续队首这一条</button>`;
+    if(inFlight.includes(t.status))return `<button class="danger-button" data-action="cancel-task" data-id="${t.id}">取消本批剩余制作</button><p class="form-help">当前条需等确认停止；本批尚未开始的条目直接取消，已有成品保留。</p>`;
+    if(['failed','interrupted','needs_input'].includes(t.status))return `<button class="primary" data-action="start-task" data-id="${t.id}">继续队首这一条</button>`;
     return '';
   }
   if(t.status==='draft')return `<button class="primary" data-action="start-task" data-id="${t.id}">提交到队尾 ${icon('arrow-right')}</button>`;
@@ -391,7 +387,7 @@ eventLog = function(t) {
 const taskCurrentBeforeQueue=taskCurrent;
 taskCurrent=function(t){if(t.queueItems?.length&&['queued','partial','cancelled','timed_out'].includes(t.status)){const label=t.status==='queued'?'已排队，等待按顺序开始':t.status==='partial'?'本批已结束，完成的作品已保留':'本次制作已停止';return `<div class="current-step"><span>${icon(t.status==='partial'?'check':'clapper')}</span><div><h2>${label}</h2><p>${E(t.message)}</p></div></div>`;}return taskCurrentBeforeQueue(t);};
 const taskBeforeQueue=renderTask;
-renderTask=function(){taskBeforeQueue();const t=state.tasks.find(x=>x.id===selectedTask);if(!t?.queueItems?.length)return;const stageArea=$('#task-stages');if(['partial','cancelled','timed_out'].includes(t.status))stageArea.hidden=true;else if(t.status==='queued'&&t.queueItems.every(x=>!x.phase))stageArea.innerHTML=stages(-1,false);stageArea.insertAdjacentHTML('afterend',batchItems(t));if(t.status==='needs_input'){const question=document.createElement('section');question.className='panel queue-question-panel';question.append($('#task-current'),$('#task-controls'));stageArea.before(question);}};
+renderTask=function(){taskBeforeQueue();const t=state.tasks.find(x=>x.id===selectedTask);if(!t?.queueItems?.length)return;const stageArea=$('#task-stages');if(['partial','cancelled','timed_out'].includes(t.status))stageArea.hidden=true;else if(t.status==='queued'&&t.queueItems.every(x=>!x.phase))stageArea.innerHTML=stages(-1,false);stageArea.insertAdjacentHTML('afterend',batchItems(t));};
 const refreshBeforeQueue=refresh;
 refresh=async function(paint=true,force=false){
   const oldQueue=state?.queue, oldAgent=state?.config.agent;

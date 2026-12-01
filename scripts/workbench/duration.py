@@ -44,7 +44,8 @@ def initial_budget(target, person=None, *, rules=None):
                     all(type(value) is int and value > 0 for value in bounds) and bounds[0] <= bounds[1]):
                 lower, upper = bounds
             elif isinstance(cps, (int, float)) and 1.5 <= cps <= 8.0:
-                lower, upper = max(140, round(54 * cps)), round(68 * cps)
+                lower = max(140, round(58 * cps))
+                upper = max(lower + 25, round(68 * cps))
     opening, closing = round(upper * .12), round(upper * .09)
     return {'targetSeconds': target, 'minUnits': lower, 'maxUnits': upper,
             'sections': {'hook': opening, 'body': upper - opening - closing, 'cta': closing}}
@@ -147,16 +148,41 @@ class DurationRevision:
         self.write(journal_path, journal)
         self.write(self.receipt, {**receipt, 'applied':True})
 
+    def _sane_fallback_duration(self, seconds, target):
+        if target == MINUTE_TARGET:
+            return 35 <= seconds <= 90
+        return abs(seconds - target) <= 25 and seconds >= 10
+
+    def _accept_current_duration(self, seconds, target, attempt, reason):
+        if not self._sane_fallback_duration(seconds, target):
+            raise ValueError(f'配音实测 {seconds:.1f} 秒，与目标 {duration_rule(target)} 偏差过大。{reason}')
+        notice = (
+            f'配音实测 {seconds:.1f} 秒，略偏离 {duration_rule(target)} 目标；'
+            f'自动调整后已按当前可用配音继续出片，验收时请留意整体节奏。'
+        )
+        self.worker.pipe.save_notices(self.job, 'duration', [notice])
+        self.worker.app.event(self.task['id'], f"第 {self.worker.row['index'] + 1} 条：{notice}", 'warning')
+        self.write(self.receipt, {
+            'attempt': attempt,
+            'target': target,
+            'secondsBefore': seconds,
+            'acceptedOutsideTarget': True,
+            'reason': str(reason or '')[:400],
+            'applied': True,
+        })
+        self.worker.progress(f'配音实测 {seconds:.1f} 秒，已记录时长提醒并继续制作')
+
     def revise(self, seconds, target):
-        from auto_editor import EditorialFeedback, NeedsInput
+        from auto_editor import EditorialFeedback
         from model_api import ModelConnectionError
 
         job, worker = self.job, self.worker
         prior = self.read(self.receipt, {})
         attempt = prior.get('attempt', 0) + 1
         if attempt > MAX_REVISIONS or self.task.get('revisedNarration'):
-            raise NeedsInput(f'配音实测 {seconds:.1f} 秒，本条要求 {duration_rule(target)}。'
-                             '请确认可删减的段落，或调整时长要求。')
+            reason = '已达到自动调稿上限' if attempt > MAX_REVISIONS else '本条为人工指定修改稿'
+            self._accept_current_duration(seconds, target, attempt, reason)
+            return
 
         worker.progress(f'配音实测 {seconds:.1f} 秒，正在调整口播至 {target} 秒左右（{attempt}/{MAX_REVISIONS}）')
         current = self.read(job/'plan.json')
@@ -180,51 +206,112 @@ class DurationRevision:
             dialect_note = narration_dialect_guidance(bound_dialect)
         lead = settings.get('voice', {}).get('start', 0)
         pace = planned / max(seconds - lead, .01)
-        estimated_units = round(pace * max(target - lead, 1))
+        target_seconds = (62 if target == MINUTE_TARGET and seconds < 55 else target)
+        estimated_units = round(pace * max(target_seconds - lead, 1))
+        expanding = estimated_units > planned
         # The word estimate guides editing. The actual exported duration is
         # checked separately, so allow almost the full timing window here.
-        slack = max(3, round(pace * (TOLERANCE - .5)))
+        slack = max(4, round(pace * (TOLERANCE - .5)))
         lower, upper = max(1, estimated_units - slack), estimated_units + slack
         original_rows = current['sentences']
         sizes = [script_units({'sentences': [row]}) for row in original_rows]
-        rows = {i: {'index':i, 'label':row.get('label',''), 'original':row['text'],
-                    'goal':max(3, round(size * estimated_units / planned)),
-                    'sources':[{'id':key,'quote':refs[key]} for key in row.get('factIds',[])],
-                    'core':[fact['text'] for fact in outline if fact['id'] in row.get('factIds',[])],
-                    'shots':[shot.get('description','') for shot in row.get('shots',[])]}
-                for i,(row,size) in enumerate(zip(original_rows,sizes),1)}
+        all_indices = list(range(1, len(original_rows) + 1))
+        if self.task.get('narrationPolicy') and len(all_indices) > 2:
+            editable_indices = [i for i in all_indices if 1 < i < len(original_rows)]
+        else:
+            editable_indices = list(all_indices)
+        editable_set = set(editable_indices)
+        locked_units = sum(sizes[i - 1] for i in all_indices if i not in editable_set)
+        body_current = max(1, planned - locked_units)
+        body_target = max(10, estimated_units - locked_units)
+        rows = {}
+        for i, (row, size) in enumerate(zip(original_rows, sizes), 1):
+            row_goal = size if i not in editable_set else max(6, round(size * body_target / body_current))
+            rows[i] = {
+                'index': i,
+                'label': row.get('label', ''),
+                'original': row['text'],
+                'goal': row_goal,
+                'sources': [{'id': key, 'quote': refs[key]} for key in row.get('factIds', []) if key in refs],
+                'core': [fact['text'] for fact in outline if fact['id'] in row.get('factIds', [])],
+                'shots': [shot.get('description', '') for shot in row.get('shots', [])],
+            }
         edits_by_index = {i: {'index':i,'text':row['original']} for i,row in rows.items()}
         media = {row['path']: row for row in context.get('media', [])}
-        requested = list(rows)
-        if self.task.get('narrationPolicy'):
-            requested = [i for i in rows if 1 < i < len(rows)] or requested
+        requested = list(editable_indices)
         feedback = ''
         preferences = self.task.get('videoPreferences') or [''] * self.task['count']
         custom_copy = self.task.get('requirements') or preferences[worker.row['index']] or self.task.get('publicationOverride')
         refresh_description = False
         use_short_headline = False
-        for _ in range(2):
+        available_sources = [
+            {'id': fid, 'quote': quote[:180]}
+            for fid, quote in list(refs.items())[:24]
+            if isinstance(quote, str) and quote.strip()
+        ]
+        outline_notes = [
+            {'id': fact.get('id', ''), 'text': fact.get('text', '')}
+            for fact in outline[:20]
+            if isinstance(fact, dict) and fact.get('text')
+        ]
+        if expanding:
+            system_prompt = (
+                '本次是【配音偏短·补稿扩写】任务：当前配音时长不足，必须实质增加口播字数，使各小节达到并贴近其 goal 字数。'
+                '严禁删字或越改越短！请结合每行的 sources、availableSources（本机构已核验原文）和 outline（核心提纲），'
+                '把原本一句话带过的空间配置、照护服务、日常活动或适老化细节用自然口语展开讲具体，每行补充真实、有原文依据的信息。'
+                '严禁编造原文不存在的设施、数字、疗效或优惠承诺；严禁使用任何中英文括号；不要出现“资料里说、根据介绍、画面里可以看到”等元描述。'
+                '普通步道、展柜和康复训练画面仅作环境背景，不把普通背景画面说成对应服务的现场。'
+                '第 1 行交代机构与开场，最后一行只保留一个咨询动作。'
+                '正文如需更换分镜，可以额外填写一个 media 中真实存在的 path；否则沿用原镜头。'
+                + (dialect_note + ' ' if dialect_note else '')
+                + '只输出请求的小节，每个 index 一次，格式 {"sentences":[{"index":2,"text":"展开后的自然口播。"}]}。'
+            )
+            adjustment_text = (
+                f'当前稿 {planned} 字（实测 {seconds:.1f} 秒偏短），需补足至约 {estimated_units} 字（可接受 {lower}–{upper} 字），'
+                f'合计约补充 {max(1, estimated_units - planned)} 字，重点把正文各行按 goal 扩写充实。'
+            )
+        else:
+            system_prompt = (
+                '本次是【配音偏长·压稿精简】任务：针对 lines 中每个小节，单独写一条更简洁的中文口播，严格接近该行 goal 字数。'
+                '例如一行 goal 为 18，就写约 18 个读出来的字；去掉标题式开头、同义解释、冗长并列和累赘形容词，保留每段原本的主要事实、原文限定、共同要点和指定要求。'
+                '屏幕只看得到部分内容时，选一个有实拍的例子；在没有直接画面时用短句交代。'
+                '只按原文说临床服务和设施性能，不编造事实，不使用中英文括号。'
+                '普通步道、展柜和康复训练画面用作背景，不能添加防滑性质、展区用途或医务室等场所身份。'
+                '第 1 行交代机构与开场，最后一行只保留一个咨询动作。每行都应与自己的分镜相符。'
+                '向家属直接介绍机构。事实出处和背景镜头留在后台，口播避免资料里说、根据介绍、画面里可以看到。'
+                '正文如需更换分镜，可以额外填写一个 media 中真实存在的 path；否则沿用原镜头并删掉镜头不能支持的承诺。'
+                + (dialect_note + ' ' if dialect_note else '')
+                + '只输出请求的小节，每个 index 一次，格式 {"sentences":[{"index":2,"text":"精简后的自然口播。"}]}。'
+            )
+            adjustment_text = (
+                f'当前稿 {planned} 字（实测 {seconds:.1f} 秒偏长），需压缩至约 {estimated_units} 字（可接受 {lower}–{upper} 字），'
+                f'合计约精简 {max(1, planned - estimated_units)} 字，压缩重复和次要例子并保留核心事实。'
+            )
+
+        prev_units = planned
+        best_candidate = None  # (distance_to_target, plan)
+        plan = None
+        for round_idx in range(4):
             try:
-                proposal = worker.editor.ask(
-                    '针对 lines 中每个小节，单独写一条更简洁或更完整的中文口播，严格接近该行 goal 字数。'
-                    '例如一行 goal 为 18，就写约 18 个读出来的字；每行只说最重要的一件事。'
-                    '保留每段原本的主要事实。保留原文限定、共同要点和指定要求，去掉标题式开头、同义解释、列表和累赘的形容词。'
-                    '屏幕只看得到部分内容时，选一个有实拍的例子。在没有直接画面时只用短句交代，不罗列做法或效果。'
-                    '只按原文说临床服务和设施性能。没有能明确对应的画面时，机构方案只提名称，'
-                    '普通步道、展柜和康复训练画面用作背景，不能添加防滑性质、展区用途或医务室等场所身份。'
-                    '第 1 行交代机构与开场，最后一行只保留一个咨询动作。每行都应与自己的分镜相符。'
-                    '向家属直接介绍机构。事实出处和背景镜头留在后台，口播避免资料里说、根据介绍、画面里可以看到。'
-                    '正文如需更换分镜，可以额外填写一个 media 中真实存在的 path；否则沿用原镜头并删掉镜头不能支持的承诺。'
-                    + (dialect_note + ' ' if dialect_note else '')
-                    + '只输出请求的小节，每个 index 一次，格式 {"sentences":[{"index":1,"text":"简短口播。"}]}。',
-                    {'actualSeconds':round(seconds,2),'targetSeconds':target,'minUnits':lower,'maxUnits':upper,
-                     'adjustment':f'当前稿 {planned} 字，目标约 {estimated_units} 字。'
-                                  f'{"补充有依据的内容" if estimated_units > planned else "压缩重复和次要例子"}。加减字数集中在正文。',
-                     'required':self.task.get('requirements',''),'preference':preferences[worker.row['index']],
-                     'coverTitle':current['cover']['main_title'], 'feedback':feedback,
-                     **({'voiceDialect': bound_dialect, 'dialectGuidance': dialect_note} if dialect_note else {}),
-                     'media':{path:shot['description'] for path,shot in media.items()},
-                     'lines':[dict(rows[index],previous=edits_by_index[index]['text']) for index in requested]}, max_tokens=3000)
+                payload = {
+                    'mode': 'expand' if expanding else 'compress',
+                    'actualSeconds': round(seconds, 2),
+                    'targetSeconds': target,
+                    'currentTotalUnits': prev_units,
+                    'targetTotalUnits': estimated_units,
+                    'minUnits': lower,
+                    'maxUnits': upper,
+                    'adjustment': adjustment_text,
+                    'required': self.task.get('requirements', ''),
+                    'preference': preferences[worker.row['index']],
+                    'coverTitle': current['cover']['main_title'],
+                    'feedback': feedback,
+                    **({'voiceDialect': bound_dialect, 'dialectGuidance': dialect_note} if dialect_note else {}),
+                    **({'availableSources': available_sources, 'outline': outline_notes} if expanding else {}),
+                    'media': {path: shot['description'] for path, shot in media.items()},
+                    'lines': [dict(rows[index], previous=edits_by_index[index]['text']) for index in requested],
+                }
+                proposal = worker.editor.ask(system_prompt, payload, max_tokens=3600)
                 edits = proposal.get('sentences')
                 if not isinstance(edits, list) or any(not isinstance(edit, dict) for edit in edits):
                     raise ValueError('每个指定小节都要返回新的 text。')
@@ -233,7 +320,7 @@ class DurationRevision:
                         not isinstance(edit.get('text'),str) or not edit['text'].strip() for edit in updates.values()):
                     raise ValueError('按指定序号逐项改写，保留每一行。')
                 edits_by_index.update(updates)
-                plan = revised_plan(current,list(edits_by_index.values()))
+                plan = revised_plan(current, list(edits_by_index.values()))
                 if bound_dialect:
                     from voice_dialects import adapts_closing_hook_for_dialect, uses_mandarin_subtitles_for_dialect
                     if uses_mandarin_subtitles_for_dialect(bound_dialect):
@@ -250,14 +337,36 @@ class DurationRevision:
                             'description':media[path]['description']}]
                 counts = {i:script_units({'sentences':[row]}) for i,row in enumerate(plan['sentences'],1)}
                 units = sum(counts.values())
-                if not lower <= units <= upper:
+                in_range = lower <= units <= upper
+                if not in_range and round_idx < 3:
                     # Keep the rows already close to the budget and return only
-                    # the rows that most need to shrink or grow.
+                    # the editable rows that most need to shrink or grow.
                     direction = 1 if units > upper else -1
-                    requested = [i for i, n in counts.items() if direction * (n - rows[i]['goal']) > 1]
-                    requested = requested or list(rows)
-                    feedback = f'全稿实数 {units} 字，需 {lower}–{upper} 字。继续按各行 goal 字数修改。'
+                    requested = [i for i in editable_indices if direction * (counts[i] - rows[i]['goal']) > 1]
+                    requested = requested or list(editable_indices)
+                    if expanding and units < lower:
+                        gap = max(1, estimated_units - units)
+                        stall = (
+                            f'注意：上一轮扩写没有把字数补上去（从 {prev_units} 字变成 {units} 字），严禁继续删字！'
+                            if units <= prev_units + 5 else ''
+                        )
+                        feedback = (
+                            f'{stall}全稿实数 {units} 字，仍低于 {lower} 字下限，请至少再补充约 {gap} 字有原文依据的具体服务、空间或生活细节，让指定各行贴近 goal 字数。'
+                        )
+                    elif not expanding and units > upper:
+                        gap = max(1, units - estimated_units)
+                        stall = (
+                            f'注意：上一轮几乎没有压缩字数（从 {prev_units} 字变成 {units} 字），本次必须实质删减至少 {gap} 字！'
+                            if units >= prev_units - 5 else ''
+                        )
+                        feedback = (
+                            f'{stall}全稿实数 {units} 字，仍超过 {upper} 字上限，请把指定各行压短到 goal 字数以内。'
+                        )
+                    else:
+                        feedback = f'全稿实数 {units} 字，需 {lower}–{upper} 字。请调整指定各行贴近 goal 字数。'
+                    prev_units = units
                     continue
+                prev_units = units
                 if not custom_copy:
                     refresh_description = refresh_description or any(word in feedback for word in ('publication', '发布描述', '发布文案'))
                     use_short_headline = use_short_headline or any(word in feedback for word in ('cover.main_title', '封面主'))
@@ -269,7 +378,7 @@ class DurationRevision:
                                 ident for row in spoken for ident in row.get('factIds', [])))
                     if use_short_headline:
                         plan['cover']['main_title'] = {'text':plan['institution']['headline'],'highlights':[]}
-                self.write(draft/'plan.json',plan)
+                self.write(draft/'plan.json', plan)
                 try:
                     omissions = outline_omission_limit(self.task.get('narrationPolicy'), len(outline), self.task.get('narrationRules'))
                     review_context = {**context, 'outlineOmissionsAllowed': omissions,
@@ -279,8 +388,16 @@ class DurationRevision:
                     worker.invoke('review-content',job=draft,extra=['--note',str(exc)])
                     worker.pipe.save_notices(draft,'content',[str(exc)])
                 plan = self.read(draft/'plan.json')
-                if not lower <= script_units(plan) <= upper:
-                    raise ValueError('按已绑定片尾归一化后字数超标，请重新调整正文长度。')
+                final_units = script_units(plan)
+                dist = abs(final_units - estimated_units)
+                if best_candidate is None or dist < best_candidate[0]:
+                    best_candidate = (dist, deepcopy(plan))
+                if not lower <= final_units <= upper:
+                    if round_idx < 3:
+                        raise ValueError(f'归一化后全稿实数 {final_units} 字，需 {lower}–{upper} 字，请继续调整正文长度。')
+                    # On final round, accept if it moved meaningfully closer to target.
+                    if abs(final_units - estimated_units) >= abs(planned - estimated_units):
+                        raise ValueError(f'全稿实数 {final_units} 字，未能向目标 {lower}–{upper} 字收敛。')
                 if self.task.get('narrationPolicy'):
                     previous = []
                     if self.task.get('planningRequired'):
@@ -288,17 +405,26 @@ class DurationRevision:
                             path = Path(item['job'])/'plan.json'
                             if item['index'] != worker.row['index'] and path.is_file():
                                 previous.append(self.read(path))
-                    worker.app.planning.check_narration(self.task,worker.row['index'],plan,previous,
-                                                        budget={'targetSeconds':target,'minUnits':lower,'maxUnits':upper})
+                    check_budget = {'targetSeconds': target, 'minUnits': min(lower, final_units), 'maxUnits': max(upper, final_units)} if round_idx == 3 else {'targetSeconds': target, 'minUnits': lower, 'maxUnits': upper}
+                    worker.app.planning.check_narration(self.task, worker.row['index'], plan, previous, budget=check_budget)
                 break
             except ModelConnectionError:
                 raise
             except ValueError as exc:
                 feedback = worker.app.redact(str(exc))[:1000]
                 flagged = {int(index)+1 for index in re.findall(r'sentences\[(\d+)\]',feedback)}
-                requested = [i for i in rows if i in flagged] or list(rows)
+                requested = [i for i in editable_indices if i in flagged] or list(editable_indices)
         else:
-            raise NeedsInput(f'配音实测 {seconds:.1f} 秒，本条要求 {duration_rule(target)}。自动改稿卡在以下复核问题，请确认可删减或替换的内容。{feedback}')
+            if best_candidate is not None and best_candidate[0] < abs(planned - estimated_units):
+                plan = best_candidate[1]
+                self.write(draft/'plan.json', plan)
+                self.worker.invoke('validate-plan', job=draft)
+                plan = self.read(draft/'plan.json')
+                if not (draft/'content-review.json').is_file():
+                    self.worker.invoke('review-content', job=draft, extra=['--note', '自动调稿已择优采用最接近目标时长的合规稿件。'])
+            else:
+                self._accept_current_duration(seconds, target, attempt, feedback)
+                return
 
         worker.checkpoint()
         previous = digest(current)

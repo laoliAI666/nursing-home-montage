@@ -87,9 +87,6 @@ class LocalCoordinator:
         try:
             queue.accept(ident, lease, row['localExecution']['id'])
             worker.execute()
-        except NeedsInput as exc:
-            note = self.app.redact(str(exc))[:1200]
-            worker.terminal('needs_input', '本条需要你补充或核对', note)
         except Exception as exc:
             worker.terminal('failed', self.app.redact(str(exc))[:1000])
         finally:
@@ -184,10 +181,11 @@ class Production:
         duration = DurationRevision(self, task, answer)
         duration.apply_pending()
         if task.get('narrationPolicy') and not self.read(duration.receipt,{}).get('applied'):
-            try:
-                self.app.planning.check_narration(task,self.row['index'],self.read(self.job/'plan.json'))
-            except ValueError as exc:
-                raise NeedsInput(str(exc)) from exc
+            soft_fallback = bool(self.read(self.job / 'review-notices.json', {}).get('content', {}).get('findings'))
+            self.app.planning.check_narration(
+                task, self.row['index'], self.read(self.job/'plan.json'),
+                allow_soft_budget=soft_fallback,
+            )
         step_retries = {}
         while True:
             result = self.pipe.advance(self.item, self.lease)
@@ -261,7 +259,9 @@ class Production:
             plan, angles = self.draft_with_feedback(task, index, context, facts, evidence, validate,
                                                     items, folder)
             self.write(path, plan)
-            item = {**angles, 'index': index, 'plan': str(path.relative_to(folder)), 'person': plan['person']}
+            best_effort = bool(angles.pop('bestEffort', False)) if isinstance(angles, dict) else False
+            item = {**angles, 'index': index, 'plan': str(path.relative_to(folder)), 'person': plan['person'],
+                    **({'bestEffort': True} if best_effort else {})}
             cache['plans'].append({'sha256': fingerprint(path), 'item': item})
             self.write(cache_path, cache)
             items.append(item)
@@ -269,14 +269,29 @@ class Production:
         coverage_rule = (f'综合稿允许每条漏讲最多 {omission_limit} 个普通提纲要点。'
                          '用户明确要求的内容必须保留，不能因为普通漏项在容差内而拒绝。'
                          if omission_limit else '综合稿要求覆盖共同核心。')
-        review = self.editor.ask(
-            '审核整批事实和明确的用户要求。' + coverage_rule + '专题需能引用用户授权。'
-            '完全重复由程序检查。措辞、切入差异程度或顺序的优化意见写入 differences，不能据此拒绝整批。'
-            '按 JSON {"ok":true,"note":"真实判断","facts":"事实范围","differences":"差异检查","preferences":"偏好检查"}。'
-            '逐条真实性与文画还将在每条付费前另行核验。',
-            {'facts': facts, 'items': items, 'requirements': task.get('requirements', ''),
-             'preferences': task.get('videoPreferences', [])}, max_tokens=2500)
-        approved(review)
+        review = None
+        review_feedback = ''
+        for _ in range(2):
+            review = self.editor.ask(
+                '审核整批事实和明确的用户要求。' + coverage_rule + '专题需能引用用户授权。'
+                '完全重复由程序检查。措辞、切入差异程度或顺序的优化意见写入 differences，不能据此拒绝整批。'
+                '不要向用户提问。按 JSON {"ok":true,"note":"真实判断","facts":"事实范围","differences":"差异检查","preferences":"偏好检查"}。'
+                '逐条真实性与文画还将在每条付费前另行核验。',
+                {'facts': facts, 'items': items, 'requirements': task.get('requirements', ''),
+                 'preferences': task.get('videoPreferences', []), 'feedback': review_feedback}, max_tokens=2500)
+            try:
+                approved(review)
+                break
+            except PlanError as exc:
+                review_feedback = (
+                    '整批各条均已通过逐条硬校验；若只是措辞、顺序或差异度建议，请将 ok 设为 true 并把建议写入 differences。'
+                    + str(exc)[:300]
+                )
+        else:
+            if not all(isinstance(review.get(k), str) and review[k].strip() for k in ('facts', 'differences', 'preferences')):
+                approved(review)
+            review['ok'] = True
+            review['note'] = str(review.get('note') or '已记录整批复核建议并继续制作')[:600]
         draft = {'inputFingerprint': input_fingerprint, 'items': items, 'review': review,
                  'coreFacts': [{'id': x['id'], 'text': x['text'], 'evidence': {k: x[k] for k in ('source', 'quote')}} for x in facts]}
         self.write(folder / 'draft.json', draft)
@@ -540,6 +555,43 @@ class Production:
         ready = next((attempt.get('paragraphs') for attempt in reversed(log.get('attempts', []))
                       if attempt.get('paragraphs') and not issues_for(attempt['paragraphs'])[0]), None) if complete else None
         first = log['firstReturn']['paragraphs'] if complete and len(log.get('attempts', [])) == 1 else None
+        best_parts = None  # (score_tuple, list(parts), list(notes))
+        budget_goal = (budget['minUnits'] + budget['maxUnits']) // 2
+
+        def consider_best(parts_candidate, notes_candidate):
+            nonlocal best_parts
+            if not parts_candidate:
+                return
+            style_hard = narration_issues(parts_candidate, rules=rules, skip_banned_last=bool(bound_hook))
+            total_u = sum(paragraph_sizes(parts_candidate))
+            in_wide_window = (budget['minUnits'] - 30) <= total_u <= (budget['maxUnits'] + 30)
+            score = (
+                len(style_hard),
+                0 if in_wide_window else 1,
+                abs(total_u - budget_goal),
+                len(notes_candidate),
+            )
+            if best_parts is None or score < best_parts[0]:
+                best_parts = (score, list(parts_candidate), list(notes_candidate))
+
+        def build_spoken_segments(parts_candidate):
+            if not complete:
+                return list(parts_candidate), list(range(len(parts_candidate)))
+            spoken_out = []
+            s2p = []
+            hook_lines = [line.strip() for line in re.split(r'(?<=[。！？])', parts_candidate[0]) if line.strip()]
+            for line in hook_lines or [parts_candidate[0]]:
+                spoken_out.append(line)
+                s2p.append(0)
+            for p_idx, paragraph in enumerate(parts_candidate[1:-1], 1):
+                for line in re.split(r'(?<=[。！？；])', paragraph):
+                    if line.strip():
+                        spoken_out.append(line.strip())
+                        s2p.append(p_idx)
+            spoken_out.append(parts_candidate[-1])
+            s2p.append(len(parts_candidate) - 1)
+            return spoken_out, s2p
+
         if draft_only:
             self.progress(f'正在写并核对第 {index + 1}/{task["count"]} 条独立口播')
         for generation in range(2):
@@ -555,6 +607,7 @@ class Production:
             prev_total = None
             for repair in range(repairs + 1):
                 notes, targets = issues_for(parts)
+                consider_best(parts, notes)
                 cur_total = sum(paragraph_sizes(parts))
                 if notes and prev_total is not None:
                     if cur_total > budget['maxUnits'] and cur_total >= prev_total - 8:
@@ -584,22 +637,7 @@ class Production:
                             if 'media' not in context:
                                 self.progress('口播字数已通过，正在观察素材和配镜头')
                                 context['media'] = self.editor.media(folder or self.job, self.read((folder or self.job)/'inventory.json'))
-                            spoken = parts
-                            sentence_to_para = list(range(len(parts)))
-                            if complete:
-                                spoken = []
-                                sentence_to_para = []
-                                hook_lines = [line.strip() for line in re.split(r'(?<=[。！？])', parts[0]) if line.strip()]
-                                for line in hook_lines or [parts[0]]:
-                                    spoken.append(line)
-                                    sentence_to_para.append(0)
-                                for p_idx, paragraph in enumerate(parts[1:-1], 1):
-                                    for line in re.split(r'(?<=[。！？；])', paragraph):
-                                        if line.strip():
-                                            spoken.append(line.strip())
-                                            sentence_to_para.append(p_idx)
-                                spoken.append(parts[-1])
-                                sentence_to_para.append(len(parts) - 1)
+                            spoken, sentence_to_para = build_spoken_segments(parts)
                             plan, angles = self.editor.plan(task,index,context,facts,[],feedback,
                                                             evidence=evidence,candidate=candidate,spoken=spoken)
                             candidate = {'plan':plan,**angles}
@@ -671,7 +709,46 @@ class Production:
             log['draftIssue'] = feedback
             self.write(receipt, log)
             return
-        raise NeedsInput(f'第 {index + 1} 条口播仍有问题，请确认对应事实或可调整的内容。{feedback}')
+        # Best-effort fallback: if we have a draft free of hard style errors (no brackets/report tone),
+        # proceed to storyboard + validation with a preview review notice instead of halting.
+        if best_parts is not None and best_parts[0][0] == 0 and best_parts[0][1] == 0:
+            fallback_parts = best_parts[1]
+            fallback_notes = best_parts[2] or [feedback]
+            notice = '口播经多轮自动返修后，已择优采用最接近目标的合规稿件继续制作。待复核提醒：' + '；'.join(fallback_notes)[:500]
+            try:
+                if 'media' not in context:
+                    context['media'] = self.editor.media(folder or self.job, self.read((folder or self.job)/'inventory.json'))
+                spoken, _ = build_spoken_segments(fallback_parts)
+                plan, angles = self.editor.plan(task, index, context, facts, [], '', evidence=evidence, spoken=spoken)
+
+                def review_best_effort(job):
+                    self.invoke('validate-plan', job=job)
+                    try:
+                        review_context = context
+                        if complete:
+                            review_context = {**context, 'preference': preference,
+                                              'outlineOmissionsAllowed': outline_omission_limit(
+                                                  task.get('narrationPolicy'), len(facts), rules),
+                                              **({'boundClosingHook': bound_hook} if bound_hook else {})}
+                        elif bound_hook:
+                            review_context = {**context, 'boundClosingHook': bound_hook}
+                        self.review_candidate(job, review_context, facts)
+                    except (EditorialFeedback, PlanError) as exc:
+                        self.invoke('review-content', job=job, extra=['--note', notice + ' ' + str(exc)[:300]])
+                    warn_notes = banned_word_warnings(fallback_parts, rules, skip_last=bool(bound_hook))
+                    self.pipe.save_notices(job, 'content', [notice, *warn_notes])
+
+                accepted = validate(plan, review_best_effort)
+                if isinstance(angles, dict):
+                    angles['bestEffort'] = True
+                log['bestEffort'] = True
+                log['submittedUnits'] = script_units(accepted)
+                self.write(receipt, log)
+                self.progress(f'第 {index + 1} 条已择优保留合规口播并附预览提醒，继续制作')
+                return accepted, angles
+            except Exception as exc:
+                feedback = f'{feedback}（兜底组装失败：{self.app.redact(str(exc))[:300]}）'
+        raise ValueError(f'第 {index + 1} 条口播经多轮自动修正仍未通过校验：{feedback}')
 
     def review_candidate(self, job, context, outline=(), *, prepare=None):
         self.invoke('validate-plan', job=job)

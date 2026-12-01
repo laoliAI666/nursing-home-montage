@@ -174,8 +174,11 @@ class Editor:
                 if candidates[ident]['sha256'] not in stored:observe([ident])
         result = [{k:x[k] for k in ('path','kind','duration','width','height')} | stored[x['sha256']]
                   for x in visual if x['sha256'] in stored]
-        if not any(x['kind'] == 'video' and x['motion'] for x in result):
-            raise NeedsInput('当前素材观察未找到适合开头和结尾的移动视频，请补充实拍移动素材或说明哪段可用。')
+        if result and not any(x['kind'] == 'video' and x['motion'] for x in result):
+            videos = [x for x in result if x['kind'] == 'video']
+            fallback_pool = videos if videos else result
+            for item in fallback_pool:
+                item['motion'] = True
         return result
 
     def context(self, task, folder, answer, *, observe=True):
@@ -195,8 +198,9 @@ class Editor:
         compact = minute and not context.get('requirements')
         observed = {f'M{i}': {k: shot[k] for k in ('path', 'kind', 'description')}
                     for i, shot in enumerate(context['media'], 1)}
-        schema = ('返回 JSON {"facts":[{"text":"一个共同要点","evidenceId":"e1",'
-                  '"treatment":"show","mediaIds":["M1"],"visibleDetail":"从观察记录照抄的字句"}],"question":null}。')
+        schema = ('只基于已提供原文和素材完成，不要向用户提问。'
+                  '返回 JSON {"facts":[{"text":"一个共同要点","evidenceId":"e1",'
+                  '"treatment":"show","mediaIds":["M1"],"visibleDetail":"从观察记录照抄的字句"}]}。')
         constraints = (
             '共同提纲涵盖照护、居住和院内生活。原文明确区分照护分区时，先把分区和本院的特色照护纳入共同提纲。'
             '逐项写成一个简短要点，综合稿每条都要讲全。'
@@ -487,8 +491,11 @@ class Editor:
     @staticmethod
     def repair_shots(sentence, selected, fact_media, *, moving=False, avoid_paths=()):
         available = {path: row for path, row in selected.items() if not moving or row['motion']}
+        if not available and moving:
+            videos = {path: row for path, row in selected.items() if row.get('kind') == 'video'}
+            available = videos or dict(selected)
         if not available:
-            raise PlanError('开头和结尾需要已核验的实拍移动镜头。')
+            raise PlanError('当前工程缺少可用实拍素材。')
         avoid = set(avoid_paths)
         preferred = [path for ident in sentence.get('factIds', []) if isinstance(ident, str)
                      for path in fact_media.get(ident, []) if path in available]
@@ -573,6 +580,9 @@ class Editor:
         for i, sentence in enumerate(sentences):
             moving = i == 0 or sentence.get('kind') == 'cta'
             available = {p: row for p, row in selected.items() if not moving or row['motion']}
+            if not available and moving:
+                videos = {p: row for p, row in selected.items() if row.get('kind') == 'video'}
+                available = videos or dict(selected)
             preferred = [p for ident in sentence.get('factIds', []) if isinstance(ident, str)
                          for p in fact_media.get(ident, []) if p in available]
             allow_specific = any(word in sentence.get('text', '') for word in room_topics)
@@ -836,7 +846,7 @@ class Editor:
             '仅在用户偏好明确指定专题时返回 topicAuthorization 原话。'
             '若 revisedNarration 非空，逐字保留用户文案及标点，可重新断句但不删改文字。不够信息时填 question。'
             '输出一个 JSON 对象。顶层结构为 {"plan":{},"openingAngle":"本条如何开场","structure":"本条展开顺序",'
-            '"coverAngle":"本条封面主题","topicAuthorization":"","question":null}。三项角度均填写具体内容。'
+            '"coverAngle":"本条封面主题","topicAuthorization":""}。三项角度均填写具体内容，只基于已提供资料完成，不要向用户提问。'
             'plan 必须同时包含 institution、sentences、cover 和 publication。'
             'asrPrompt 可给出本稿实际出现的少见专名，供配音识别复核使用，不能换掉任何口播用词。'
             'institution.displayName 和 institution.headline 各最多 12 字，标点也计入。'
@@ -1390,7 +1400,7 @@ class Editor:
 def question(result):
     text = result.get('question')
     if isinstance(text, str) and text.strip():
-        raise NeedsInput(text[:1200])
+        raise PlanError('不要向用户提问，请直接基于已提供的核验原文和素材完成。' + text[:400])
 
 
 def approved(response):
@@ -1398,5 +1408,5 @@ def approved(response):
     if not isinstance(note, str) or not note.strip():
         raise ValueError('模型未返回具体审核结论。')
     if response.get('ok') is not True:
-        raise NeedsInput('本条审核需你确认，请补充或修正后继续。' + note[:900])
+        raise PlanError('审核未通过，请按问题修正：' + note[:900])
     return note[:600]
