@@ -2,6 +2,8 @@
 import base64
 import http.client
 import json
+import math
+import random
 import re
 import time
 import urllib.error
@@ -34,6 +36,23 @@ def model_id(value):
     return value
 
 
+def _retry_delay(attempt, retry_after=None):
+    """Exponential backoff with jitter for HTTP 429 / throttling, respecting Retry-After header."""
+    if retry_after is not None:
+        try:
+            sec = float(str(retry_after).strip())
+            if sec > 0:
+                return max(1.0, min(30.0, sec))
+        except (TypeError, ValueError):
+            pass
+    return min(20.0, 2.0 ** (attempt + 1)) + random.uniform(0.1, 0.8)
+
+
+def _is_throttling_code(code):
+    low = str(code or '').strip().lower()
+    return any(tok in low for tok in ('throttl', 'ratequota', 'toomanyrequests', 'ratelimit', 'limitexceeded'))
+
+
 def request(action, workspace, key, payload):
     host = workspace_id(workspace) + '.cn-beijing.maas.aliyuncs.com'
     if not key:
@@ -44,31 +63,47 @@ def request(action, workspace, key, payload):
         headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
     )
     result = None
-    for attempt in range(3):
+    max_attempts = 5
+    transient_retries = 0
+    for attempt in range(max_attempts):
         try:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=55) as response:
                 result = json.loads(response.read(2_000_000))
-            break
         except urllib.error.HTTPError as error:
             code = error.code
+            retry_after = error.headers.get('Retry-After') if error.headers else None
             error.close()
-            if code in (400, 401, 403, 404, 422, 429):
+            if code in (400, 401, 403, 404, 422):
                 raise Rejected(f'阿里百炼拒绝请求（HTTP {code}）。请检查业务空间、API Key、额度和音色。') from None
-            if attempt < 2 and code in (408, 500, 502, 503, 504):
-                time.sleep(1 + 2 * attempt)
+            if code == 429:
+                if attempt < max_attempts - 1:
+                    time.sleep(_retry_delay(attempt, retry_after))
+                    continue
+                raise RuntimeError('阿里百炼触发限流（HTTP 429），退避重试后仍未恢复，请稍后重试。') from None
+            if transient_retries < 2 and code in (408, 500, 502, 503, 504):
+                transient_retries += 1
+                time.sleep(1 + 2 * (transient_retries - 1))
                 continue
             raise RuntimeError(f'阿里百炼请求中断（HTTP {code}）。') from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-            if attempt < 2:
-                time.sleep(1 + 2 * attempt)
+            if transient_retries < 2:
+                transient_retries += 1
+                time.sleep(1 + 2 * (transient_retries - 1))
                 continue
             raise RuntimeError('阿里百炼请求连接超时或中断。') from None
-    if not isinstance(result, dict) or not isinstance(result.get('output'), dict):
-        code = result.get('code') if isinstance(result, dict) else None
-        if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', code):
-            raise Rejected(f'阿里百炼拒绝请求（{code}）。')
+
+        if isinstance(result, dict) and isinstance(result.get('output'), dict):
+            return result
+        err_code = result.get('code') if isinstance(result, dict) else None
+        if _is_throttling_code(err_code):
+            if attempt < max_attempts - 1:
+                time.sleep(_retry_delay(attempt))
+                continue
+            raise RuntimeError(f'阿里百炼触发限流（{err_code}），退避重试后仍未恢复，请稍后重试。')
+        if isinstance(err_code, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', err_code):
+            raise Rejected(f'阿里百炼拒绝请求（{err_code}）。')
         raise RuntimeError('阿里百炼返回了无法确认的结果。')
-    return result
+    raise RuntimeError('阿里百炼请求重试耗尽，未获得有效响应。')
 
 
 def enrollment(workspace, key, action, **fields):
@@ -110,21 +145,28 @@ def download_audio(url):
             or not re.fullmatch(r'[a-z0-9-]+\.oss-cn-beijing\.aliyuncs\.com', parts.hostname)):
         raise RuntimeError('阿里百炼返回了非北京 OSS 的音频地址。')
     data = b''
-    for attempt in range(3):
+    transient_retries = 0
+    for attempt in range(5):
         try:
             with urllib.request.build_opener(NoRedirect()).open(parts._replace(scheme='https').geturl(), timeout=50) as response:
                 data = response.read(32_000_001)
             break
         except urllib.error.HTTPError as error:
             code = error.code
+            retry_after = error.headers.get('Retry-After') if error.headers else None
             error.close()
-            if attempt < 2 and code in (408, 500, 502, 503, 504):
-                time.sleep(1 + 2 * attempt)
+            if code == 429 and attempt < 4:
+                time.sleep(_retry_delay(attempt, retry_after))
+                continue
+            if transient_retries < 2 and code in (408, 500, 502, 503, 504):
+                transient_retries += 1
+                time.sleep(1 + 2 * (transient_retries - 1))
                 continue
             raise RuntimeError(f'阿里百炼音频下载失败（HTTP {code}）。') from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-            if attempt < 2:
-                time.sleep(1 + 2 * attempt)
+            if transient_retries < 2:
+                transient_retries += 1
+                time.sleep(1 + 2 * (transient_retries - 1))
                 continue
             raise RuntimeError('阿里百炼音频下载超时或中断。') from None
     if (len(data) > 32_000_000 or len(data) < 3
@@ -213,15 +255,19 @@ _MANDARIN_DRIFT_DIALECTS = frozenset({'changsha', 'chongqing', 'shaanxi'})
 
 
 def _load_chunk_whisper_model():
-    """Load local cached faster-whisper medium model offline; return None if unavailable."""
+    """Prefer local cached faster-whisper base (~0.55s/chunk), falling back to local medium; return None if unavailable."""
     try:
         from faster_whisper import WhisperModel
     except Exception:
         return None
+    try:
+        return (WhisperModel('base', device='cpu', compute_type='int8', cpu_threads=6, local_files_only=True), 'base')
+    except Exception:
+        pass
     cache = Path.home() / '.cache/watch/models/medium'
     model_path = str(cache) if cache.exists() else 'medium'
     try:
-        return WhisperModel(model_path, device='cpu', compute_type='int8', cpu_threads=6, local_files_only=True)
+        return (WhisperModel(model_path, device='cpu', compute_type='int8', cpu_threads=6, local_files_only=True), 'medium')
     except Exception:
         return None
 
@@ -235,9 +281,21 @@ def _clean_zh_alnum(text):
         return ''.join(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', str(text or ''))).lower()
 
 
-def _inspect_chunk_audio(model, audio_bytes, expected_text, dialect):
-    """Run local offline Whisper on one dialect chunk to catch skipped clauses or Mandarin drift."""
+def _phonemes_zh(text):
+    try:
+        from workflow import phonemes as wf_phonemes
+        return wf_phonemes(text)
+    except Exception:
+        return list(_clean_zh_alnum(text))
+
+
+def _inspect_chunk_audio(model_entry, audio_bytes, expected_text, dialect):
+    """Run fast offline Whisper (beam_size=1, no word timestamps) on one chunk to catch skipped clauses or Mandarin drift."""
     import difflib
+    if isinstance(model_entry, tuple) and len(model_entry) == 2:
+        model, model_size = model_entry
+    else:
+        model, model_size = model_entry, 'base'
     try:
         from opencc import OpenCC
         cc = OpenCC('t2s')
@@ -247,15 +305,10 @@ def _inspect_chunk_audio(model, audio_bytes, expected_text, dialect):
         mp3_path = Path(tmp) / 'chunk.mp3'
         mp3_path.write_bytes(audio_bytes)
         parts, _ = model.transcribe(
-            str(mp3_path), language='zh', beam_size=5, word_timestamps=True, vad_filter=False
+            str(mp3_path), language='zh', beam_size=1, word_timestamps=False, vad_filter=False
         )
-        words = []
-        rec_parts = []
-        for seg in parts:
-            txt = cc.convert(seg.text) if cc else seg.text
-            rec_parts.append(txt)
-            for w in (seg.words or []):
-                words.append(float(w.probability))
+        rows = list(parts)
+    rec_parts = [cc.convert(seg.text) if cc else seg.text for seg in rows]
     recognized = ''.join(rec_parts)
     exp_clean = _clean_zh_alnum(expected_text)
     act_clean = _clean_zh_alnum(recognized)
@@ -263,27 +316,33 @@ def _inspect_chunk_audio(model, audio_bytes, expected_text, dialect):
     len_act = len(act_clean)
     len_ratio = (len_act / len_exp) if len_exp else 1.0
     char_ratio = difflib.SequenceMatcher(None, exp_clean, act_clean, autojunk=False).ratio() if (len_exp and len_act) else 0.0
-    avg_prob = (sum(words) / len(words)) if words else 0.0
+    exp_ph = _phonemes_zh(expected_text)
+    act_ph = _phonemes_zh(recognized)
+    ph_ratio = difflib.SequenceMatcher(None, exp_ph, act_ph, autojunk=False).ratio() if (exp_ph and act_ph) else 0.0
+    logprobs = [float(seg.avg_logprob) for seg in rows if getattr(seg, 'avg_logprob', None) is not None]
+    avg_prob = math.exp(sum(logprobs) / len(logprobs)) if logprobs else 0.0
 
     issue = ''
     if len_exp >= 6 and len_act == 0:
         issue = 'empty_recognition'
     elif len_exp >= 10 and (len_ratio < 0.78 or len_ratio > 1.25 or (len_exp - len_act) >= 5):
         issue = 'truncated_or_skipped'
-    elif (
-        str(dialect or '').strip().lower() in _MANDARIN_DRIFT_DIALECTS
-        and len_exp >= 14
-        and char_ratio >= 0.86
-        and avg_prob >= 0.90
-    ):
-        issue = 'mandarin_drift'
+    elif str(dialect or '').strip().lower() in _MANDARIN_DRIFT_DIALECTS and len_exp >= 14:
+        if model_size == 'base':
+            is_drift = (char_ratio >= 0.62 and ph_ratio >= 0.88 and avg_prob >= 0.68)
+        else:
+            is_drift = (char_ratio >= 0.84 and avg_prob >= 0.72)
+        if is_drift:
+            issue = 'mandarin_drift'
     return {
         'ok': not issue,
         'issue': issue,
+        'model': model_size,
         'expectedLen': len_exp,
         'actualLen': len_act,
         'lenRatio': round(len_ratio, 3),
         'charRatio': round(char_ratio, 3),
+        'phonemeRatio': round(ph_ratio, 3),
         'avgProb': round(avg_prob, 3),
     }
 
