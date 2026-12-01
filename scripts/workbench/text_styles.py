@@ -51,14 +51,14 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
         "description": "当前工作台默认规则：客观销售带看视角，全维覆盖机构核心要点，稳妥适配抖音/视频号/小红书常规探访。",
         "tone": "客观自然的销售带看口吻，面向长辈和子女用日常大白话讲清具体安排；保留正式名称、适用对象与服务条件，省去宣传评价和未经核实的效果承诺。",
         "opening": {
-            "prompt": "开头最多两句，按「本条变化参数」切入，并自然交代机构名称。开头第 1 句作为数字人出场句，控制在 15–30 字（约 5–8 秒自然说完，不要写得过长）。完整机构名只说一次。开头已经交代的事实，正文接着往下讲。",
+            "prompt": "第 1 段只写 1 句（即数字人出场句，18–30 字，约 5–8 秒自然说完），按「本条变化参数」切入，自然引出看院背景或机构名称与核心亮点；具体照护对象清单等要点放第 2 段承接，不要硬塞在第一句里。",
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
             "openingStyles": ["家属提问", "从具体安排讲起", "直接介绍"],
         },
         "body": {
-            "prompt": "逐项覆盖「必讲要点」中的关键信息。相关内容可以合在一句或一段，每个事实讲清一次。全文只扩展一个重要细节，原文中的其余细节用来核对。「展开重点」可以用一个有原文依据的细节讲具体。",
+            "prompt": "按自然口语覆盖「必讲要点」，开头已讲过的内容正文不要原样重复；同类空间或服务挑 2–3 个代表项讲顺口，避免一口气报长清单；结合「展开重点」把 1–2 个有原文依据的亮点讲具体。",
             "omissionLimit": 2,
             "wordCountMode": "auto",
             "minChars": 195,
@@ -602,7 +602,7 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     guard = rules["guard"]
 
     parts: list[str] = [
-        f"为长辈和家属写一条中文养老机构介绍口播，让第一次听到这家机构的人也能听懂。\n总体口吻：{rules['tone']}",
+        f"为长辈和家属写一条养老机构介绍口播，以机构原文为唯一事实依据，让第一次听到这家机构的人也能听懂。\n总体口吻：{rules['tone']}",
     ]
     if dialect:
         from voice_dialects import narration_dialect_guidance
@@ -611,28 +611,18 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
             parts.append(dialect_note)
 
     # Opening block
-    open_constraints: list[str] = [opening["prompt"]]
-    open_constraints.append(f"开头第 1 句作为数字人出场句，字数严禁超过 {opening['firstSentenceMaxChars']} 字。")
-    if opening["requireInstitutionInOpening"]:
-        open_constraints.append("第 1 段必须自然说出完整机构名称。")
-    if opening["institutionMentionOnce"]:
-        open_constraints.append("完整机构名称全文只说一次，正文和结尾不要重复报院名。")
+    open_constraints: list[str] = [
+        opening["prompt"],
+        "观众是第一次刷到视频，开头必须自带完整前提（先交代给谁看或介绍哪家机构再切入亮点），严禁无前提直接用“先看 XX/再看 XX/接着看……”这类半路插话式过渡词起头。",
+        f"第 1 句字数严禁超过 {opening['firstSentenceMaxChars']} 字。",
+    ]
+    if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
+        open_constraints.append("完整机构名称须在第 1 段自然说出且全文只说一次，正文和结尾不重复报院名。")
+    elif opening["requireInstitutionInOpening"]:
+        open_constraints.append("完整机构名称须在第 1 段自然说出。")
+    elif opening["institutionMentionOnce"]:
+        open_constraints.append("完整机构名称全文只说一次，不要重复报院名。")
     parts.append("【开头要求】" + " ".join(open_constraints))
-
-    # Guard & banned words block
-    guard_lines: list[str] = []
-    if guard["forbidParentheses"]:
-        guard_lines.append(
-            "口播台词严禁使用任何括号（含中英文括号）。若机构名称或原文中带有括号说明（例如「椿萱茂（重庆回兴）老年公寓」中的「（重庆回兴）」），口播直接省略括号及括号内文字（只念「椿萱茂老年公寓」），需要交代地名或补充信息时用正常语句自然说出。"
-        )
-    if guard["forbidReportTone"]:
-        guard_lines.append("直接面向家属介绍，严禁出现“根据机构资料/原文提到/介绍显示/实拍画面可见”等后台核验口吻。")
-    if guard["forbidBodyCta"]:
-        guard_lines.append("正文中间段落不要提前插入“欢迎留言/评论区扣/预约参观/私信”等结尾引导，咨询动作统一留到最后一段。")
-    if banned.get("enabled") and banned.get("words"):
-        guard_lines.append("【全站禁词黑名单】全文严禁出现以下任何敏感词/禁用词：" + "、".join(banned["words"]) + "。")
-    if guard_lines:
-        parts.append("\n".join(guard_lines))
 
     # Body & ending block
     adapt_hook = False
@@ -641,25 +631,31 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
         adapt_hook = adapts_closing_hook_for_dialect(dialect)
     if ending["respectPersonHook"]:
         end_tail = (
-            "若「咨询引导」标明为该数字人绑定的固定片尾钩子，最后一段须在严格保留人物称呼、数字、引流关键词与原意的前提下，"
-            "自然转为地道广东话（粤语）口语（禁止括号，不要生硬照抄普通话书面语），并将其字数计入全文总字数范围内。"
+            "若「咨询引导」为固定片尾钩子，最后一段须保留人物称呼、数字、引流关键词与原意并转为地道广东话（粤语）口语（禁括号），字数计入全稿。"
             if adapt_hook
-            else "若「咨询引导」标明为该数字人绑定的固定片尾钩子，最后一段必须原样使用该钩子全文（一字不改），并将其字数计入全文总字数范围内。"
+            else "若「咨询引导」为固定片尾钩子，最后一段必须原样使用该钩子全文（一字不改），字数计入全稿。"
         )
     else:
-        end_tail = "最后一段按本条「咨询引导」自然收尾，并将其字数计入全文总字数范围内。"
-    parts.append(f"【正文要求】{body['prompt']}\n【结尾要求】{ending['prompt']}{end_tail}")
+        end_tail = "最后一段按「咨询引导」自然收尾，字数计入全稿。"
+    body_cta_note = "正文中间段落不要提前插入留言、评论、预约或私信引导。" if guard["forbidBodyCta"] else ""
+    parts.append(f"【正文要求】{body['prompt']}\n【结尾要求】{body_cta_note}{ending['prompt']}{end_tail}")
 
-    parts.append(
-        "机构原文是事实依据。用日常的话说清具体安排，保留正式名称、适用对象和服务条件。省去宣传评价和未经核实的效果承诺。"
+    # Hard guardrails & length
+    guard_lines: list[str] = []
+    if guard["forbidParentheses"]:
+        guard_lines.append(
+            "严禁使用任何中英文括号；若机构名或原文带括号说明（例如「某养老院（XX分院）」），口播直接省略括号及括号内文字（只念「某养老院」），需交代地名或补充信息时用正常语句自然说出。"
+        )
+    if guard["forbidReportTone"]:
+        guard_lines.append("直接面向家属介绍，严禁出现“根据资料/原文提到/介绍显示/实拍可见”等后台核验口吻。")
+    if banned.get("enabled") and banned.get("words"):
+        guard_lines.append("全站禁词黑名单（全文严禁出现）：" + "、".join(banned["words"]) + "。")
+    guard_lines.append(
+        "字数硬约束：全稿含开头、正文和结尾须落在「字数要求」区间内（标点与空格不计，数字按实际读法计）；超长先删套话与冗余并列，偏短则补充有原文依据的具体细节。"
     )
-    parts.append(
-        "全文含开头、正文和结尾，须落在用户给定的字数范围内。标点和空格不计，数字按实际读法计。"
-        "超长时，删掉重复表述、额外例子和修饰语。偏短时，把已有的一个要点解释清楚。交稿前逐项检查关键信息和全文长度。"
-    )
-    parts.append(
-        '只返回一个 JSON 对象，格式为 {"paragraphs":["开头","正文段","结尾"]}。正文可以有多段，每项只写实际要念的话。'
-    )
+    parts.append("【硬性规则】\n- " + "\n- ".join(guard_lines))
+
+    parts.append('输出格式：{"paragraphs":["开头","正文段","结尾"]}（正文可分多段，每项只写实际要念的话）。')
     return "\n\n".join(parts)
 
 
@@ -671,46 +667,53 @@ def build_narration_repair_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     guard = rules["guard"]
 
     lines: list[str] = [
-        f"局部修订一条给长辈和家属听的养老机构口播。只改指定段落，其他段落原样保留。总体口吻：{rules['tone']}",
-        "「必须保留」里的要求必须落实到实际念出的台词。",
+        f"局部修订一条养老机构口播：只改「只改段落」指定的段落，其他段落原样保留；优先解决「返修信息.问题」并落实「必须保留」。\n总体口吻：{rules['tone']}",
     ]
     if dialect:
         from voice_dialects import narration_dialect_guidance
         dialect_note = narration_dialect_guidance(dialect)
         if dialect_note:
             lines.append(dialect_note)
-    open_notes: list[str] = [f"改开头时第 1 句字数不得超过 {opening['firstSentenceMaxChars']} 字"]
-    if opening["requireInstitutionInOpening"]:
-        open_notes.append("须在第 1 段自然说出机构名称（省略名称中的括号及括号内文字），即使上一稿漏了也要补回")
-    if opening["institutionMentionOnce"]:
-        open_notes.append("正文和结尾不重复院名")
-    lines.append("；".join(open_notes) + "。")
 
-    if guard["forbidParentheses"]:
-        lines.append("全稿严禁出现任何括号或括号注释。")
-    if guard["forbidReportTone"]:
-        lines.append("直接介绍具体安排，严禁出现“资料显示/原文提到/实拍可见”等核验口吻。")
-    if guard["forbidBodyCta"]:
-        lines.append("中间正文段不要包含留言/评论/私信引导，咨询动作只留在最后一段。")
-    if banned.get("enabled") and banned.get("words"):
-        lines.append("全文严禁出现全站禁词黑名单中的词汇：" + "、".join(banned["words"]) + "。")
+    open_notes: list[str] = [
+        f"若改第 1 段，只写 1 句（18–30 字，硬上限 {opening['firstSentenceMaxChars']} 字），自带完整前提，严禁无前提用“先看/再看/接着看……”起头",
+        "若第 1 段字数偏紧，可将原开头里的照护对象清单或细节顺移到第 2 段承接",
+    ]
+    if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
+        open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字），正文与结尾不重复院名")
+    elif opening["requireInstitutionInOpening"]:
+        open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字）")
+    elif opening["institutionMentionOnce"]:
+        open_notes.append("机构口播名全文只说一次")
+    lines.append("【开头修订】" + "；".join(open_notes) + "。")
 
     lines.append(
-        "按替换段落的字数目标改写，替换段落合计不得超出给定范围。工作台会把改后的段落替回全文计数。"
-        "继续覆盖本条必讲清单，保留适用对象、服务条件和本条切入方式。"
-        "超长时必须按「替换段落字数.合计最多」实质删减字数：直接删去宣传理念套话、修饰语和冗长并列举例（每类留 1–2 个代表项），允许舍弃不超过规则上限的次要要点；偏短时解释一个有原文依据的要点。"
+        "【字数与删改策略】替回原稿后须落在「替换段落字数」允许区间内（不得超出合计最多）。"
+        "不要按比例平均缩水各段：已简练的短段可原样保留或微调，优先大刀阔斧压缩字数多、并列举例多或套话多的正文长段（同类留 2–3 个代表项，允许舍弃不超过规则上限的次要要点）；偏短时补充有原文依据的具体细节。"
+        "保留适用对象、服务条件与本条切入方式，正文不重复开头已讲过的事实。"
     )
+
+    guard_items: list[str] = []
+    if guard["forbidParentheses"]:
+        guard_items.append("严禁出现任何中英文括号")
+    if guard["forbidReportTone"]:
+        guard_items.append("严禁出现“资料显示/原文提到/实拍可见”等核验口吻")
+    if guard["forbidBodyCta"]:
+        guard_items.append("中间正文段不插留言/评论/私信引导")
+    if banned.get("enabled") and banned.get("words"):
+        guard_items.append("禁词黑名单：" + "、".join(banned["words"]))
     adapt_hook = False
     if dialect:
         from voice_dialects import adapts_closing_hook_for_dialect
         adapt_hook = adapts_closing_hook_for_dialect(dialect)
     if ending["respectPersonHook"]:
-        lines.append(
-            "结尾保留一个咨询动作；若绑定了固定片尾钩子，最后一段须严格保留人物称呼、数字、引流关键词与原意并保持地道广东话（粤语）口语。"
+        guard_items.append(
+            "结尾留单一咨询动作；若绑定固定片尾钩子，保留人物称呼、数字、引流关键词与原意并保持地道广东话（粤语）口语"
             if adapt_hook
-            else "结尾保留一个咨询动作；若绑定了固定片尾钩子，最后一段原样保留不得改写。"
+            else "结尾留单一咨询动作；若绑定固定片尾钩子，最后一段原样保留不得改写"
         )
     else:
-        lines.append("结尾保留一个单一清晰的咨询动作。")
-    lines.append('只返回 {"edits":[{"index":2,"text":"修订段落"}]}，段落编号从 1 起，每个指定编号返回一次。')
-    return "".join(lines)
+        guard_items.append("结尾保留单一清晰的咨询动作")
+    lines.append("【硬性规则】" + "；".join(guard_items) + "。")
+    lines.append('输出格式：{"edits":[{"index":2,"text":"修订段落"}]}（段号从 1 起，每个指定段号返回一次）。')
+    return "\n\n".join(lines)

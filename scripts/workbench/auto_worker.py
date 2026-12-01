@@ -517,14 +517,15 @@ class Production:
                 middle = range(1, len(parts) - 1)
                 count = len(middle) if abs(goal-total) > 28 else 2
                 if complete and abs(total - goal) <= 24:
-                    if total > goal and sizes[0] > budget['sections']['hook'] + 8:
+                    if total > goal and sizes[0] > max(40, budget['sections']['hook'] + 14):
                         positions.add(0)
                     else:
                         positions.add(max(middle, key=sizes.__getitem__))
                 else:
                     positions.update(sorted(middle, key=sizes.__getitem__,reverse=total > goal)[:count])
                     if complete and total > goal:
-                        if sizes[0] > budget['sections']['hook'] + 8:
+                        # Compress middle body paragraphs first; only pull opening paragraph when clearly bloated.
+                        if sizes[0] > max(40, budget['sections']['hook'] + 14):
                             positions.add(0)
                         if not bound_hook and sizes[-1] > budget['sections']['cta']:
                             positions.add(len(sizes) - 1)

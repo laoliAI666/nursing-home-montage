@@ -18,6 +18,9 @@ def paragraphs(plan):
 
 
 PAREN_PATTERN = re.compile(r'[（()）]')
+ABRUPT_OPENING_PATTERN = re.compile(
+    r'^\s*(?:先看|再看|接着看|下面看|接下来看|其次|另外|此外|同时)'
+)
 
 
 def narration_issues(lines, *, rules=None, skip_banned_last=False):
@@ -35,6 +38,9 @@ def narration_issues(lines, *, rules=None, skip_banned_last=False):
             issues[i] = f'第 {i + 1} 段包含括号。删掉括号及括号内的文字，括号里的内容不需要念出来。'
         elif forbid_report and (match := REPORT_LANGUAGE.search(line)):
             issues[i] = f'第 {i + 1} 段使用了核验口吻「{match.group()}」。改成直接向家属介绍。'
+        if i == 0 and isinstance(line, str) and (abrupt := ABRUPT_OPENING_PATTERN.search(line)):
+            msg = f'第 1 段开头不能在没有前提的情况下直接用「{abrupt.group().strip()}」起头。请先自然交代城市、适用对象或机构背景再切入，不要像说到一半才插进来。'
+            issues[0] = (issues[0] + ' ' + msg) if 0 in issues else msg
     if isinstance(banned, dict) and banned.get('enabled') and banned.get('action') == 'repair':
         from text_styles import find_banned_hits
         check_lines = lines[:-1] if skip_banned_last and len(lines) > 1 else lines

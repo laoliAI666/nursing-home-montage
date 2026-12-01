@@ -745,6 +745,11 @@ class Editor:
                 spoken_name = strip_parenthetical(name).strip() or name
                 once_note = '，全文只说一次。' if mention_once else '。'
                 protected.append(f'第 1 段须直接说出机构口播名「{spoken_name}」（严禁带括号，也不要把括号内的地名插在机构名中间）{once_note}')
+            if 0 in targets:
+                move_hint = '若第 1 段字数偏紧，可将原开头的照护对象清单或细节顺移到第 2 段承接，' if 1 in targets else ''
+                protected.append(
+                    f'第 1 段只写 1 句（18–30 字），自带完整前提，严禁无前提以“先看/再看/接着看……”起头；{move_hint}优先保证自然顺口。'
+                )
             if closing_hook:
                 if adapt_hook:
                     protected.append(f'最后一段基于数字人固定片尾钩子「{closing_hook}」，须严格保留人物称呼、数字、引流关键词与原意，并转为地道广东话（粤语）口语（禁括号）。')
