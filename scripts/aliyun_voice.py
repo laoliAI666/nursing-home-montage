@@ -5,6 +5,7 @@ import json
 import math
 import random
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -13,6 +14,62 @@ import wave
 
 MODELS = ('qwen-audio-3.1-tts-plus', 'cosyvoice-v3.5-flash')
 DEFAULT_MODEL = MODELS[0]
+CONNECT_FALLBACK_TIMEOUT = 10.0
+
+
+def _create_fast_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """Prefer IPv4 over IPv6 and cap per-address connect timeout to avoid 55-75s blackhole stalls."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError('getaddrinfo returns an empty list')
+    ordered = sorted(infos, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    deadline = None
+    if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+        deadline = time.monotonic() + float(timeout)
+    last_err = None
+    for idx, (af, socktype, proto, _, sa) in enumerate(ordered):
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            remaining = None if deadline is None else max(0.5, deadline - time.monotonic())
+            if len(ordered) > 1 and idx < len(ordered) - 1:
+                step_timeout = CONNECT_FALLBACK_TIMEOUT if remaining is None else min(remaining, CONNECT_FALLBACK_TIMEOUT)
+                sock.settimeout(step_timeout)
+            elif remaining is not None:
+                sock.settimeout(remaining)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            if deadline is not None:
+                sock.settimeout(max(1.0, deadline - time.monotonic()))
+            elif timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError('Unable to connect to remote host')
+
+
+class _FastHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        sock = _create_fast_connection((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _FastHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_FastHTTPSConnection, req, context=self._context)
 
 
 class Rejected(RuntimeError):
@@ -67,7 +124,7 @@ def request(action, workspace, key, payload):
     transient_retries = 0
     for attempt in range(max_attempts):
         try:
-            with urllib.request.build_opener(NoRedirect()).open(req, timeout=55) as response:
+            with urllib.request.build_opener(NoRedirect(), _FastHTTPSHandler()).open(req, timeout=55) as response:
                 result = json.loads(response.read(2_000_000))
         except urllib.error.HTTPError as error:
             code = error.code
@@ -148,7 +205,7 @@ def download_audio(url):
     transient_retries = 0
     for attempt in range(5):
         try:
-            with urllib.request.build_opener(NoRedirect()).open(parts._replace(scheme='https').geturl(), timeout=50) as response:
+            with urllib.request.build_opener(NoRedirect(), _FastHTTPSHandler()).open(parts._replace(scheme='https').geturl(), timeout=50) as response:
                 data = response.read(32_000_001)
             break
         except urllib.error.HTTPError as error:
