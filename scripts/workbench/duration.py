@@ -245,35 +245,43 @@ class DurationRevision:
         refresh_description = False
         use_short_headline = False
         available_sources = [
-            {'id': fid, 'quote': quote[:180]}
-            for fid, quote in list(refs.items())[:24]
+            {'id': fid, 'quote': quote[:120]}
+            for fid, quote in list(refs.items())[:12]
             if isinstance(quote, str) and quote.strip()
         ]
         outline_notes = [
             {'id': fact.get('id', ''), 'text': fact.get('text', '')}
-            for fact in outline[:20]
+            for fact in outline[:12]
             if isinstance(fact, dict) and fact.get('text')
         ]
-        if expanding:
-            system_prompt = (
-                '本次是【配音偏短·补稿扩写】任务：当前配音时长不足，必须实质增加口播字数，使各小节达到并贴近其 goal 字数。'
-                '严禁删字或越改越短！请结合每行的 sources、availableSources（本机构已核验原文）和 outline（核心提纲），'
-                '把原本一句话带过的空间配置、照护服务、日常活动或适老化细节用自然口语展开讲具体，每行补充真实、有原文依据的信息。'
-                '严禁编造原文不存在的设施、数字、疗效或优惠承诺；严禁使用任何中英文括号；不要出现“资料里说、根据介绍、画面里可以看到”等元描述。'
-                '普通步道、展柜和康复训练画面仅作环境背景，不把普通背景画面说成对应服务的现场。'
-                '第 1 行交代机构与开场，最后一行只保留一个咨询动作。'
-                '正文如需更换分镜，可以额外填写一个 media 中真实存在的 path；否则沿用原镜头。'
-                + (dialect_note + ' ' if dialect_note else '')
-                + '只输出请求的小节，每个 index 一次，格式 {"sentences":[{"index":2,"text":"展开后的自然口播。"}]}。'
-            )
-            adjustment_text = (
-                f'当前稿 {planned} 字（实测 {seconds:.1f} 秒偏短），需补足至约 {estimated_units} 字（可接受 {lower}–{upper} 字），'
-                f'合计约补充 {max(1, estimated_units - planned)} 字，重点把正文各行按 goal 扩写充实。'
-            )
-        else:
-            system_prompt = (
-                '本次是【配音偏长·压稿精简】任务：针对 lines 中每个小节，单独写一条更简洁的中文口播，严格接近该行 goal 字数。'
-                '例如一行 goal 为 18，就写约 18 个读出来的字；去掉标题式开头、同义解释、冗长并列和累赘形容词，保留每段原本的主要事实、原文限定、共同要点和指定要求。'
+
+        def build_round_prompt(round_expanding, cur_total):
+            if round_expanding:
+                need_add = max(1, estimated_units - cur_total)
+                prompt = (
+                    f'本次是【配音偏短·补稿扩写】任务：当前全稿 {cur_total} 字偏短，总共只需补充约 {need_add} 字，'
+                    f'使全稿严格落在 {lower}–{upper} 字之间（目标约 {estimated_units} 字）。'
+                    '请按 lines 中每行的 goal 和 delta（需增减字数）小幅补充，每行修改后的字数严格控制在 goal ± 3 字以内，'
+                    '切勿把单行写成大段长文，也不要删短字数！'
+                    '请结合该行的 sources、outline 和 availableSources，用自然口语补一两个具体、有原文依据的空间或照护细节。'
+                    '严禁编造原文不存在的设施、数字、疗效或优惠承诺；严禁使用任何中英文括号；不要出现“资料里说、根据介绍、画面里可以看到”等元描述。'
+                    '普通步道、展柜和康复训练画面仅作环境背景，不把普通背景画面说成对应服务的现场。'
+                    '第 1 行交代机构与开场，最后一行只保留一个咨询动作。'
+                    '正文如需更换分镜，可以额外填写一个 media 中真实存在的 path；否则沿用原镜头。'
+                    + (dialect_note + ' ' if dialect_note else '')
+                    + '只输出请求的小节，每个 index 一次，格式 {"sentences":[{"index":2,"text":"贴近goal字数的自然口播。"}]}。'
+                )
+                adj = (
+                    f'当前全稿 {cur_total} 字（偏短），只需补足约 {need_add} 字至 {estimated_units} 字左右（严格在 {lower}–{upper} 字之间），'
+                    '每行严守 goal ± 3 字，切忌过度扩写。'
+                )
+                return prompt, adj
+            need_cut = max(1, cur_total - estimated_units)
+            prompt = (
+                f'本次是【压稿精简】任务：当前全稿 {cur_total} 字偏长，总共需压缩约 {need_cut} 字，'
+                f'使全稿严格落在 {lower}–{upper} 字之间（目标约 {estimated_units} 字）。'
+                '针对 lines 中每个小节，单独写一条更简洁的中文口播，严格控制在 goal 字数以内（例如 goal 为 24，就写约 22–24 个读出来的字）。'
+                '去掉标题式开头、同义解释、冗长并列和累赘形容词，保留每段原本的主要事实、原文限定、共同要点和指定要求。'
                 '屏幕只看得到部分内容时，选一个有实拍的例子；在没有直接画面时用短句交代。'
                 '只按原文说临床服务和设施性能，不编造事实，不使用中英文括号。'
                 '普通步道、展柜和康复训练画面用作背景，不能添加防滑性质、展区用途或医务室等场所身份。'
@@ -283,18 +291,31 @@ class DurationRevision:
                 + (dialect_note + ' ' if dialect_note else '')
                 + '只输出请求的小节，每个 index 一次，格式 {"sentences":[{"index":2,"text":"精简后的自然口播。"}]}。'
             )
-            adjustment_text = (
-                f'当前稿 {planned} 字（实测 {seconds:.1f} 秒偏长），需压缩至约 {estimated_units} 字（可接受 {lower}–{upper} 字），'
-                f'合计约精简 {max(1, planned - estimated_units)} 字，压缩重复和次要例子并保留核心事实。'
+            adj = (
+                f'当前全稿 {cur_total} 字（偏长），需压缩约 {need_cut} 字至 {estimated_units} 字左右（严格在 {lower}–{upper} 字之间），'
+                '每行严守 goal 字数以内。'
             )
+            return prompt, adj
 
         prev_units = planned
         best_candidate = None  # (distance_to_target, plan)
         plan = None
         for round_idx in range(4):
             try:
+                round_expanding = prev_units < estimated_units
+                system_prompt, adjustment_text = build_round_prompt(round_expanding, prev_units)
+                line_items = []
+                for index in requested:
+                    prev_text = edits_by_index[index]['text']
+                    cur_len = script_units({'sentences': [{'text': prev_text}]})
+                    line_items.append({
+                        **rows[index],
+                        'previous': prev_text,
+                        'currentChars': cur_len,
+                        'delta': rows[index]['goal'] - cur_len,
+                    })
                 payload = {
-                    'mode': 'expand' if expanding else 'compress',
+                    'mode': 'expand' if round_expanding else 'compress',
                     'actualSeconds': round(seconds, 2),
                     'targetSeconds': target,
                     'currentTotalUnits': prev_units,
@@ -307,9 +328,9 @@ class DurationRevision:
                     'coverTitle': current['cover']['main_title'],
                     'feedback': feedback,
                     **({'voiceDialect': bound_dialect, 'dialectGuidance': dialect_note} if dialect_note else {}),
-                    **({'availableSources': available_sources, 'outline': outline_notes} if expanding else {}),
+                    **({'availableSources': available_sources, 'outline': outline_notes} if round_expanding else {}),
                     'media': {path: shot['description'] for path, shot in media.items()},
-                    'lines': [dict(rows[index], previous=edits_by_index[index]['text']) for index in requested],
+                    'lines': line_items,
                 }
                 proposal = worker.editor.ask(system_prompt, payload, max_tokens=3600)
                 edits = proposal.get('sentences')
@@ -344,26 +365,24 @@ class DurationRevision:
                     direction = 1 if units > upper else -1
                     requested = [i for i in editable_indices if direction * (counts[i] - rows[i]['goal']) > 1]
                     requested = requested or list(editable_indices)
-                    if expanding and units < lower:
+                    if units < lower:
                         gap = max(1, estimated_units - units)
                         stall = (
                             f'注意：上一轮扩写没有把字数补上去（从 {prev_units} 字变成 {units} 字），严禁继续删字！'
-                            if units <= prev_units + 5 else ''
+                            if round_expanding and units <= prev_units + 5 else ''
                         )
                         feedback = (
-                            f'{stall}全稿实数 {units} 字，仍低于 {lower} 字下限，请至少再补充约 {gap} 字有原文依据的具体服务、空间或生活细节，让指定各行贴近 goal 字数。'
+                            f'{stall}全稿实数 {units} 字，仍低于 {lower} 字下限，请再补充约 {gap} 字有原文依据的具体细节，每行贴近 goal ± 3 字。'
                         )
-                    elif not expanding and units > upper:
+                    else:
                         gap = max(1, units - estimated_units)
                         stall = (
                             f'注意：上一轮几乎没有压缩字数（从 {prev_units} 字变成 {units} 字），本次必须实质删减至少 {gap} 字！'
-                            if units >= prev_units - 5 else ''
+                            if (not round_expanding) and units >= prev_units - 5 else ''
                         )
                         feedback = (
-                            f'{stall}全稿实数 {units} 字，仍超过 {upper} 字上限，请把指定各行压短到 goal 字数以内。'
+                            f'{stall}全稿实数 {units} 字，超出 {upper} 字上限（多出 {units - upper} 字），请把指定各行大幅精简至 goal 字数以内！'
                         )
-                    else:
-                        feedback = f'全稿实数 {units} 字，需 {lower}–{upper} 字。请调整指定各行贴近 goal 字数。'
                     prev_units = units
                     continue
                 prev_units = units

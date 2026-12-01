@@ -133,9 +133,11 @@ class Pipeline:
         env.pop('MONTAGE_TARGET_DURATION_SECONDS', None)
         env.pop('MONTAGE_ALLOW_DURATION_OVERRUN', None)
         if action == 'voice' and target is not None:
-            env['MONTAGE_TARGET_DURATION_SECONDS'] = str(target)
             if self.read(job / 'duration-revision.json', {}).get('acceptedOutsideTarget'):
+                # Drop target duration env so both current and legacy frozen engines accept the current audio.
                 env['MONTAGE_ALLOW_DURATION_OVERRUN'] = '1'
+            else:
+                env['MONTAGE_TARGET_DURATION_SECONDS'] = str(target)
         if row['kind'] == 'video' and (output := delivery_folder(task,row['index'])):
             env['MONTAGE_WORKBENCH_DELIVERY'] = str(output)
         else:
@@ -245,7 +247,7 @@ class Pipeline:
                     code,result=self.invoke(row,lease,step)
                 except StepTimeout as exc:
                     return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                if not code and step == 'voice' and target is not None and 'durationAdjustmentRequired' in result:
+                if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
                     return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
                 if not code and step == 'voice':
                     if tempo := result.get('tempoAdjustment'):
