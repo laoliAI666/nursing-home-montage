@@ -147,19 +147,42 @@ class Library:
                 else:
                     added += 1
                 value["assets"].append({"id": aid, "name": row["name"], "kind": row["kind"], "bytes": row["bytes"], "sha256": sha, "stored": stored, "current": True, "enabled": True, "version": old["version"] + 1 if old else 1, "added": time.time()})
-            staged = Path(source["folder"]).is_relative_to(self.app.data / "uploads")
+            staged_root = (self.app.data / "uploads").resolve()
+            source_path = Path(source["folder"]).resolve()
+            staged = source_path.is_relative_to(staged_root)
             if record_source and not staged and source["folder"] not in value["sources"]:
                 value["sources"].append(source["folder"])
             if added or changed:
                 self.commit(value, f"新增 {added} 个素材，更新 {changed} 个文件版本")
             else:
                 self.write(self.path(ident), value)
+        if staged:
+            self._cleanup_staged_upload(source_path, staged_root)
         prep = getattr(self.app, "material_prep", None)
         if prep and (added or changed or prep.needs_incremental(self.get(ident))):
             prep.start(ident, mode="incremental", auto=True)
         result = self.public(self.get(ident), True)
         result["importResult"] = {"added": added, "updated": changed, "unchanged": skipped}
         return result
+
+    def _cleanup_staged_upload(self, source_path: Path, staged_root: Path):
+        """Remove the staged upload group directory after files have been safely copied into library."""
+        try:
+            rel = source_path.relative_to(staged_root)
+            # Uploads live under uploads/<owner>/<group>[/<subfolder>]; clean the <group> dir.
+            if len(rel.parts) >= 2:
+                group_dir = staged_root / rel.parts[0] / rel.parts[1]
+            elif len(rel.parts) == 1:
+                group_dir = staged_root / rel.parts[0]
+            else:
+                return
+            if group_dir.is_dir() and group_dir != staged_root:
+                shutil.rmtree(group_dir, ignore_errors=True)
+            parent = group_dir.parent
+            if parent != staged_root and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except (ValueError, OSError):
+            pass
 
     def sync(self, ident):
         value = self.get(ident)

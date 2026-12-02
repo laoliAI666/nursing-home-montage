@@ -75,6 +75,50 @@ def connection_keys(connection):
                 if m:values[m[1].lower()]=m[2].strip().strip('`"\'')
             ak=values.get('accesskeyid','');sk=values.get('secretaccesskey','')
     return api,ak,sk
+def host_resources():
+    """Return host CPU count and total physical memory in GiB (best effort, cross-platform)."""
+    cpus = max(1, int(os.cpu_count() or 2))
+    mem_gb = None
+    try:
+        if sys.platform.startswith('linux') and Path('/proc/meminfo').is_file():
+            for line in Path('/proc/meminfo').read_text(encoding='utf-8', errors='ignore').splitlines():
+                if line.startswith('MemTotal:'):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem_gb = round(int(parts[1]) / (1024 * 1024), 2)
+                    break
+        elif sys.platform == 'darwin':
+            res = subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True, timeout=2)
+            if res.returncode == 0 and res.stdout.strip().isdigit():
+                mem_gb = round(int(res.stdout.strip()) / (1024 ** 3), 2)
+    except Exception:
+        mem_gb = None
+    return {'cpuCount': cpus, 'memoryGb': mem_gb}
+
+
+def adaptive_render_workers(configured, resources=None):
+    base = max(1, int(configured or 4))
+    if str(os.environ.get('MONTAGE_LOCK_RENDER_WORKERS') or '').strip() == '1':
+        return base
+    res = resources or host_resources()
+    cpus = max(1, int(res.get('cpuCount') or 2))
+    mem_gb = res.get('memoryGb')
+    cap = min(base, max(1, cpus))
+    if mem_gb is not None:
+        if mem_gb < 6.0:
+            cap = min(cap, 1)
+        elif mem_gb < 12.0:
+            cap = min(cap, 2)
+    return max(1, cap)
+
+
+def adaptive_alignment_threads(configured, resources=None):
+    base = max(1, int(configured or 6))
+    res = resources or host_resources()
+    cpus = max(1, int(res.get('cpuCount') or 2))
+    return max(1, min(base, max(2, cpus)))
+
+
 def store_connection(name,values):
     if not re.fullmatch(r'[A-Za-z0-9_-]+',name):raise ValueError('连接名称使用字母、数字、横线或下划线。')
     cfg=load();conn=cfg['connections'].get(name,{'provider':'volcengine'})
@@ -84,8 +128,18 @@ def store_connection(name,values):
             slot=name+'.'+key;secrets[slot]=values[key].strip();conn[field]={'local':slot}
     storage=copy.deepcopy(conn.get('storage',{}))
     if values.get('storage_provider'):storage['provider']=values['storage_provider'].strip()
-    for k in ('bucket','region','endpoint'):
+    for k in ('bucket','region','endpoint','prefix'):
         if values.get(k):storage[k]=values[k].strip()
+    if values.get('url_expires_seconds') not in (None, ''):
+        storage['url_expires_seconds']=int(values['url_expires_seconds'])
+    if 'tmpfile_risk_confirmed' in values:
+        if values['tmpfile_risk_confirmed']:
+            storage['tmpfile_risk_confirmed']=True
+        else:
+            storage.pop('tmpfile_risk_confirmed', None)
+    for key,slot_suffix,field in (('oss_ak','oss_ak','oss_access_key'),('oss_sk','oss_sk','oss_secret_key')):
+        if values.get(key):
+            slot=name+'.'+slot_suffix;secrets[slot]=values[key].strip();storage[field]={'local':slot}
     conn['storage']=storage_settings(storage)
     write(directory()/'secrets.json',secrets,private=True)
     cfg['connections'][name]=conn;write(directory()/'project.json',cfg)
@@ -138,10 +192,27 @@ def resolved(job):
         if font.get('file'):font['file']=str(asset_path(font['file']))
     conn=cfg['connections'].get(out.get('person',{}).get('connection'),{})
     out['service']={k:copy.deepcopy(conn[k]) for k in ('provider','storage','tts','avatar') if k in conn}
-    out['service']['storage']=storage_settings(conn.get('storage'))
+    deploy_mode=os.environ.get('MONTAGE_WORKBENCH_MODE','local')
+    out['service']['storage']=storage_settings(conn.get('storage'),deploy_mode=deploy_mode)
+    # Cross-platform migration resilience: stale macOS absolute paths fall back cleanly on Linux/new hosts.
+    render_cfg=out.setdefault('render',{})
+    if render_cfg.get('cli_path') and not Path(str(render_cfg['cli_path'])).expanduser().is_file():
+        render_cfg.pop('cli_path',None)
+    res=host_resources()
+    if not plan.get('settings',{}).get('render',{}).get('workers'):
+        render_cfg['workers']=adaptive_render_workers(render_cfg.get('workers',4),res)
+    align_cfg=out.setdefault('alignment',{})
+    if not plan.get('settings',{}).get('alignment',{}).get('threads'):
+        align_cfg['threads']=adaptive_alignment_threads(align_cfg.get('threads',6),res)
     for section,key in (('avatar','portrait'),('music','resource'),('typography','body_font'),('typography','reference_asset'),('cover','image'),('cover','font')):
         if section not in out:continue
         if out[section].get(key):out[section][key]=str(asset_path(out[section][key]))
+    typo=out.get('typography',{})
+    if typo.get('body_font') and not Path(typo['body_font']).is_file():
+        typo['body_font']=str((SKILL/'assets/LXGWWenKai-Regular.ttf').resolve())
+        typo['collection_index']=None
+    if typo.get('reference_asset') and not Path(typo['reference_asset']).is_file():
+        typo['reference_asset']=None
     return out
 def runtime_files(base=SKILL, include_workbench=True):
     """Only production resources belong in a resumable task engine."""
@@ -247,26 +318,101 @@ def engine_env(job):
         env['MINIMAX_TTS_API_KEY']=secret(load()['connections'].get('minimax',{}).get('speech_key'))
     if cfg.get('voice',{}).get('provider')=='aliyun':
         env['DASHSCOPE_API_KEY']=connection_keys(load()['connections'].get('aliyun',{}))[0]
+    storage_cfg=conn.get('storage') or {}
+    oss_ak=secret(storage_cfg.get('oss_access_key')) or os.environ.get('OSS_ACCESS_KEY_ID','')
+    oss_sk=secret(storage_cfg.get('oss_secret_key')) or os.environ.get('OSS_ACCESS_KEY_SECRET','')
     # Explicit values prevent inherited keys from accidentally selecting another account.
-    env.update(MONTAGE_PROJECT_ROOT=str(root()),MONTAGE_AVATAR_CONFIG=str(job/'avatar-engine.json'),VOLCANO_TTS_API_KEY=api,VOLC_ACCESSKEY=ak,VOLC_SECRETKEY=sk,MONTAGE_MANAGED_CREDENTIALS='1')
+    env.update(MONTAGE_PROJECT_ROOT=str(root()),MONTAGE_AVATAR_CONFIG=str(job/'avatar-engine.json'),VOLCANO_TTS_API_KEY=api,VOLC_ACCESSKEY=ak,VOLC_SECRETKEY=sk,OSS_ACCESS_KEY_ID=oss_ak,OSS_ACCESS_KEY_SECRET=oss_sk,MONTAGE_MANAGED_CREDENTIALS='1')
     return env
 def render_env(job):
     env=os.environ.copy();mode=resolved(job).get('render',{}).get('browser_sandbox','inherit')
     if mode not in ('inherit','required','disabled'):raise ValueError('browser_sandbox 只接受 inherit/required/disabled。')
     if mode!='inherit':env['HYPERFRAMES_CHROME_SANDBOX']='1' if mode=='required' else '0'
     return env
-def doctor():
+def _whisper_cache_ready(cfg):
+    align=merge(read(SKILL/'preset.json'),cfg.get('settings',{})).get('alignment',{})
+    local_cache=align.get('local_cache')
+    if local_cache and (Path.home()/local_cache).is_dir() and any((Path.home()/local_cache).iterdir()):
+        return True
+    hf_hub=Path(os.environ.get('HF_HOME', Path.home()/'.cache/huggingface'))/'hub'
+    if hf_hub.is_dir():
+        for p in hf_hub.glob('models--Systran--faster-whisper-*'):
+            if p.is_dir() and any(p.rglob('model.bin')):
+                return True
+    return False
+def _probe_chromium(cfg):
+    render_cfg=merge(read(SKILL/'preset.json'),cfg.get('settings',{})).get('render',{})
+    cli_path=render_cfg.get('cli_path')
+    if cli_path and Path(str(cli_path)).is_file():
+        cmd=['node',str(cli_path),'doctor']
+    else:
+        cmd=['npx','--yes','hyperframes@'+str(render_cfg.get('cli_version','0.9.44')),'doctor']
+    try:
+        r=subprocess.run(cmd,capture_output=True,text=True,timeout=45)
+        return {'ok':r.returncode==0,'detail':(r.stdout or r.stderr)[-500:].strip()}
+    except Exception as exc:
+        return {'ok':False,'detail':str(exc)}
+def doctor(check_browser=False):
     cfg=load();tools={k:bool(shutil.which(k)) for k in ('ffmpeg','ffprobe','node','npm','uv')};connections={}
+    deploy_mode=os.environ.get('MONTAGE_WORKBENCH_MODE','local')
     for name,c in cfg['connections'].items():
         api,ak,sk=connection_keys(c)
         try:
-            s=storage_settings(c.get('storage'));storage_ok=s['provider']=='tmpfile' or all(s.get(k) for k in ('bucket','region','endpoint'))
+            s=storage_settings(c.get('storage'),deploy_mode=deploy_mode)
+            if s['provider']=='tmpfile':
+                storage_ok=(deploy_mode!='server') or bool(s.get('tmpfile_risk_confirmed'))
+            elif s['provider']=='oss':
+                oss_ak=secret(c.get('storage',{}).get('oss_access_key')) or os.environ.get('OSS_ACCESS_KEY_ID','')
+                oss_sk=secret(c.get('storage',{}).get('oss_secret_key')) or os.environ.get('OSS_ACCESS_KEY_SECRET','')
+                storage_ok=bool(all(s.get(k) for k in ('bucket','region','endpoint')) and oss_ak and oss_sk)
+            else:
+                storage_ok=all(s.get(k) for k in ('bucket','region','endpoint'))
         except ValueError:storage_ok=False
         connections[name]={'speech_key':bool(api),'access_keys':bool(ak and sk),'storage':storage_ok}
     people=[]
     for p in cfg['people'].values():
         people.append({'id':p['id'],'name':p['name'],'portrait':bool(p.get('portrait') and asset_path(p['portrait']).is_file()),'voice':bool(p.get('speaker')),'connection':p['connection'],'status':p.get('status'),
             'socialMediaName':bool(p.get('social_media_name')),'personalHooks':len(p.get('closing_hooks',{}).get('library',{}))})
-    need_cover=merge(read(SKILL/'preset.json'),cfg.get('settings',{})).get('cover',{}).get('enabled',False)
+    effective_settings=merge(read(SKILL/'preset.json'),cfg.get('settings',{}))
+    need_cover=effective_settings.get('cover',{}).get('enabled',False)
     usable=[p for p in people if p['portrait'] and p['voice'] and (not need_cover or p['socialMediaName']) and p['connection'] in connections and all(connections[p['connection']].values())]
-    return {'project':str(root()),'tools':tools,'connections':connections,'people':people,'defaultPerson':cfg.get('default_person'),'ready':all(tools.values()) and bool(usable),'remoteAuthVerified':False}
+    res=host_resources()
+    usage=shutil.disk_usage(root())
+    free_gb=round(usage.free/(1024**3),2)
+    stale_paths=[]
+    raw_settings=cfg.get('settings',{})
+    for label,raw_path in (
+        ('render.cli_path', raw_settings.get('render',{}).get('cli_path')),
+        ('typography.body_font', raw_settings.get('typography',{}).get('body_font')),
+        ('typography.reference_asset', raw_settings.get('typography',{}).get('reference_asset')),
+        ('connections.main.access_keys.file', cfg.get('connections',{}).get('main',{}).get('access_keys',{}).get('file')),
+    ):
+        if raw_path and not str(raw_path).startswith('skill:'):
+            resolved_p=asset_path(raw_path)
+            if resolved_p and not resolved_p.is_file():
+                stale_paths.append({'field':label,'path':str(raw_path)})
+    warnings=[]
+    if res.get('memoryGb') is not None and res['memoryGb'] < 12.0:
+        warnings.append(f"当前宿主机内存 {res['memoryGb']} GB（生产推荐 8 核 16 GB；若使用 4 核 8 GB 请配置至少 4 GB swap，系统已自动将 render.workers 限流至 {adaptive_render_workers(effective_settings.get('render',{}).get('workers',4),res)}）")
+    if free_gb < 10.0:
+        warnings.append(f'项目所在磁盘剩余空间仅 {free_gb} GB（低于 10 GB 安全水位）')
+    if not _whisper_cache_ready(cfg):
+        warnings.append('尚未检测到本地 faster-whisper 模型缓存，国内云主机首跑建议设置 HF_ENDPOINT=https://hf-mirror.com 并预先下载模型')
+    if stale_paths:
+        warnings.append(f"project.json 中存在 {len(stale_paths)} 处本机不存在的路径引用（新任务将自动回退至内置默认值）")
+    fonts_ready=(SKILL/'assets/LXGWWenKai-Regular.ttf').is_file() and (SKILL/'assets/NotoSansSC-Black.otf').is_file()
+    env_info={
+        **res,
+        'recommendedWorkers':adaptive_render_workers(effective_settings.get('render',{}).get('workers',4),res),
+        'recommendedAlignmentThreads':adaptive_alignment_threads(effective_settings.get('alignment',{}).get('threads',6),res),
+        'diskFreeGb':free_gb,
+        'lowDisk':free_gb < 10.0,
+        'whisperCacheReady':_whisper_cache_ready(cfg),
+        'fontsReady':fonts_ready,
+        'browserSandbox':effective_settings.get('render',{}).get('browser_sandbox','inherit'),
+        'stalePaths':stale_paths,
+        'warnings':warnings,
+    }
+    if check_browser:
+        env_info['chromium']=_probe_chromium(cfg)
+    return {'project':str(root()),'tools':tools,'connections':connections,'people':people,'defaultPerson':cfg.get('default_person'),'environment':env_info,'ready':all(tools.values()) and fonts_ready and bool(usable),'remoteAuthVerified':False}

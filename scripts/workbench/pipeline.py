@@ -42,7 +42,7 @@ STEP_TIMEOUTS = {
     'validate-plan': 120,
     'setup': 300,
     'preflight': 300,
-    'voice': 420,
+    'voice': 720,
     'build': 300,
     'avatars': 240,
     'cutouts': 900,
@@ -56,8 +56,61 @@ STEP_TIMEOUTS = {
     'repair-audio-peak': 300,
 }
 
+# Stages with long CPU/network work use a stall watchdog in addition to the overall cap.
+STEP_STALL_TIMEOUTS = {
+    'voice': 180,
+}
 
-def stop_process(process):
+
+def _rotate_log(path, keep=3):
+    """Keep the most recent `keep` historical attempt logs (.1 .. .keep) instead of overwriting."""
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return
+    for idx in range(keep, 0, -1):
+        src = path if idx == 1 else path.with_name(f'{path.name}.{idx - 1}')
+        dst = path.with_name(f'{path.name}.{idx}')
+        if src.is_file():
+            try:
+                src.replace(dst)
+            except OSError:
+                pass
+
+
+def _activity_signature(job, action, stdout, stderr):
+    """Cheap progress signature for stall detection (stdout/stderr growth + voice artifacts)."""
+    sig = []
+    for p in (stdout, stderr):
+        try:
+            st = p.stat()
+            sig.append((st.st_size, int(st.st_mtime_ns)))
+        except OSError:
+            sig.append((0, 0))
+    if action == 'voice':
+        voice_dir = Path(job) / 'runs' / 'voice'
+        if voice_dir.is_dir():
+            latest_mtime = 0
+            file_count = 0
+            total_size = 0
+            for sub in (voice_dir, voice_dir / 'chunks'):
+                if sub.is_dir():
+                    try:
+                        for child in sub.iterdir():
+                            try:
+                                st = child.stat()
+                                file_count += 1
+                                total_size += st.st_size
+                                if st.st_mtime_ns > latest_mtime:
+                                    latest_mtime = st.st_mtime_ns
+                            except OSError:
+                                pass
+                    except OSError:
+                        pass
+            sig.append((file_count, total_size, latest_mtime))
+    return tuple(sig)
+
+
+def stop_process(process, grace_seconds=12):
     if sys.platform == 'win32':
         try:
             subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
@@ -69,7 +122,7 @@ def stop_process(process):
     else:
         try:
             os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=5)
+            process.wait(timeout=grace_seconds)
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
         try:
@@ -112,7 +165,13 @@ class Pipeline:
             # Retain the target's declared uv environment and the narrow mkdir
             # compatibility fix; native host permissions still apply unchanged.
             return [sys.executable,str(Path(__file__).with_name('runtime_compat.py')),str(entry),*map(str,args)]
-        return ['uv','run','--python','3.11',str(entry),*map(str,args)]
+        from runtime_env import python_command
+        return python_command(
+            entry,
+            *args,
+            project_root=self.app.project,
+            uv_cache_dir=self.app.data / 'uv-cache',
+        )
 
     def invoke(self, row, lease, action, extra=None, job=None, cli_args=None):
         if self.invoke_override: return self.invoke_override(row, lease, action, extra or [], job)
@@ -125,6 +184,7 @@ class Pipeline:
         if action == 'avatars': args += ['--wait-seconds','45']
         if shutil.which('rtk'): args = ['rtk','proxy',*args]
         env = {**os.environ, 'MONTAGE_PROJECT_ROOT':str(self.app.project),
+               'MONTAGE_WORKBENCH_MODE':getattr(self.app, 'deploy_mode', 'local'),
                'UV_CACHE_DIR':str(self.app.data / 'uv-cache'),
                'MONTAGE_QUEUE_ITEM':row['id'], 'MONTAGE_QUEUE_LEASE':lease}
         from workspace import delivery_folder
@@ -147,39 +207,55 @@ class Pipeline:
             owner=self.app.data/'queue-workers'/row['id']
         log_dir = (owner if action=='revise' else job) / 'pipeline-logs'; self.app.ensure_dir(log_dir)
         stdout, stderr = log_dir / (action+'.out'), log_dir / (action+'.err')
-        receipt=owner/'pipeline-process.json';prior=self.read(receipt,{})
-        if prior.get('state')=='running':
-            try:os.kill(prior['pid'],0)
-            except ProcessLookupError:pass
-            else:raise ValueError('上次本地执行进程尚未确认退出，不能重复启动阶段')
-        with stdout.open('w') as out, stderr.open('w') as err:
-            process = subprocess.Popen(args, cwd=self.app.project, env=env, stdout=out, stderr=err,start_new_session=sys.platform!='win32')
-            self.write(receipt,{'pid':process.pid,'state':'running','action':action,'leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'started':time.time()})
-            last_report = time.monotonic()
-            step_timeout = STEP_TIMEOUTS.get(action, 600)
-            deadline = last_report + step_timeout
-            while process.poll() is None:
-                self.app.queue.expire_head()
-                current = self.app.queue.item(row['id'])
-                timed_out = deadline is not None and time.monotonic() >= deadline
-                if current.get('lease') != lease or current['status']!='running' or timed_out:
-                    stop_process(process)
-                    self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'timedOut':bool(timed_out),'ended':time.time()})
-                    if timed_out and current['status']=='running':
-                        if action == 'inventory':
-                            raise PreparationTimeout('素材准备超时。')
-                        raise StepTimeout(f'{action} 阶段超过 {step_timeout} 秒未返回，已终止进程。')
-                    raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
-                if time.monotonic()-last_report >= 60:
-                    try:
-                        self.app.queue.report(row['id'],lease,PHASE.get(action,0),'running','仍在执行本地步骤：'+action)
-                    except ValueError:
+        _rotate_log(stdout, keep=3)
+        _rotate_log(stderr, keep=3)
+        receipt=owner/'pipeline-process.json'
+        lock_path=owner/'pipeline.lock'
+        from proc_lock import hold_lock
+        with hold_lock(lock_path, nonblocking=True) as acquired:
+            if not acquired:
+                raise ValueError('上次本地执行进程尚未确认退出，不能重复启动阶段')
+            with stdout.open('w') as out, stderr.open('w') as err:
+                process = subprocess.Popen(args, cwd=self.app.project, env=env, stdout=out, stderr=err,start_new_session=sys.platform!='win32')
+                self.write(receipt,{'pid':process.pid,'state':'running','action':action,'leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'started':time.time()})
+                last_report = time.monotonic()
+                step_timeout = STEP_TIMEOUTS.get(action, 600)
+                stall_timeout = STEP_STALL_TIMEOUTS.get(action)
+                deadline = last_report + step_timeout
+                last_progress = last_report
+                last_sig = _activity_signature(job, action, stdout, stderr) if stall_timeout else None
+                while process.poll() is None:
+                    self.app.queue.expire_head()
+                    current = self.app.queue.item(row['id'])
+                    now_mono = time.monotonic()
+                    if stall_timeout:
+                        sig = _activity_signature(job, action, stdout, stderr)
+                        if sig != last_sig:
+                            last_sig = sig
+                            last_progress = now_mono
+                    timed_out = deadline is not None and now_mono >= deadline
+                    stalled = bool(stall_timeout and (now_mono - last_progress) >= stall_timeout)
+                    exiting = bool(getattr(self.app, 'exiting', False))
+                    if current.get('lease') != lease or current['status']!='running' or timed_out or stalled or exiting:
                         stop_process(process)
-                        self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'ended':time.time()})
-                        raise
-                    last_report=time.monotonic()
-                time.sleep(.5)
-        self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'returnCode':process.returncode,'ended':time.time()})
+                        self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'timedOut':bool(timed_out or stalled),'stalled':bool(stalled),'ended':time.time()})
+                        if (timed_out or stalled) and current['status']=='running':
+                            if action == 'inventory':
+                                raise PreparationTimeout('素材准备超时。')
+                            if stalled:
+                                raise StepTimeout(f'{action} 阶段连续 {stall_timeout} 秒无新进展，已终止进程（已有分块缓存将自动续传）。')
+                            raise StepTimeout(f'{action} 阶段超过 {step_timeout} 秒未返回，已终止进程。')
+                        raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
+                    if now_mono-last_report >= 60:
+                        try:
+                            self.app.queue.report(row['id'],lease,PHASE.get(action,0),'running','仍在执行本地步骤：'+action)
+                        except ValueError:
+                            stop_process(process)
+                            self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'ended':time.time()})
+                            raise
+                        last_report=now_mono
+                    time.sleep(.5)
+            self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'returnCode':process.returncode,'ended':time.time()})
         try: result = json.loads(stdout.read_text())
         except ValueError: result = {'error':self.app.redact(stderr.read_text()[-1500:] or stdout.read_text()[-1500:])}
         return process.returncode, result
@@ -464,10 +540,10 @@ class Pipeline:
         kept = {}
         remove = []
         for folder, kind in (('qc-layout','layout'), ('qc-final','final')):
-            frames = sorted((job/folder).glob('*.png'))
+            frames = sorted([*(job/folder).glob('*.jpg'), *(job/folder).glob('*.png')])
             required = {f for f in frames[:2]}
             timed = [(frame, float(match[1])) for frame in frames
-                     if (match := re.search(r'-(?:at-)?(\d+(?:\.\d+)?)s\.png$',frame.name))]
+                     if (match := re.search(r'-(?:at-)?(\d+(?:\.\d+)?)s\.(?:png|jpg)$',frame.name))]
             for note in notices.get(kind, {}).get('findings', []):
                 indices = {int(number) for number in re.findall(r'(?<![A-Za-z0-9])F(\d{1,3})',note)}
                 for start, end in re.findall(r'F(\d{1,3})\s*[-–—～至]\s*F(\d{1,3})',note):
@@ -563,7 +639,7 @@ class Pipeline:
         code, _ = self.invoke(row, lease, 'snapshot', extra=['--at', ','.join(map(str, times))])
         if code: return False
         frames = []
-        for path in sorted((job / 'qc-layout').glob('*.png')):
+        for path in sorted([*(job / 'qc-layout').glob('*.jpg'), *(job / 'qc-layout').glob('*.png')]):
             sample = re.search(r'-at-([0-9.]+)s', path.name)
             if sample and any(abs(float(sample[1])-t)<.004 for t in times):
                 frames.append(path)

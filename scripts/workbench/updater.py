@@ -5,15 +5,18 @@ Zero third-party dependencies (Python stdlib only).
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import py_compile
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -129,6 +132,65 @@ def _apply_mirror(url: str) -> str:
     return mirror.rstrip("/") + "/" + url
 
 
+def _verify_ed25519_signature(data_path: Path, sig_bytes: bytes, pubkey_pem: str) -> tuple[bool, str]:
+    """Verify detached Ed25519 signature (raw 64-byte or base64) using OpenSSL or cryptography."""
+    raw_sig = sig_bytes.strip()
+    if len(raw_sig) != 64:
+        try:
+            decoded = base64.b64decode(raw_sig, validate=True)
+            if len(decoded) == 64:
+                raw_sig = decoded
+        except Exception:
+            pass
+    if len(raw_sig) != 64:
+        return False, "签名文件不是有效的 64 字节 Ed25519 签名。"
+
+    # 1. Try cryptography if installed in current Python
+    try:
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+        pub = load_pem_public_key(pubkey_pem.encode("utf-8"))
+        pub.verify(raw_sig, data_path.read_bytes())
+        return True, "cryptography"
+    except ImportError:
+        pass
+    except Exception as exc:
+        return False, f"Ed25519 验签失败（{exc}）。"
+
+    # 2. Fall back to system `openssl pkeyutl -verify -rawin`
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return False, "系统缺少 openssl 或 cryptography，无法执行 Ed25519 公钥验签。"
+    with tempfile.TemporaryDirectory(prefix="montage-sig-") as td:
+        pub_path = Path(td) / "pub.pem"
+        sig_path = Path(td) / "data.sig"
+        pub_path.write_text(pubkey_pem, encoding="utf-8")
+        sig_path.write_bytes(raw_sig)
+        r = subprocess.run(
+            [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", str(pub_path),
+             "-rawin", "-in", str(data_path), "-sigfile", str(sig_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if r.returncode == 0:
+            return True, "openssl"
+        return False, f"Ed25519 验签失败（{(r.stderr or r.stdout).strip()[:200]}）。"
+
+
+def _load_release_public_key(skill_dir: Path) -> str:
+    env_val = str(os.environ.get("MONTAGE_RELEASE_PUBLIC_KEY") or "").strip()
+    if env_val:
+        if "BEGIN PUBLIC KEY" in env_val:
+            return env_val
+        p = Path(env_val).expanduser()
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    bundled = skill_dir / "RELEASE_PUBLIC_KEY.pem"
+    if bundled.is_file():
+        return bundled.read_text(encoding="utf-8")
+    return ""
+
+
 def _build_opener() -> urllib.request.OpenerDirector:
     proxy = str(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "").strip()
     if proxy:
@@ -150,6 +212,7 @@ class WorkbenchUpdater:
         self.staging_root = self.updates_root / "staging"
         self.backups_root = self.updates_root / "backups"
         self.manifest_path = self.updates_root / "installed-manifest.json"
+        self.pending_boot_path = self.updates_root / "pending_boot.json"
         self.server_ref = None  # attached by serve()
 
         # In-memory transient runtime state
@@ -589,6 +652,7 @@ class WorkbenchUpdater:
             assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
             zip_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == expected_zip), None)
             sums_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS"), None)
+            sig_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS.sig"), None)
 
             if not zip_asset or not sums_asset or not zip_asset.get("browser_download_url") or not sums_asset.get("browser_download_url"):
                 st["lastCheckedAt"] = now
@@ -613,6 +677,7 @@ class WorkbenchUpdater:
                 "zipSize": int(zip_asset.get("size") or 0),
                 "zipSizeLabel": _format_size(int(zip_asset.get("size") or 0)),
                 "sumsUrl": str(sums_asset.get("browser_download_url")).strip(),
+                "sigUrl": str(sig_asset.get("browser_download_url")).strip() if (sig_asset and sig_asset.get("browser_download_url")) else "",
             }
             self._save_state(st)
             return self.full_status(include_blockers=False)
@@ -946,6 +1011,66 @@ class WorkbenchUpdater:
             error=message,
         )
 
+    def mark_boot_healthy(self) -> None:
+        """Called by server.py once listening & initialized; clears pending rollback watchdog."""
+        if not self.pending_boot_path.is_file():
+            return
+        try:
+            pending = self.read(self.pending_boot_path, {}) or {}
+            if isinstance(pending, dict) and pending.get("toVersion"):
+                pending["healthy"] = True
+                pending["healthyAt"] = time.time()
+                self.write(self.pending_boot_path, pending)
+            self.pending_boot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _preflight_candidate(self, candidate: Path) -> None:
+        """Compile every .py file and run a read-only import smoke check before replacing live files."""
+        py_files = sorted(candidate.rglob("*.py"))
+        for pyf in py_files:
+            try:
+                py_compile.compile(str(pyf), doraise=True)
+            except py_compile.PyCompileError as exc:
+                rel = pyf.relative_to(candidate).as_posix()
+                raise RuntimeError(f"新版本源码语法预检失败（{rel}）：{exc.msg}") from None
+
+        # Read-only import smoke test for core entrypoints in an isolated subprocess
+        scripts_dir = candidate / "scripts"
+        wb_dir = scripts_dir / "workbench"
+        check_targets = []
+        if (scripts_dir / "project_config.py").is_file():
+            check_targets.append("project_config")
+        if (wb_dir / "server.py").is_file():
+            check_targets.append("server")
+        if (wb_dir / "auth.py").is_file():
+            check_targets.append("auth")
+        if (wb_dir / "updater.py").is_file():
+            check_targets.append("updater")
+        if not check_targets:
+            return
+        probe = (
+            "import importlib, sys\n"
+            "for mod in sys.argv[1:]:\n"
+            "    importlib.import_module(mod)\n"
+        )
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": os.pathsep.join([str(wb_dir), str(scripts_dir)]),
+        }
+        res = subprocess.run(
+            [sys.executable, "-S", "-c", "import site; " + probe, *check_targets],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if res.returncode != 0:
+            err_tail = (res.stderr or res.stdout).strip().splitlines()
+            msg = err_tail[-1] if err_tail else f"exit={res.returncode}"
+            raise RuntimeError(f"新版本模块导入预检失败，已中止覆盖：{msg[:240]}")
+
     def _run_upgrade_worker(self, from_ver: str, latest: dict[str, Any], actor_name: str):
         to_ver = str(latest["version"])
         stage_dir = self.staging_root / f"v{to_ver}-{uuid.uuid4().hex[:8]}"
@@ -962,6 +1087,22 @@ class WorkbenchUpdater:
             zip_path = stage_dir / zip_name
             sums_path = stage_dir / "SHA256SUMS"
             self._download_file(str(latest["sumsUrl"]), sums_path, max_bytes=1024 * 1024)
+
+            # Optional / enforced Ed25519 signature verification on SHA256SUMS
+            pubkey_pem = _load_release_public_key(skill_dir)
+            sig_url = str(latest.get("sigUrl") or "").strip()
+            require_sig = str(os.environ.get("MONTAGE_REQUIRE_RELEASE_SIG") or "").strip() == "1"
+            if require_sig and (not pubkey_pem or not sig_url):
+                self._fail_upgrade(from_ver, to_ver, actor_name, "已开启强制公钥验签，但缺少发布公钥或 SHA256SUMS.sig 签名文件。", "signature_missing")
+                return
+            if pubkey_pem and sig_url:
+                sig_path = stage_dir / "SHA256SUMS.sig"
+                self._download_file(sig_url, sig_path, max_bytes=16 * 1024)
+                ok_sig, sig_detail = _verify_ed25519_signature(sums_path, sig_path.read_bytes(), pubkey_pem)
+                if not ok_sig:
+                    self._fail_upgrade(from_ver, to_ver, actor_name, f"更新包 Ed25519 公钥验签失败（{sig_detail}），已中止升级。", "signature_invalid")
+                    return
+
             expected_sha = _parse_sha256sums(sums_path.read_text(encoding="utf-8"), zip_name)
             if not expected_sha:
                 self._fail_upgrade(from_ver, to_ver, actor_name, "SHA256SUMS 校验文件缺少唯一匹配的哈希值，已中止升级。", "checksum_invalid")
@@ -978,6 +1119,14 @@ class WorkbenchUpdater:
                 return
 
             candidate = self._validate_and_extract_zip(zip_path, stage_dir / "extracted", to_ver)
+            with self.lock:
+                self._progress = 42
+                self._message = "正在对新版本执行语法与只读导入预检…"
+            try:
+                self._preflight_candidate(candidate)
+            except Exception as pre_exc:
+                self._fail_upgrade(from_ver, to_ver, actor_name, str(pre_exc), "preflight_failed")
+                return
             candidate_files = self._collect_relative_files(candidate)
             candidate_hashes = {rel: _sha256_file(p) for rel, p in candidate_files.items()}
 
@@ -1077,6 +1226,19 @@ class WorkbenchUpdater:
                 "files": sorted(candidate_set),
                 "backupName": backup_name,
             })
+            # Write pending boot sentinel so boot_guard.py auto-rolls back if new version fails to start twice
+            self.write(self.pending_boot_path, {
+                "fromVersion": from_ver,
+                "toVersion": to_ver,
+                "backupName": backup_name,
+                "backupDir": str(backup_dir),
+                "skillDir": str(skill_dir),
+                "newlyAdded": newly_added,
+                "attempts": 0,
+                "maxAttempts": 2,
+                "healthy": False,
+                "createdAt": time.time(),
+            })
             self._record_history(
                 from_ver=from_ver,
                 to_ver=to_ver,
@@ -1128,7 +1290,8 @@ class WorkbenchUpdater:
         """Spawn a detached helper process that waits for old PID & service.lock, then launches new server.py."""
         old_pid = os.getpid()
         project_dir = str(self.app.project)
-        server_script = str((self.app.skill / "scripts" / "workbench" / "server.py").resolve())
+        guard_script = (self.app.skill / "scripts" / "workbench" / "boot_guard.py").resolve()
+        entry_script = str(guard_script if guard_script.is_file() else (self.app.skill / "scripts" / "workbench" / "server.py").resolve())
         # Filter out one-shot flags like --open-page when relaunching
         raw_argv = list(sys.argv[1:])
         cleaned_argv: list[str] = []
@@ -1144,7 +1307,7 @@ class WorkbenchUpdater:
         if "--project" not in cleaned_argv:
             cleaned_argv = ["--project", project_dir, *cleaned_argv]
 
-        cmd = [sys.executable, server_script, *cleaned_argv]
+        cmd = [sys.executable, entry_script, *cleaned_argv]
         if shutil.which("rtk"):
             cmd = ["rtk", "proxy", *cmd]
 

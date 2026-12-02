@@ -289,7 +289,9 @@ def engine_env(job):return pc.engine_env(job)
 def engine(job,args,service='speech'):
     runtime=read(job/'runtime.json') if (job/'runtime.json').exists() else {}
     script=runtime.get('adapters',{}).get(service,str(ENGINE/'scripts/generate.py'))
-    return run(['uv','run','--python','3.11',script,*args],env=engine_env(job),check=False)
+    from runtime_env import python_command
+    cmd=python_command(script,*args,project_root=project_root())
+    return run(cmd,env=engine_env(job),check=False)
 def setup(job,install=False):
     job.mkdir(parents=True,exist_ok=True);settings(job);pc.freeze(job)
     cfg=settings(job);template=SKILL/'assets/render-project'

@@ -129,13 +129,17 @@ class AgentChannel:
     def has_active(self, ident):
         thread=self.active.get(ident)
         if thread and thread.is_alive():return True
+        from proc_lock import is_locked, pid_alive_safe
         row=self.app.queue.item(ident)
         for folder in (Path(row['job']),self.app.data/'queue-workers'/ident):
+            lock_path = folder / 'pipeline.lock'
+            if lock_path.exists():
+                if is_locked(lock_path):
+                    return True
+                continue
             record=self.read(folder/'pipeline-process.json',{})
-            if record.get('state')=='running':
-                try:os.kill(record['pid'],0)
-                except ProcessLookupError:pass
-                else:return True
+            if record.get('state')=='running' and pid_alive_safe(record.get('pid')):
+                return True
         return False
 
     def execution_restored(self, ident):

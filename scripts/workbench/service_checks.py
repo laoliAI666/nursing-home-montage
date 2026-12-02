@@ -68,10 +68,42 @@ def check(app, values):
             raise ValueError('当前没有可用于测试的数字人任务记录。完成一次数字人制作后可在这里查询验证。')
     if kind == 'storage':
         storage = {**connection.get('storage', {})}
+        if isinstance(fields.get('storage_provider'), str) and fields['storage_provider'].strip():
+            storage['provider'] = fields['storage_provider'].strip()
+        provider_kind = storage.get('provider') or 'tos'
         for key in ('bucket', 'region', 'endpoint'):
             if isinstance(fields.get(key), str) and fields[key].strip():
                 storage[key] = fields[key].strip()
-        endpoint = str(storage.get('endpoint', '')).removeprefix('https://').rstrip('/')
+        endpoint = str(storage.get('endpoint', '')).removeprefix('https://').removeprefix('http://').rstrip('/')
+        if provider_kind == 'oss':
+            if not all(storage.get(key) for key in ('bucket', 'region', 'endpoint')):
+                raise ValueError('请填写阿里云 OSS 存储桶、区域和 Endpoint。')
+            if not re.fullmatch(r'oss-[a-z0-9-]+\.aliyuncs\.com', endpoint, re.I):
+                raise ValueError('测试需要阿里云 OSS 的官方 Endpoint（如 oss-cn-beijing.aliyuncs.com）。')
+            oss_ak = str(fields.get('oss_ak') or '').strip() or app.pc.secret((connection.get('storage') or {}).get('oss_access_key')) or os.environ.get('OSS_ACCESS_KEY_ID', '')
+            oss_sk = str(fields.get('oss_sk') or '').strip() or app.pc.secret((connection.get('storage') or {}).get('oss_secret_key')) or os.environ.get('OSS_ACCESS_KEY_SECRET', '')
+            if not (oss_ak and oss_sk):
+                raise ValueError('请填写阿里云 OSS AccessKey ID 和 AccessKey Secret。')
+            from file_transfer import oss_delete_object, oss_presign_get, oss_put_object
+            import tempfile
+            probe_key = (storage.get('prefix') or 'nursing-home-montage').rstrip('/') + '/_healthcheck/' + secrets.token_hex(8) + '.bin'
+            with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as tf:
+                tf.write(b'ID3probe')
+                tmp_path = Path(tf.name)
+            try:
+                oss_put_object(storage['bucket'], probe_key, tmp_path, endpoint, oss_ak, oss_sk)
+                signed = oss_presign_get(storage['bucket'], probe_key, endpoint, oss_ak, oss_sk, expires=300)
+                with urllib.request.urlopen(urllib.request.Request(signed, method='GET'), timeout=15) as resp:
+                    if resp.status not in (200, 206) or resp.read(8) != b'ID3probe':
+                        raise ValueError('OSS 预签名直链回读校验失败。')
+                oss_delete_object(storage['bucket'], probe_key, endpoint, oss_ak, oss_sk)
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError('阿里云 OSS 读写测试失败，请检查 Bucket、Endpoint 与 AccessKey 权限。') from None
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            return {'ok': True, 'message': '阿里云 OSS 上传、30 分钟预签名回读与立即删除均验证通过。'}
         if not all(storage.get(key) for key in ('bucket', 'region', 'endpoint')):
             raise ValueError('请填写 TOS 存储桶、区域和 Endpoint。')
         if not re.fullmatch(r'tos-[a-z0-9-]+\.volces\.com', endpoint, re.I):

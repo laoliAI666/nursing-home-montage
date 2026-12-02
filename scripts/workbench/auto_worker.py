@@ -74,6 +74,8 @@ class LocalCoordinator:
             self.app.queue.recover(head['id'], head['lease'], evidence, local=owner)
         if not self.app.models.public()['configured']:
             return
+        if getattr(self.app, 'gc', None) and self.app.gc.disk().get('lowDisk'):
+            return
         owner = {'id': uuid.uuid4().hex, 'pid': os.getpid()}
         row = self.app.queue.claim_next(local=owner)
         if row:
@@ -94,13 +96,8 @@ class LocalCoordinator:
 
 
 def process_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    from proc_lock import pid_alive_safe
+    return pid_alive_safe(pid)
 
 
 class Production:
@@ -849,7 +846,8 @@ class Production:
                 '仅根据静态帧中实际可见的显著缺陷判定失败。'
             )
         elif name == 'layout':
-            frames = sorted((self.job / 'qc-layout').glob('*.png'))
+            layout_dir = self.job / 'qc-layout'
+            frames = sorted([*layout_dir.glob('*.jpg'), *layout_dir.glob('*.png')])
             instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面是否与内容协调。' + dialect_vision_note
         else:
             frames = self.read(self.job / 'verification.json')['renderedReviewFrames']

@@ -289,6 +289,8 @@ class App:
         self.auth = AuthService(self, self.store)
         from updater import WorkbenchUpdater
         self.updater = WorkbenchUpdater(self, read, write)
+        from runtime_gc import RuntimeGC
+        self.gc = RuntimeGC(self, read, write)
         if recover:
             self.library.bootstrap()
             self.queue.migrate()
@@ -423,7 +425,15 @@ class App:
                 accounts = person_platform_accounts(p)
                 bindings = person_platform_bindings(p)
                 people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model")} | {"id": ident, "ready": bool(p.get("speaker") and self.pc.asset_path(p.get("portrait")) and self.pc.asset_path(p.get("portrait")).is_file()), "hasPortrait": bool(p.get("portrait")), "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"]})
-        storage = self.pc.storage_settings(c.get("storage")) if can_settings else {"provider": (c.get("storage") or {}).get("provider", "tmpfile")}
+        raw_storage = c.get("storage") or {}
+        if can_settings:
+            storage = self.pc.storage_settings(raw_storage, deploy_mode=self.deploy_mode)
+            storage["ossAk"] = bool(self.pc.secret(raw_storage.get("oss_access_key")) or os.environ.get("OSS_ACCESS_KEY_ID"))
+            storage["ossSk"] = bool(self.pc.secret(raw_storage.get("oss_secret_key")) or os.environ.get("OSS_ACCESS_KEY_SECRET"))
+            storage.pop("oss_access_key", None)
+            storage.pop("oss_secret_key", None)
+        else:
+            storage = {"provider": self.pc.storage_settings(raw_storage, deploy_mode=self.deploy_mode)["provider"]}
         voice_settings = cfg.get('settings', {})
         from aliyun_voice import DEFAULT_MODEL
         from voice_dialects import public_catalog
@@ -676,14 +686,30 @@ class App:
                 mini_key = conn.get('minimax_api_key', '')
                 if not isinstance(mini_key, str) or len(mini_key) > 512 or any(c in mini_key for c in '\r\n'):
                     raise ValueError('MiniMax API Key 格式不正确。')
-                allowed = {"api_key", "ak", "sk", "storage_provider", "bucket", "region", "endpoint"}
+                allowed = {"api_key", "ak", "sk", "storage_provider", "bucket", "region", "endpoint", "oss_ak", "oss_sk", "prefix"}
                 clean = {k: str(v).strip() for k, v in conn.items() if k in allowed and v}
-                if clean.get("storage_provider") not in (None, "tmpfile", "tos"):
-                    raise ValueError("请选择 tmpfile 或 TOS")
-                if clean.get("storage_provider") == "tos":
-                    existing = self.pc.load()["connections"].get("main", {}).get("storage", {})
-                    if not all(clean.get(k) or existing.get(k) for k in ("bucket", "region", "endpoint")):
+                if "tmpfile_risk_confirmed" in conn:
+                    clean["tmpfile_risk_confirmed"] = bool(conn.get("tmpfile_risk_confirmed"))
+                if conn.get("url_expires_seconds") not in (None, ""):
+                    clean["url_expires_seconds"] = int(conn["url_expires_seconds"])
+                if clean.get("storage_provider") not in (None, "tmpfile", "tos", "oss"):
+                    raise ValueError("请选择 TOS、OSS 或 tmpfile")
+                existing_storage = self.pc.load()["connections"].get("main", {}).get("storage", {})
+                target_provider = clean.get("storage_provider") or self.pc.storage_settings(existing_storage, deploy_mode=self.deploy_mode)["provider"]
+                if target_provider == "tos":
+                    if not all(clean.get(k) or existing_storage.get(k) for k in ("bucket", "region", "endpoint")):
                         raise ValueError("请补齐 TOS 存储桶、区域和 Endpoint")
+                elif target_provider == "oss":
+                    if not all(clean.get(k) or existing_storage.get(k) for k in ("bucket", "region", "endpoint")):
+                        raise ValueError("请补齐阿里云 OSS 存储桶、区域和 Endpoint")
+                    has_oss_ak = bool(clean.get("oss_ak") or self.pc.secret(existing_storage.get("oss_access_key")) or os.environ.get("OSS_ACCESS_KEY_ID"))
+                    has_oss_sk = bool(clean.get("oss_sk") or self.pc.secret(existing_storage.get("oss_secret_key")) or os.environ.get("OSS_ACCESS_KEY_SECRET"))
+                    if not (has_oss_ak and has_oss_sk):
+                        raise ValueError("请填写阿里云 OSS 的 AccessKey ID 和 AccessKey Secret")
+                elif target_provider == "tmpfile" and self.deploy_mode == "server":
+                    confirmed = bool(clean.get("tmpfile_risk_confirmed") if "tmpfile_risk_confirmed" in clean else existing_storage.get("tmpfile_risk_confirmed"))
+                    if not confirmed:
+                        raise ValueError("云端服务器模式启用海外公网图床 tmpfile 前，请先勾选风险二次确认，或改用国内私有 TOS / OSS。")
             if 'model' in values:
                 if not isinstance(values['model'], dict):
                     raise ValueError('模型配置格式不正确。')
@@ -1154,7 +1180,14 @@ class App:
         out["results"] = results
         out["progress"] = int(sum(x.get('phase',0) for x in queue_rows)/len(queue_rows)/6*100) if queue_rows else min(100, max(0, int(t["phase"] / 6 * 100)))
         all_items=self.queue.public()['items']
-        out['queueItems']=[x for x in all_items if x['kind']=='video' and x['taskId']==t['id']]
+        out['queueItems']=[]
+        for x in all_items:
+            if x['kind']=='video' and x['taskId']==t['id']:
+                item_copy = dict(x)
+                rec = self.avatar_recovery_items(Path(x['job'])) if x.get('job') else []
+                if rec:
+                    item_copy['avatarRecovery'] = rec
+                out['queueItems'].append(item_copy)
         out['planning']=next((x for x in all_items if x['kind']=='planning' and x['taskId']==t['id']),None)
         if out['planning'] and queue_rows:
             planning=out['planning'];credit=min(2,max(0,planning.get('phase',0)))
@@ -1171,6 +1204,71 @@ class App:
         if t.get('reviewStatus') == 'accepted': out['status'] = 'accepted'
         elif t['status'] in ('completed','partial'): out['status'] = 'awaiting_acceptance'
         return out
+
+    def avatar_recovery_items(self, job: Path) -> list[dict]:
+        items = []
+        runs_dir = Path(job) / "runs"
+        if not runs_dir.is_dir():
+            return items
+        for run_json in sorted(runs_dir.glob("avatar-*/run.json")):
+            if "-archived-" in run_json.parent.name:
+                continue
+            data = read(run_json, {}) or {}
+            phase = data.get("phase")
+            if phase in ("submission_unknown", "submitting") and not data.get("task_id"):
+                avatar_id = run_json.parent.name.removeprefix("avatar-")
+                items.append({
+                    "avatarId": avatar_id,
+                    "phase": phase,
+                    "error": self.redact(str(data.get("error") or "上次数字人提交网络中断，状态未明"))[:400],
+                    "updatedAt": data.get("submission_unknown_at") or data.get("updated_at") or "",
+                })
+        return items
+
+    def recover_avatar_submission(self, item_id: str, values: dict, *, actor=None) -> dict:
+        mode = str((values or {}).get("mode") or "").strip()
+        avatar_id = str((values or {}).get("avatarId") or "opening").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", avatar_id):
+            raise ValueError("数字人分段标识无效。")
+        if mode not in ("attach_task_id", "archive_resubmit"):
+            raise ValueError("请选择「填入 Task ID 续查」或「确认未扣费并归档重提」。")
+        with self.transaction():
+            row = self.queue.item(item_id)
+            if row.get("kind") != "video":
+                raise ValueError("仅支持对视频制作条目执行数字人提交恢复。")
+            if not row.get("settled", True) or row.get("status") in ("running", "assigned", "stopping"):
+                raise ValueError("当前条仍在运行中，请等待执行停止后再恢复。")
+            job = Path(row["job"]).resolve()
+            run_dir = (job / "runs" / f"avatar-{avatar_id}").resolve()
+            if not run_dir.is_relative_to(job) or not (run_dir / "run.json").is_file():
+                raise ValueError(f"未找到待恢复的数字人运行记录（avatar-{avatar_id}）。")
+            state = read(run_dir / "run.json", {}) or {}
+            if state.get("phase") not in ("submission_unknown", "submitting") or state.get("task_id"):
+                raise ValueError("该数字人记录当前不处于 submission_unknown 状态，无需手工恢复。")
+            actor_name = actor.display_name if actor else "管理员"
+            if mode == "attach_task_id":
+                task_id = str((values or {}).get("taskId") or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", task_id):
+                    raise ValueError("请填写从火山引擎控制台查询到的有效数字人 Task ID（8–80 位字母/数字）。")
+                state["task_id"] = task_id
+                state["phase"] = "generating"
+                state.pop("error", None)
+                state["manualRecovery"] = {
+                    "mode": "attach_task_id",
+                    "by": actor_name,
+                    "at": time.time(),
+                }
+                write(run_dir / "run.json", state)
+                self.event(row["taskId"], f"第 {row['index'] + 1} 条由 {actor_name} 填入云端数字人 Task ID（{task_id}），已恢复续查。", "warning")
+            else:
+                if (values or {}).get("confirmedNoCharge") is not True:
+                    raise ValueError("归档重提前，必须明确勾选确认火山控制台无对应扣费任务。")
+                archived = run_dir.parent / f"avatar-{avatar_id}-unknown-archived-{int(time.time())}-{secrets.token_hex(2)}"
+                (run_dir / "transfer-link.json").unlink(missing_ok=True)
+                run_dir.rename(archived)
+                self.event(row["taskId"], f"第 {row['index'] + 1} 条由 {actor_name} 确认未建单并归档旧记录（{archived.name}），已重新排队提交。", "warning")
+        self.queue.action(item_id, "retry")
+        return {"recovered": True, "mode": mode, "queue": self.queue.public()}
 
     def reference(self):
         baseline = read(self.project / "项目状态.json", {})
@@ -1267,12 +1365,7 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip().lower()
         if not host:
             return False
-        if host in self.allowed_hosts():
-            return True
-        # In server mode without explicit --public-origin, allow standard host header (protected by HTTPS reverse proxy)
-        if self.app.deploy_mode == "server" and not getattr(self.server, "public_origins", ()):
-            return bool(re.fullmatch(r"[a-z0-9.\-:\[\]]{1,255}", host))
-        return False
+        return host in self.allowed_hosts()
 
     def valid_origin(self):
         if self.is_internal():
@@ -1396,6 +1489,7 @@ class Handler(BaseHTTPRequestHandler):
             "selectedSource": "" if self.app.deploy_mode == "server" else read(self.app.data / "selected-source.json", {}).get("folder", ""),
             "currentUser": actor.public_user(int(self.app.auth.get_settings().get("reauthWindowSeconds", 300))),
             "update": self.app.updater.state_summary_for_actor(actor),
+            "disk": self.app.gc.disk(),
         }
 
     def do_GET(self):
@@ -1428,10 +1522,12 @@ class Handler(BaseHTTPRequestHandler):
                 settings = self.app.auth.get_settings()
                 actor = self.resolve_actor()
                 reauth_win = int(settings.get("reauthWindowSeconds", 300))
+                initialized = self.app.auth.has_users()
                 return self.reply(200, {
-                    "initialized": self.app.auth.has_users(),
+                    "initialized": initialized,
                     "authenticated": actor is not None,
                     "deployMode": self.app.deploy_mode,
+                    "bootstrapTokenRequired": (self.app.deploy_mode == "server" and not initialized),
                     "authSettings": {
                         "allowAutoLogin": bool(settings.get("allowAutoLogin", True)),
                         "sessionTtlDays": int(settings.get("sessionTtlDays", 7)),
@@ -1451,7 +1547,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.require_auth(allow_password_change_pending=True)
                 if not isinstance(read(self.app.pc.directory()/'project.json'), dict):
                     raise ValueError('项目配置不可读')
-                return self.reply(200, self.app.updater.public_health())
+                health = self.app.updater.public_health()
+                health['disk'] = self.app.gc.disk()
+                return self.reply(200, health)
 
             # 4. Authenticated user endpoints
             if url.path == "/api/auth/me":
@@ -1640,6 +1738,8 @@ class Handler(BaseHTTPRequestHandler):
                         ip=ip,
                         user_agent=ua,
                         remember=bool(v.get("remember", True)),
+                        bootstrap_token=str(v.get("bootstrapToken") or ""),
+                        deploy_mode=self.app.deploy_mode,
                     )
                     reauth_win = int(self.app.auth.get_settings().get("reauthWindowSeconds", 300))
                     return self.reply(201, {"user": ctx.public_user(reauth_win)}, extra_headers=[("Set-Cookie", self._session_cookie_header(raw_token, max_age))])
@@ -1817,6 +1917,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "tasks.update")
                 self.app.queue.action(match[1], match[2], v.get('answer'))
                 return self.reply(200, self.app.queue.public())
+            match = re.fullmatch(r'/api/queue/items/([a-f0-9]{12})/avatar-recover', url.path)
+            if match:
+                self.require_perm(actor, "tasks.update")
+                res = self.app.recover_avatar_submission(match[1], v, actor=actor)
+                self.app.auth.log_audit(
+                    actor,
+                    action="task.avatar_recover",
+                    resource_type="queue_item",
+                    resource_id=match[1],
+                    summary=f"数字人 submission_unknown 恢复处理（模式：{v.get('mode', '')}）",
+                    detail={"mode": v.get("mode"), "avatarId": v.get("avatarId")},
+                    ip=ip,
+                )
+                return self.reply(200, res)
 
             # Music edit
             match = re.fullmatch(r'/api/music/([a-f0-9]{12})', url.path)
@@ -2039,6 +2153,7 @@ class Handler(BaseHTTPRequestHandler):
             # Tasks create & control
             if url.path == "/api/tasks":
                 self.require_perm(actor, "tasks.create")
+                self.app.gc.ensure_disk_capacity("创建制作任务")
                 if not v.get("institutionId"):
                     self.assert_upload_folder_allowed(actor, str(v.get("source") or ""))
                 with self.app.transaction():
@@ -2125,6 +2240,7 @@ class Handler(BaseHTTPRequestHandler):
             temp.unlink(missing_ok=True)
 
     def upload(self, q, actor=None):
+        self.app.gc.ensure_disk_capacity("上传素材文件")
         group = q.get("group", [""])[0]
         if not re.fullmatch(r"[a-f0-9]{12}", group):
             raise ValueError("无效导入编号")
@@ -2282,10 +2398,37 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+    def _try_accel_redirect(self, path: Path, download: bool) -> bool:
+        """Delegate verified media file streaming to Nginx via X-Accel-Redirect when configured."""
+        prefix = str(getattr(self.server, "media_accel_prefix", "") or "").strip()
+        if not prefix or self.app.deploy_mode != "server" or not getattr(self.server, "trust_proxy", False):
+            return False
+        if not self.path.startswith("/media/"):
+            return False
+        try:
+            resolved = path.resolve()
+            rel = resolved.relative_to(self.app.project.resolve())
+        except (OSError, ValueError):
+            return False
+        from urllib.parse import quote
+        accel_uri = prefix.rstrip("/") + "/" + "/".join(quote(part, safe="") for part in rel.parts)
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Accel-Redirect", accel_uri)
+        if download:
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(path.name))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def file(self, path, download=False):
         if not path or not Path(path).is_file():
             raise ValueError("文件尚未就绪")
         path = Path(path)
+        if self._try_accel_redirect(path, download):
+            return
         size = path.stat().st_size
         start, end = 0, size - 1
         ranged = self.headers.get("Range")
@@ -2336,14 +2479,23 @@ def main():
     p.add_argument('--mode', choices=('local', 'server'), default=os.environ.get("MONTAGE_WORKBENCH_MODE", "local"))
     p.add_argument('--public-origin', action='append', default=[], help='允许的公网访问源（可重复，如 https://studio.example.com）')
     p.add_argument('--trust-proxy', action='store_true', default=os.environ.get("MONTAGE_TRUST_PROXY", "").lower() in ("1", "true", "yes"))
+    p.add_argument('--media-accel-prefix', default=os.environ.get("MONTAGE_MEDIA_ACCEL_PREFIX", ""), help='Nginx X-Accel-Redirect 内部路径前缀（如 /_internal_media）')
     p.add_argument('--open-page', action='store_true')
+    p.add_argument('--init-superadmin', action='store_true', help='在终端初始化首个超级管理员账号后退出')
     p.add_argument('--reset-superadmin', action='store_true', help='在终端重置（或创建）超级管理员密码后退出')
-    p.add_argument('--username', default='', help='配合 --reset-superadmin 使用')
-    p.add_argument('--password', default='', help='配合 --reset-superadmin 使用（留空则交互式输入）')
+    p.add_argument('--username', default='', help='配合 --init-superadmin / --reset-superadmin 使用')
+    p.add_argument('--password', default='', help='配合 --init-superadmin / --reset-superadmin 使用（留空则交互式输入）')
     args = p.parse_args()
     env_origins = [x.strip() for x in os.environ.get("MONTAGE_PUBLIC_ORIGIN", "").split(",") if x.strip()]
     args.public_origins = tuple(dict.fromkeys([*args.public_origin, *env_origins]))
     args.project = args.project.resolve()
+    if args.init_superadmin:
+        import getpass
+        app = App(args.project, args.skill, recover=False, workbench_host=args.host, deploy_mode=args.mode)
+        pwd = args.password or getpass.getpass("请设置超级管理员密码（至少 8 位且包含字母和数字）：")
+        result = app.auth.init_superadmin_cli(username=args.username or "admin", password=pwd)
+        print(json.dumps(result, ensure_ascii=False))
+        return
     if args.reset_superadmin:
         import getpass
         app = App(args.project, args.skill, recover=False, workbench_host=args.host, deploy_mode=args.mode)
@@ -2351,6 +2503,8 @@ def main():
         result = app.auth.reset_superadmin_cli(username=args.username or None, password=pwd)
         print(json.dumps(result, ensure_ascii=False))
         return
+    if args.mode == "server" and not args.public_origins:
+        raise SystemExit("错误：--mode server 公网部署模式必须提供至少一个 --public-origin（或设置环境变量 MONTAGE_PUBLIC_ORIGIN，例如 https://studio.example.com），以防止 Host 头注入。")
     from launch import UNAVAILABLE, project_lock
     with project_lock(args.project, 'service.lock', blocking=False) as acquired:
         if not acquired:
@@ -2363,6 +2517,7 @@ def serve(args):
     bind_addr = getattr(args, "bind", "127.0.0.1")
     public_origins = tuple(getattr(args, "public_origins", ()))
     trust_proxy = bool(getattr(args, "trust_proxy", False))
+    media_accel_prefix = str(getattr(args, "media_accel_prefix", "") or "").strip()
     app = App(args.project, args.skill, workbench_host=args.host, deploy_mode=deploy_mode)
     from auto_worker import LocalCoordinator
     coordinator = LocalCoordinator(app, read, write)
@@ -2378,7 +2533,35 @@ def serve(args):
     server.token = secrets.token_urlsafe(32)
     server.public_origins = public_origins
     server.trust_proxy = trust_proxy
+    server.media_accel_prefix = media_accel_prefix
     app.updater.attach_server(server)
+
+    shutdown_started = threading.Event()
+
+    def request_graceful_shutdown(signum, _frame):
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
+        print(f"[workbench] 收到 {sig_name} 信号，正在优雅停机（排空请求并等待在途子进程安全退出）...", file=sys.stderr, flush=True)
+        app.exiting = True
+        threading.Thread(target=server.shutdown, daemon=True, name="workbench-sigterm-shutdown").start()
+
+    if threading.current_thread() is threading.main_thread():
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, request_graceful_shutdown)
+        if hasattr(signal, "SIGINT"):
+            signal.signal(signal.SIGINT, request_graceful_shutdown)
+
+    if deploy_mode == "server" and app.auth.bootstrap_token_required("server"):
+        tok = app.auth.bootstrap_token
+        exp_min = max(1, int(round((app.auth.bootstrap_expires_at - time.time()) / 60.0)))
+        print(
+            f"[workbench][SECURITY] 首次公网初始化一次性口令 BOOTSTRAP_TOKEN={tok}（{exp_min} 分钟内有效；也可用 --init-superadmin 命令行创建）",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def pump():
         last_error=None
         while True:
@@ -2398,6 +2581,7 @@ def serve(args):
                     if not app.updater.is_draining():
                         coordinator.tick()
                 app.updater.tick()
+                app.gc.tick()
                 last_error=None
             except Exception as exc:
                 error=app.redact(str(exc))
@@ -2420,6 +2604,7 @@ def serve(args):
         "workbenchHost": app.workbench_host,
         "lifetimeLock": True,
     })
+    app.updater.mark_boot_healthy()
     print(json.dumps({"url": url, "project": str(app.project), "mode": deploy_mode}, ensure_ascii=False), flush=True)
     if args.open_page:
         import webbrowser
@@ -2427,10 +2612,24 @@ def serve(args):
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        app.exiting = True
     finally:
+        app.exiting = True
+        grace = float(os.environ.get("MONTAGE_SHUTDOWN_GRACE_SECONDS", "35") or "35")
+        deadline = time.monotonic() + max(1.0, grace)
+        # Wait for in-flight HTTP requests & local coordinator worker to finish their critical section
+        while time.monotonic() < deadline:
+            worker_alive = bool(coordinator.thread and coordinator.thread.is_alive())
+            if app.active_requests <= 0 and not worker_alive:
+                break
+            time.sleep(0.25)
         for ident in list(app.processes):
             app.cancel(ident)
+        try:
+            app.store._conn().execute("PRAGMA wal_checkpoint(PASSIVE)")
+            app.store.close()
+        except Exception:
+            pass
         server.server_close()
 
 

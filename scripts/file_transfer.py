@@ -1,7 +1,11 @@
-"""Audio handoff for avatar services: anonymous tfLink by default, optional TOS."""
+"""Audio handoff for avatar services: domestic private TOS / OSS recommended, optional tmpfile."""
+import base64
+from email.utils import formatdate
 import hashlib
+import hmac
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -12,22 +16,55 @@ from pathlib import Path
 UPLOAD_ENDPOINT = 'https://tmpfile.link/api/upload'
 MAX_BYTES = 100_000_000
 RETENTION_SECONDS = 7 * 24 * 3600
+DEFAULT_SIGNED_URL_EXPIRES = 1800  # 30 minutes
+MAX_SIGNED_URL_EXPIRES = 1800
 # Identify this API client explicitly; the default Python urllib UA received CF 1010.
 USER_AGENT = 'nursing-home-montage/2.4'
+SUPPORTED_PROVIDERS = ('tmpfile', 'tos', 'oss')
 
 
-def storage_settings(value=None):
+def effective_url_expires(value=None):
+    """Clamp private signed URL TTL to at most 1800 seconds (30 minutes)."""
+    try:
+        raw = int(value) if value is not None else DEFAULT_SIGNED_URL_EXPIRES
+    except (TypeError, ValueError):
+        raw = DEFAULT_SIGNED_URL_EXPIRES
+    return max(60, min(MAX_SIGNED_URL_EXPIRES, raw))
+
+
+def storage_settings(value=None, *, deploy_mode='local'):
     settings = dict(value or {})
-    # Existing bucket-only connections keep their behaviour; new connections need no bucket.
-    settings.setdefault('provider', 'tos' if settings.get('bucket') else 'tmpfile')
-    if settings['provider'] not in ('tmpfile', 'tos'):
-        raise ValueError('文件中转服务只能为 tmpfile 或 tos。')
+    # Existing bucket-only connections keep their behaviour; server mode defaults to TOS.
+    if 'provider' not in settings or not settings.get('provider'):
+        if settings.get('bucket'):
+            ep = str(settings.get('endpoint') or '').lower()
+            settings['provider'] = 'oss' if 'aliyuncs.com' in ep else 'tos'
+        elif deploy_mode == 'server':
+            settings['provider'] = 'tos'
+        else:
+            settings['provider'] = 'tmpfile'
+    if settings['provider'] not in SUPPORTED_PROVIDERS:
+        raise ValueError('文件中转服务只能为 tmpfile、tos 或 oss。')
     if settings['provider'] == 'tos':
         settings.setdefault('region', 'cn-beijing')
         settings.setdefault('endpoint', 'tos-' + settings['region'] + '.volces.com')
         settings.setdefault('prefix', 'nursing-home-montage')
-        settings.setdefault('url_expires_seconds', 14400)
+        settings['url_expires_seconds'] = effective_url_expires(settings.get('url_expires_seconds'))
+    elif settings['provider'] == 'oss':
+        settings.setdefault('region', 'cn-beijing')
+        settings.setdefault('endpoint', 'oss-' + settings['region'] + '.aliyuncs.com')
+        settings.setdefault('prefix', 'nursing-home-montage')
+        settings['url_expires_seconds'] = effective_url_expires(settings.get('url_expires_seconds'))
     return settings
+
+
+def require_tmpfile_allowed(settings, *, deploy_mode=None):
+    mode = deploy_mode or os.environ.get('MONTAGE_WORKBENCH_MODE', 'local')
+    if mode == 'server' and settings.get('provider') == 'tmpfile' and not settings.get('tmpfile_risk_confirmed'):
+        raise RuntimeError(
+            '云端服务器模式禁止默认通过海外公网图床 tmpfile.link 传输音频（存在语音外泄与国内超时风险）。'
+            '请在「设置 → 数字人音频中转」配置国内私有火山 TOS 或阿里云 OSS，或在风险提示中显式确认后再启用 tmpfile。'
+        )
 
 
 def _download_url(value):
@@ -101,3 +138,95 @@ def tmpfile_audio(directory, audio):
         # Never echo third-party response bodies or private download URLs.
         status = f' HTTP {error.code}' if isinstance(error, urllib.error.HTTPError) else ''
         raise RuntimeError('tmpfile 文件中转失败' + status + '；未提交数字人任务，可稍后恢复。') from None
+
+
+# ---------------------------------------------------------------------------
+# Lightweight zero-dependency Aliyun OSS V1 signed PUT / GET presign / DELETE
+# ---------------------------------------------------------------------------
+
+def _normalize_oss_endpoint(endpoint):
+    ep = str(endpoint or '').strip()
+    ep = re.sub(r'^https?://', '', ep, flags=re.I).rstrip('/')
+    if not ep or not re.fullmatch(r'[a-z0-9.-]{3,128}', ep, re.I):
+        raise ValueError('阿里云 OSS Endpoint 格式不正确（示例：oss-cn-beijing.aliyuncs.com）。')
+    return ep
+
+
+def _oss_sign(secret_key, string_to_sign):
+    mac = hmac.new(secret_key.encode('utf-8'), string_to_sign.encode('utf-8'), hashlib.sha1).digest()
+    return base64.b64encode(mac).decode('ascii')
+
+
+def oss_presign_get(bucket, key, endpoint, access_key, secret_key, expires=DEFAULT_SIGNED_URL_EXPIRES):
+    ep = _normalize_oss_endpoint(endpoint)
+    ttl = effective_url_expires(expires)
+    expires_at = int(time.time()) + ttl
+    clean_key = key.lstrip('/')
+    canonical = f'/{bucket}/{clean_key}'
+    string_to_sign = f'GET\n\n\n{expires_at}\n{canonical}'
+    signature = _oss_sign(secret_key, string_to_sign)
+    quoted_key = urllib.parse.quote(clean_key, safe='/')
+    query = urllib.parse.urlencode({
+        'OSSAccessKeyId': access_key,
+        'Expires': str(expires_at),
+        'Signature': signature,
+    })
+    return f'https://{bucket}.{ep}/{quoted_key}?{query}'
+
+
+def oss_put_object(bucket, key, audio_path, endpoint, access_key, secret_key, content_type='audio/mpeg'):
+    ep = _normalize_oss_endpoint(endpoint)
+    content = Path(audio_path).read_bytes()
+    if not 0 < len(content) <= MAX_BYTES:
+        raise ValueError('OSS 上传音频须大于 0 且不超过 100MB。')
+    clean_key = key.lstrip('/')
+    date_hdr = formatdate(timeval=None, localtime=False, usegmt=True)
+    content_md5 = base64.b64encode(hashlib.md5(content).digest()).decode('ascii')
+    canonical = f'/{bucket}/{clean_key}'
+    string_to_sign = f'PUT\n{content_md5}\n{content_type}\n{date_hdr}\n{canonical}'
+    signature = _oss_sign(secret_key, string_to_sign)
+    quoted_key = urllib.parse.quote(clean_key, safe='/')
+    url = f'https://{bucket}.{ep}/{quoted_key}'
+    req = urllib.request.Request(
+        url,
+        data=content,
+        method='PUT',
+        headers={
+            'Date': date_hdr,
+            'Content-Type': content_type,
+            'Content-MD5': content_md5,
+            'Authorization': f'OSS {access_key}:{signature}',
+            'User-Agent': USER_AGENT,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        if resp.status not in (200, 201, 204):
+            raise RuntimeError(f'OSS 上传返回异常状态 HTTP {resp.status}')
+
+
+def oss_delete_object(bucket, key, endpoint, access_key, secret_key):
+    ep = _normalize_oss_endpoint(endpoint)
+    clean_key = key.lstrip('/')
+    date_hdr = formatdate(timeval=None, localtime=False, usegmt=True)
+    canonical = f'/{bucket}/{clean_key}'
+    string_to_sign = f'DELETE\n\n\n{date_hdr}\n{canonical}'
+    signature = _oss_sign(secret_key, string_to_sign)
+    quoted_key = urllib.parse.quote(clean_key, safe='/')
+    url = f'https://{bucket}.{ep}/{quoted_key}'
+    req = urllib.request.Request(
+        url,
+        method='DELETE',
+        headers={
+            'Date': date_hdr,
+            'Authorization': f'OSS {access_key}:{signature}',
+            'User-Agent': USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if resp.status not in (200, 204, 404):
+                raise RuntimeError(f'OSS 删除返回异常状态 HTTP {resp.status}')
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return
+        raise

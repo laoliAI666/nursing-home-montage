@@ -50,15 +50,19 @@ def synthesize(text, cfg, directory, revision=0):
     if provider in ('minimax', 'aliyun'):
         sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
         dialect = settings.get('dialect') or None
+        directory = Path(directory)
         if provider == 'aliyun':
             from aliyun_voice import synthesize as provider_synthesize
             extra = settings['workspace']
+            chunk_cache = directory / 'chunks' if revision == 0 else None
+            data, payload, trace = provider_synthesize(text, settings['speaker'], settings['model'],
+                                                       settings['speech_rate'], key, extra,
+                                                       dialect=dialect, cache_dir=chunk_cache)
         else:
             from minimax_voice import synthesize as provider_synthesize
             extra = settings.get('pronunciation_dict')
-        data, payload, trace = provider_synthesize(text, settings['speaker'], settings['model'],
-                                                  settings['speech_rate'], key, extra, dialect=dialect)
-        directory = Path(directory)
+            data, payload, trace = provider_synthesize(text, settings['speaker'], settings['model'],
+                                                       settings['speech_rate'], key, extra, dialect=dialect)
         write_json(directory / f"tts-request-{revision}.json", payload)
         output = directory / f"narration-{revision}.mp3"
         output.write_bytes(data)

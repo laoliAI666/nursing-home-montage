@@ -4,6 +4,7 @@
 window.currentUser = null;
 window.authSettings = { allowAutoLogin: true, sessionTtlDays: 7, reauthWindowSeconds: 300 };
 window.deployMode = 'local';
+window.bootstrapTokenRequired = false;
 let workbenchBooted = false;
 
 window.hasPerm = function hasPerm(code) {
@@ -103,6 +104,13 @@ function showAuthGate(mode, message = '') {
         <h1>设置你的超级管理员账号</h1>
         <p class="auth-subtitle">超级管理员拥有工作台全部权限，可管理团队账号、按页面粒度配置管理员和运营权限。完成后即可进入工作台。</p>
         <form id="auth-setup-form" class="auth-form">
+          ${window.bootstrapTokenRequired ? `
+            <div class="form-group">
+              <label class="field-label" for="setup-bootstrap-token">初始化口令（Bootstrap Token）</label>
+              <input id="setup-bootstrap-token" name="bootstrapToken" class="input" required autocomplete="off" placeholder="从服务器启动日志复制 15 分钟有效口令">
+              <p class="form-help">请在服务器终端执行 <code>journalctl -u montage-workbench -n 50 | grep BOOTSTRAP_TOKEN</code> 获取；也可直接运行 <code>--init-superadmin</code> 完成初始化。</p>
+            </div>
+          ` : ''}
           <div class="form-group">
             <label class="field-label" for="setup-username">管理员用户名</label>
             <input id="setup-username" name="username" class="input" required minlength="3" maxlength="32" pattern="[A-Za-z][A-Za-z0-9_\\-]{2,31}" value="admin" autocomplete="username">
@@ -142,12 +150,17 @@ function showAuthGate(mode, message = '') {
       }
       await busy(form.querySelector('[type="submit"]'), async () => {
         try {
-          const res = await apiBeforeAuth('/api/auth/setup', {
+          const payload = {
             username: form.elements.username.value.trim(),
             displayName: form.elements.displayName.value.trim(),
             password: form.elements.password.value,
             remember: form.elements.remember ? form.elements.remember.checked : true,
-          });
+          };
+          if (form.elements.bootstrapToken) {
+            payload.bootstrapToken = form.elements.bootstrapToken.value.trim();
+          }
+          const res = await apiBeforeAuth('/api/auth/setup', payload);
+          window.bootstrapTokenRequired = false;
           enterAuthenticatedApp(res.user);
         } catch (err) {
           errEl.textContent = err.message;
@@ -736,6 +749,7 @@ async function bootAuth() {
   try {
     const status = await apiBeforeAuth('/api/auth/status');
     window.deployMode = status.deployMode || 'local';
+    window.bootstrapTokenRequired = Boolean(status.bootstrapTokenRequired);
     if (status.authSettings) window.authSettings = { ...window.authSettings, ...status.authSettings };
     if (!status.initialized) {
       showAuthGate('setup');

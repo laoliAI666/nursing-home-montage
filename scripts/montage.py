@@ -36,7 +36,8 @@ def main():
         frozen=Path(runtime['engine'])/'scripts/montage.py'
         if not frozen.is_file():raise RuntimeError('任务绑定的流程版本缺失，请恢复 .montage/engines；不会改用新版继续付费生成。')
         if frozen.resolve()!=Path(__file__).resolve():
-            result=run(['uv','run','--python','3.11',frozen,*sys.argv[1:]],check=False)
+            from runtime_env import python_command
+            result=run(python_command(frozen,*sys.argv[1:],project_root=Path(runtime['project'])),check=False)
             print(result.stdout,end='');print(result.stderr,end='',file=sys.stderr);sys.exit(result.returncode)
     if action=='validate-plan':validate_plan(job);return {'planValid':True}
     if action=='review-content':

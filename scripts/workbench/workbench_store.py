@@ -279,16 +279,34 @@ class WorkbenchStore:
         self._initialized = False
         self._init_schema()
 
+    def _harden_db_permissions(self) -> None:
+        if os.name != "posix":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if p.is_file():
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
             self.app.ensure_dir(self.db_path.parent)
+            if os.name == "posix" and not self.db_path.exists():
+                try:
+                    fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(fd)
+                except OSError:
+                    pass
             conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
             conn.execute("PRAGMA foreign_keys=ON")
+            self._harden_db_permissions()
             self._local.conn = conn
         return conn
 
@@ -322,6 +340,7 @@ class WorkbenchStore:
                 ("schema_version", str(SCHEMA_VERSION)),
             )
             conn.commit()
+            self._harden_db_permissions()
 
     def _current_fs_stamps(self) -> dict[str, int]:
         tasks_dir = self.app.data / "tasks"

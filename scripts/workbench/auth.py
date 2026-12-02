@@ -384,11 +384,41 @@ class AuthContext:
 # Main Auth & RBAC Service (backed by WorkbenchStore's SQLite WAL DB)
 # ---------------------------------------------------------------------------
 class AuthService:
+    BOOTSTRAP_TOKEN_TTL_SECONDS = 900  # 15 minutes
+
     def __init__(self, app, store) -> None:
         self.app = app
         self.store = store
         self.limiter = LoginRateLimiter()
+        self._bootstrap_token: str = ""
+        self._bootstrap_expires_at: float = 0.0
         self.init_defaults()
+        if getattr(app, "deploy_mode", "local") == "server" and not self.has_users():
+            self.issue_bootstrap_token()
+
+    def issue_bootstrap_token(self, ttl_seconds: int = BOOTSTRAP_TOKEN_TTL_SECONDS) -> tuple[str, float]:
+        token = secrets.token_urlsafe(24)
+        expires = time.time() + max(60, int(ttl_seconds))
+        with self._lock:
+            self._bootstrap_token = token
+            self._bootstrap_expires_at = expires
+        return token, expires
+
+    @property
+    def bootstrap_token(self) -> str:
+        return self._bootstrap_token
+
+    @property
+    def bootstrap_expires_at(self) -> float:
+        return self._bootstrap_expires_at
+
+    def bootstrap_token_required(self, deploy_mode: str | None = None) -> bool:
+        mode = deploy_mode or getattr(self.app, "deploy_mode", "local")
+        return mode == "server" and not self.has_users()
+
+    def _clear_bootstrap_token(self) -> None:
+        self._bootstrap_token = ""
+        self._bootstrap_expires_at = 0.0
 
     def _conn(self):
         return self.store._conn()
@@ -511,7 +541,35 @@ class AuthService:
         ip: str = "",
         user_agent: str = "",
         remember: bool = True,
+        bootstrap_token: str = "",
+        deploy_mode: str | None = None,
+        bypass_bootstrap_token: bool = False,
     ) -> tuple[str, int, AuthContext]:
+        mode = deploy_mode or getattr(self.app, "deploy_mode", "local")
+        if mode == "server" and not bypass_bootstrap_token:
+            self.limiter.check("__bootstrap__", ip, max_user=10, window=600.0)
+            provided = str(bootstrap_token or "").strip()
+            if not self._bootstrap_token or time.time() > self._bootstrap_expires_at:
+                raise AuthError(
+                    "初始化口令已过期或未生成，请重启服务查看新口令，或在服务器终端执行 --init-superadmin 创建超级管理员。",
+                    status=403,
+                    code="bootstrap_token_expired",
+                )
+            if not provided or not secrets.compare_digest(provided, self._bootstrap_token):
+                self.limiter.record_failure("__bootstrap__", ip)
+                self._log_raw_audit(
+                    username=str(username or "").strip().lower(),
+                    action="auth.setup_rejected",
+                    resource_type="auth",
+                    summary="公网初始化超级管理员失败（初始化口令无效）",
+                    ip=ip,
+                )
+                raise AuthError(
+                    "初始化口令不正确，请在服务器启动日志（journalctl -u montage-workbench）中核对 BOOTSTRAP_TOKEN。",
+                    status=403,
+                    code="invalid_bootstrap_token",
+                )
+            self.limiter.clear_user("__bootstrap__")
         uname = validate_username(username)
         pwd = validate_password(password)
         dname = validate_display_name(display_name, fallback="超级管理员")
@@ -532,6 +590,7 @@ class AuthService:
                 (uid, uname, dname, pwd_hash, now, ip, uid, now, now),
             )
             conn.commit()
+            self._clear_bootstrap_token()
         token, max_age, ctx = self._create_session(uid, ip=ip, user_agent=user_agent, remember=remember)
         self.log_audit(ctx, action="auth.setup", resource_type="user", resource_id=uid, summary=f"初始化首个超级管理员账号「{uname}」", ip=ip)
         return token, max_age, ctx
@@ -1269,5 +1328,13 @@ class AuthService:
             return {"action": "reset", "username": target_user}
         uname = validate_username(username or "admin")
         pwd = validate_password(password)
-        _, _, ctx = self.setup_superadmin(uname, pwd, display_name=display_name)
+        _, _, ctx = self.setup_superadmin(uname, pwd, display_name=display_name, bypass_bootstrap_token=True)
         return {"action": "created", "username": ctx.username}
+
+    def init_superadmin_cli(self, username: str | None = None, password: str | None = None, display_name: str = "超级管理员") -> dict[str, Any]:
+        if self.has_users():
+            raise AuthError("工作台已存在账号，无需重复初始化；如需重置超管密码请使用 --reset-superadmin。", status=409, code="already_initialized")
+        uname = validate_username(username or "admin")
+        pwd = validate_password(password)
+        _, _, ctx = self.setup_superadmin(uname, pwd, display_name=display_name, bypass_bootstrap_token=True)
+        return {"action": "initialized", "username": ctx.username}

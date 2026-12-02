@@ -286,7 +286,11 @@ function speechTestOptions(config, provider) {
 }
 function productionServiceSettings(config) {
   const conn = config.connection;
-  const tos = conn.storage.provider === 'tos';
+  const storageProvider = conn.storage.provider || (config.deployMode === 'server' ? 'tos' : 'tmpfile');
+  const isTos = storageProvider === 'tos';
+  const isOss = storageProvider === 'oss';
+  const isPrivateBucket = isTos || isOss;
+  const isServer = config.deployMode === 'server';
   const provider=config.voice.provider, fire=provider==='volcengine';
   const testOptions=speechTestOptions(config,provider);
   const canTest=config.people.some(person=>person.ready&&boundVoicePlatform(person)===provider);
@@ -365,15 +369,19 @@ function productionServiceSettings(config) {
       ${serviceTestControl('avatar','测试数字人连接','只验证任务查询权限。')}
     </section>
     <section class="settings-service" aria-labelledby="storage-settings-title">
-      <div class="settings-service-heading"><h3 id="storage-settings-title">文件中转</h3></div>
+      <div class="settings-service-heading"><h3 id="storage-settings-title">数字人音频中转</h3></div>
       <div class="form-group"><label class="field-label" for="storage-provider">音频中转方式</label>
         <select id="storage-provider" name="storage_provider">
-          <option value="tmpfile" ${tos?'':'selected'}>tmpfile · 无需账号和 Key</option>
-          <option value="tos" ${tos?'selected':''}>TOS · 使用自己的存储桶</option>
+          <option value="tos" ${isTos?'selected':''}>火山引擎 TOS · 国内私有存储桶（推荐，30 分钟直链用完即删）</option>
+          <option value="oss" ${isOss?'selected':''}>阿里云 OSS · 国内私有存储桶（推荐，30 分钟直链用完即删）</option>
+          <option value="tmpfile" ${!isPrivateBucket?'selected':''}>tmpfile · 海外匿名公网图床（仅限本机临时试用）</option>
         </select>
-        <p class="form-help" id="tmpfile-note" ${tos?'hidden':''}>tmpfile 用于向数字人服务传递音频。持有链接者可下载，文件 7 天后自动删除。</p>
+        <div id="tmpfile-note" ${isPrivateBucket?'hidden':''}>
+          <p class="form-help">tmpfile 会将克隆音色口播上传至海外匿名图床保留 7 天，持有直链者均可下载，且国内服务器访问易超时或 403。</p>
+          ${isServer ? `<label class="checkbox-label" style="display:flex;gap:8px;align-items:flex-start;margin-top:8px"><input type="checkbox" name="tmpfile_risk_confirmed" id="tmpfile-risk-confirmed" ${conn.storage.tmpfile_risk_confirmed?'checked':''}><span>我已了解语音外泄与海外中转超时风险，仍确认在云端模式下临时使用 tmpfile</span></label>` : ''}
+        </div>
       </div>
-      <fieldset class="provider-fields" id="tos-fields" ${tos?'':'hidden disabled'}>
+      <fieldset class="provider-fields" id="tos-fields" ${isPrivateBucket?'':'hidden disabled'}>
         <div class="form-group"><label class="field-label" for="bucket">存储桶名称</label>
           <input class="input" name="bucket" id="bucket" value="${E(conn.storage.bucket || '')}">
         </div>
@@ -381,9 +389,14 @@ function productionServiceSettings(config) {
           <div class="form-group"><label class="field-label" for="region">区域</label>
             <input class="input" name="region" id="region" placeholder="cn-beijing" value="${E(conn.storage.region || '')}"></div>
           <div class="form-group"><label class="field-label" for="endpoint">Endpoint</label>
-            <input class="input" name="endpoint" id="endpoint" placeholder="tos-cn-beijing.volces.com" value="${E(conn.storage.endpoint || '')}"></div>
+            <input class="input" name="endpoint" id="endpoint" placeholder="${isOss?'oss-cn-beijing.aliyuncs.com':'tos-cn-beijing.volces.com'}" value="${E(conn.storage.endpoint || '')}"></div>
         </div>
-        ${serviceTestControl('storage','测试 TOS 存储桶','使用上面的 AK / SK 检查存储桶访问权限。')}
+        <div class="form-row" id="oss-cred-fields" ${isOss?'':'hidden'}>
+          ${credentialField('oss_ak','阿里云 OSS AccessKey ID',Boolean(conn.storage.ossAk),'填写阿里云 OSS AccessKey ID')}
+          ${credentialField('oss_sk','阿里云 OSS AccessKey Secret',Boolean(conn.storage.ossSk),'填写阿里云 OSS AccessKey Secret')}
+        </div>
+        <p class="form-help">预签名直链有效期自动封顶为 30 分钟，数字人任务结束后自动删除云端音频对象。</p>
+        ${serviceTestControl('storage','测试对象存储','检查存储桶上传、30 分钟预签名读取与自动删除权限。')}
       </fieldset>
     </section>
   </section>`;
@@ -468,9 +481,14 @@ function bindServiceSettings(form) {
   person.addEventListener('change',()=>{result.textContent='';});
   readyForTest();
   form.elements.storage_provider.addEventListener('change',e=>{
-    const tos=e.target.value==='tos';
-    toggleProviderFields($('#tos-fields'),tos);
-    $('#tmpfile-note').hidden=tos;
+    const val=e.target.value, isPriv=val==='tos'||val==='oss', isOss=val==='oss';
+    toggleProviderFields($('#tos-fields'),isPriv);
+    const ossRow=$('#oss-cred-fields');
+    if(ossRow){ossRow.hidden=!isOss;ossRow.querySelectorAll('input').forEach(i=>i.disabled=!isOss);}
+    if(form.elements.endpoint){
+      form.elements.endpoint.placeholder=isOss?'oss-cn-beijing.aliyuncs.com':'tos-cn-beijing.volces.com';
+    }
+    $('#tmpfile-note').hidden=isPriv;
     $('#test-storage-result').textContent='';
   });
   form.querySelectorAll('[data-test-service]').forEach(button=>button.addEventListener('click',()=>{
@@ -478,12 +496,12 @@ function bindServiceSettings(form) {
     const speechFields={volcengine:['api_key'],minimax:['minimax_api_key','minimax_model'],
       aliyun:['aliyun_api_key','aliyun_workspace']};
     const fields=kind==='speech'?speechFields[provider.value]
-      :kind==='storage'?['ak','sk','bucket','region','endpoint']:['ak','sk'];
+      :kind==='storage'?['storage_provider','ak','sk','oss_ak','oss_sk','bucket','region','endpoint']:['ak','sk'];
     const request=()=>kind==='model'?modelFields(form):{kind,
       ...(kind==='speech'?{person:person.value,provider:provider.value}:{}),
-      connection:Object.fromEntries(fields.map(name=>[name,form.elements[name].value]))};
+      connection:Object.fromEntries(fields.filter(name=>form.elements[name]).map(name=>[name,form.elements[name].value]))};
     const payload=request();
-    const isCurrent=()=>form.isConnected&&(kind!=='storage'||form.elements.storage_provider.value==='tos')
+    const isCurrent=()=>form.isConnected&&(kind!=='storage'||['tos','oss'].includes(form.elements.storage_provider.value))
       &&JSON.stringify(request())===JSON.stringify(payload);
     status.className='form-help';
     status.textContent='正在测试…';
@@ -517,6 +535,7 @@ function renderSettings() {
   }
   $('#settings-form').addEventListener('submit', async e => {
     e.preventDefault(); const next = e.submitter?.dataset.next; const form = e.target, data = Object.fromEntries(new FormData(form)); $('#settings-error').textContent = '';
+    if (form.elements.tmpfile_risk_confirmed) data.tmpfile_risk_confirmed = form.elements.tmpfile_risk_confirmed.checked;
     await busy(form.querySelector('[type=submit]'), async () => {
       try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify('设置已保存到本地项目'); }
       catch (err) { $('#settings-error').textContent = err.message; }

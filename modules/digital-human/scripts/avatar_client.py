@@ -6,7 +6,11 @@ import hashlib
 import http.client
 import io
 import json
+import os
+import random
+import signal
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -16,7 +20,49 @@ from pathlib import Path
 from common import access_keys, now, sanitized, save_state
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
-from file_transfer import storage_settings, tmpfile_audio
+from file_transfer import (
+    effective_url_expires,
+    oss_delete_object,
+    oss_presign_get,
+    oss_put_object,
+    require_tmpfile_allowed,
+    storage_settings,
+    tmpfile_audio,
+)
+
+RETRYABLE_SUBMIT_CODES = frozenset({50429, 50430, 50500, 50501})
+MAX_SUBMIT_RATE_RETRIES = 4
+
+
+@contextlib.contextmanager
+def _defer_sigterm():
+    """Defer SIGTERM during the HTTP submit -> save_state(task_id) critical section."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, 'SIGTERM'):
+        yield
+        return
+    received = []
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handler(signum, frame):
+        received.append((signum, frame))
+
+    signal.signal(signal.SIGTERM, _handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if received:
+            if callable(previous):
+                previous(*received[0])
+            elif previous == signal.SIG_DFL:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _oss_credentials(cfg):
+    storage = (cfg or {}).get('storage') or {}
+    ak = os.environ.get('OSS_ACCESS_KEY_ID', '').strip() or str(storage.get('oss_ak') or '').strip()
+    sk = os.environ.get('OSS_ACCESS_KEY_SECRET', '').strip() or str(storage.get('oss_sk') or '').strip()
+    return ak, sk
 
 
 class AvatarClient:
@@ -57,10 +103,22 @@ class AvatarClient:
         entry = state.get("upload")
         if not entry or entry.get("deleted"):
             return
-        if entry.get("provider", "tos") == "tmpfile":
+        provider = entry.get("provider", "tos")
+        if provider == "tmpfile":
             # Anonymous files expire on the service; do not claim remote deletion.
             (Path(directory) / "transfer-link.json").unlink(missing_ok=True)
             entry["local_link_removed"] = True
+            save_state(directory, state)
+            return
+        if provider == "oss":
+            oss_ak, oss_sk = _oss_credentials(self.cfg)
+            try:
+                endpoint = entry.get("endpoint") or storage_settings(self.cfg.get("storage")).get("endpoint")
+                oss_delete_object(entry["bucket"], entry["key"], endpoint, oss_ak, oss_sk)
+                entry["deleted"] = True
+                entry.pop("cleanup_error", None)
+            except Exception as error:
+                entry["cleanup_error"] = sanitized(str(error), (self.ak, self.sk, oss_ak, oss_sk))
             save_state(directory, state)
             return
         try:
@@ -74,10 +132,15 @@ class AvatarClient:
 
     def _upload_tos(self, directory, state, settings, *, fallback_from=None):
         import tos
+        expires = effective_url_expires(settings.get("url_expires_seconds"))
         if not state.get("upload") or state["upload"].get("provider") != "tos":
-            state["upload"] = {"provider": "tos", "bucket": settings["bucket"],
+            state["upload"] = {
+                "provider": "tos",
+                "bucket": settings["bucket"],
                 "key": settings["prefix"].rstrip("/") + "/" + uuid.uuid4().hex + "/narration.mp3",
-                "deleted": False}
+                "expires_seconds": expires,
+                "deleted": False,
+            }
             if fallback_from:
                 state["upload"]["fallback_from"] = fallback_from
         save_state(directory, state)
@@ -90,12 +153,54 @@ class AvatarClient:
                                                  state["submitted_audio"], content_type="audio/mpeg")
                     return storage.pre_signed_url(tos.HttpMethodType.Http_Method_Get,
                         bucket=state["upload"]["bucket"], key=state["upload"]["key"],
-                        expires=settings["url_expires_seconds"]).signed_url
+                        expires=expires).signed_url
             except Exception as error:
                 last_error = error
                 if attempt < 2:
                     time.sleep(1 + 2 * attempt)
         raise RuntimeError("TOS 音频上传失败：" + sanitized(str(last_error), (self.ak, self.sk))) from None
+
+    def _upload_oss(self, directory, state, settings, *, fallback_from=None):
+        oss_ak, oss_sk = _oss_credentials(self.cfg)
+        if not (oss_ak and oss_sk):
+            raise RuntimeError("请先在工作台设置中保存阿里云 OSS 的 AccessKey ID 和 AccessKey Secret。")
+        expires = effective_url_expires(settings.get("url_expires_seconds"))
+        if not state.get("upload") or state["upload"].get("provider") != "oss":
+            state["upload"] = {
+                "provider": "oss",
+                "bucket": settings["bucket"],
+                "endpoint": settings["endpoint"],
+                "key": settings["prefix"].rstrip("/") + "/" + uuid.uuid4().hex + "/narration.mp3",
+                "expires_seconds": expires,
+                "deleted": False,
+            }
+            if fallback_from:
+                state["upload"]["fallback_from"] = fallback_from
+        save_state(directory, state)
+        last_error = None
+        for attempt in range(3):
+            try:
+                oss_put_object(
+                    state["upload"]["bucket"],
+                    state["upload"]["key"],
+                    state["submitted_audio"],
+                    settings["endpoint"],
+                    oss_ak,
+                    oss_sk,
+                )
+                return oss_presign_get(
+                    state["upload"]["bucket"],
+                    state["upload"]["key"],
+                    settings["endpoint"],
+                    oss_ak,
+                    oss_sk,
+                    expires=expires,
+                )
+            except Exception as error:
+                last_error = error
+                if attempt < 2:
+                    time.sleep(1 + 2 * attempt)
+        raise RuntimeError("OSS 音频上传失败：" + sanitized(str(last_error), (self.ak, self.sk, oss_ak, oss_sk))) from None
 
     def _download_video(self, url, target):
         temporary = target.with_suffix(".download")
@@ -131,7 +236,9 @@ class AvatarClient:
             raise RuntimeError("提交音频在核验后发生变化，先重新核验。")
         if hashlib.sha256(Path(state["image"]).read_bytes()).hexdigest() != state["image_sha256"]:
             raise RuntimeError("人物图在准备后发生变化，先核对新的图像。")
-        settings = storage_settings(self.cfg.get("storage"))
+        deploy_mode = os.environ.get("MONTAGE_WORKBENCH_MODE", "local")
+        settings = storage_settings(self.cfg.get("storage"), deploy_mode=deploy_mode)
+        require_tmpfile_allowed(settings, deploy_mode=deploy_mode)
         if settings["provider"] == "tmpfile":
             url = None
             last_error = None
@@ -151,30 +258,47 @@ class AvatarClient:
                     url = self._upload_tos(directory, state, tos_cfg, fallback_from="tmpfile")
                 else:
                     raise last_error
+        elif settings["provider"] == "oss":
+            url = self._upload_oss(directory, state, settings)
         else:
             url = self._upload_tos(directory, state, settings)
         avatar = self.cfg["avatar"]
         body = {"req_key": avatar["req_key"], "binary_data_base64": [base64.b64encode(
                     Path(state["image"]).read_bytes()).decode()], "audio_url": url,
                 "prompt": avatar["prompt"], "enable_watermark": avatar["enable_watermark"]}
-        state["phase"] = "submitting"
-        save_state(directory, state)
-        try:
-            response = self.call("cv_sync2async_submit_task", body)
-        except Exception as error:
-            state["phase"] = "submission_unknown"
-            state["error"] = sanitized(str(error), (self.ak, self.sk, url))
-            save_state(directory, state)
-            raise RuntimeError(state["error"]) from None
-        state["submit_response"] = sanitized(response, (self.ak, self.sk, url))
-        task_id = (response.get("data") or {}).get("task_id")
-        if response.get("code") != 10000 or not task_id:
-            state["phase"] = "submit_rejected"
-            save_state(directory, state)
-            self.cleanup(directory, state)
-            raise RuntimeError("提交被拒绝：" + json.dumps(state["submit_response"], ensure_ascii=False))
-        state.update(task_id=task_id, phase="generating")
-        save_state(directory, state)
+        response = None
+        for attempt in range(MAX_SUBMIT_RATE_RETRIES + 1):
+            with _defer_sigterm():
+                state["phase"] = "submitting"
+                save_state(directory, state)
+                try:
+                    response = self.call("cv_sync2async_submit_task", body)
+                except Exception as error:
+                    state["phase"] = "submission_unknown"
+                    state["error"] = sanitized(str(error), (self.ak, self.sk, url))
+                    state["submission_unknown_at"] = now()
+                    save_state(directory, state)
+                    raise RuntimeError(state["error"]) from None
+                state["submit_response"] = sanitized(response, (self.ak, self.sk, url))
+                code = response.get("code")
+                task_id = (response.get("data") or {}).get("task_id")
+                if code == 10000 and task_id:
+                    state.update(task_id=task_id, phase="generating")
+                    state.pop("error", None)
+                    save_state(directory, state)
+                    return
+                if code in RETRYABLE_SUBMIT_CODES and not task_id and attempt < MAX_SUBMIT_RATE_RETRIES:
+                    # Explicit transient rate-limit/gateway refusal without creating a task: safe to retry.
+                    state["phase"] = "audio_ready"
+                    state["submit_retries"] = attempt + 1
+                    save_state(directory, state)
+                else:
+                    state["phase"] = "submit_rejected"
+                    save_state(directory, state)
+                    self.cleanup(directory, state)
+                    raise RuntimeError("提交被拒绝：" + json.dumps(state["submit_response"], ensure_ascii=False))
+            delay = min(30.0, (2.0 ** (attempt + 1))) + random.uniform(0.2, 0.8)
+            time.sleep(delay)
 
     def poll(self, directory, state, wait_seconds=45):
         if not state.get("task_id"):

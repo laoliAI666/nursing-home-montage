@@ -58,7 +58,8 @@ def launch():
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--project',type=Path);sub=p.add_subparsers(dest='action',required=True)
-    for a in ('init','doctor','people','setup-ui','_serve'):sub.add_parser(a)
+    for a in ('init','people','setup-ui','_serve'):sub.add_parser(a)
+    q=sub.add_parser('doctor');q.add_argument('--check-browser',action='store_true')
     q=sub.add_parser('configure');q.add_argument('--file',type=Path,required=True)
     q=sub.add_parser('credentials');q.add_argument('--file',type=Path,required=True);q.add_argument('--connection',default='main')
     q=sub.add_parser('import-people');q.add_argument('folder',type=Path);q.add_argument('--connection',default='main')
@@ -69,7 +70,7 @@ def main():
     args=p.parse_args()
     if args.project:os.environ['MONTAGE_PROJECT_ROOT']=str(args.project.resolve())
     if args.action=='init':return pc.init()
-    if args.action=='doctor':return pc.doctor()
+    if args.action=='doctor':return pc.doctor(check_browser=getattr(args,'check_browser',False))
     if args.action=='people':return people.listing()
     if args.action=='configure':return pc.save_patch(pc.read(args.file))
     if args.action=='credentials':return pc.store_connection(args.connection,pc.read(args.file))

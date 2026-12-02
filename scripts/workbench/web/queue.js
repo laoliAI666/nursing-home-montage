@@ -124,7 +124,13 @@ function queueButton(row,options={}){
     return (cancelling?'<button class="text-button" disabled aria-label="取消已提交，等待执行者退出确认">取消中</button>':'<span class="subtle">制作完成，等待执行者退出</span>')+confirm+inspect;
   }
   if(row.status==='billing_hold')return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${row.settled?'':'disabled'}>充值后继续</button>`+cancel;
-  if(['failed','interrupted','needs_input'].includes(row.status))return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${!row.settled?'disabled':''}>${!row.settled?'等待当前制作结束':planning?'重试策划':'重试当前条'}</button>`+cancel+inspect;
+  if(['failed','interrupted','needs_input'].includes(row.status)){
+    const hasAvatarRecovery = Array.isArray(row.avatarRecovery) && row.avatarRecovery.length > 0 && row.settled;
+    const recoverBtn = hasAvatarRecovery
+      ? `<button class="primary" data-action="avatar-recover-open" data-id="${row.id}" data-avatar-id="${E(row.avatarRecovery[0].avatarId || 'opening')}">恢复数字人提交</button>`
+      : '';
+    return recoverBtn + `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${!row.settled?'disabled':''}>${!row.settled?'等待当前制作结束':planning?'重试策划':'重试当前条'}</button>`+cancel+inspect;
+  }
   return row.status==='queued'&&!planning?`<button class="text-button" data-action="queue-cancel" data-id="${row.id}">取消排队</button>`:cancel+inspect;
 }
 function queueStatusLabel(row){
@@ -413,6 +419,62 @@ refresh=async function(paint=true,force=false){
   }
 };
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||!b.dataset.action.startsWith('queue-'))return;const action=b.dataset.action.slice(6);await busy(b,async()=>{try{await api('/api/queue/items/'+b.dataset.id+'/'+action,{});await refresh(false);if(route==='tasks')renderTasks();else if(route==='task')renderTask();notify(action==='cancel'?'已请求取消，现有成品与云端任务 ID 保留':action==='recover'?'已请求检查当前状态，请保持 Agent 连接；确认前不会开始下一条':'按原序号继续，不改变队列顺序');}catch(err){notify(err.message,true);}});});
+document.addEventListener('click',e=>{
+  const btn=e.target.closest('[data-action="avatar-recover-open"]');
+  if(!btn)return;
+  const itemId=btn.dataset.id, avatarId=btn.dataset.avatarId||'opening';
+  const dialog=managementDialog('数字人提交状态不明（防重复扣费恢复）',btn);
+  const body=dialog.querySelector('.management-dialog-content');
+  body.innerHTML=`
+    <p class="form-help">上次向火山引擎提交数字人任务时网络中断，系统已自动锁住重试防止重复扣费。请先在火山控制台核实本次提交结果，再选择一种恢复方式：</p>
+    <form id="avatar-recover-form" class="auth-form" style="margin-top:12px">
+      <div class="form-group">
+        <label class="field-label" for="recover-task-id">方式一：平台已建单 — 填入云端 Task ID 续查（不重提、不扣费）</label>
+        <input id="recover-task-id" name="taskId" class="input" placeholder="例如 7456123456789012345">
+      </div>
+      <div class="acceptance-actions" style="justify-content:flex-start;margin-bottom:16px">
+        <button type="button" class="primary" data-recover-mode="attach_task_id">绑定 Task ID 并续查</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
+      <div class="form-group">
+        <span class="field-label">方式二：平台未建单 — 归档异常记录并重新提交</span>
+        <label style="display:flex;gap:8px;align-items:flex-start;margin-top:6px">
+          <input type="checkbox" id="recover-no-charge">
+          <span>我已在火山引擎控制台核实无对应扣费任务，确认归档旧记录并重新提交</span>
+        </label>
+      </div>
+      <p class="inline-error" id="avatar-recover-error" role="alert"></p>
+      <div class="acceptance-actions">
+        <button type="button" class="danger-button" data-recover-mode="archive_resubmit">确认未扣费并归档重提</button>
+        <button type="button" class="secondary" data-close-recover>取消</button>
+      </div>
+    </form>`;
+  body.querySelector('[data-close-recover]').onclick=()=>dialog.close();
+  body.querySelectorAll('[data-recover-mode]').forEach(actionBtn=>{
+    actionBtn.onclick=async()=>{
+      const mode=actionBtn.dataset.recoverMode;
+      const errEl=body.querySelector('#avatar-recover-error');
+      errEl.textContent='';
+      const payload={mode, avatarId};
+      if(mode==='attach_task_id'){
+        payload.taskId=(body.querySelector('#recover-task-id').value||'').trim();
+        if(!payload.taskId){errEl.textContent='请先填写火山控制台查询到的 Task ID。';return;}
+      }else{
+        payload.confirmedNoCharge=Boolean(body.querySelector('#recover-no-charge').checked);
+        if(!payload.confirmedNoCharge){errEl.textContent='请先勾选确认火山控制台无对应扣费任务。';return;}
+      }
+      await busy(actionBtn,async()=>{
+        try{
+          await api(`/api/queue/items/${itemId}/avatar-recover`,payload);
+          dialog.close();
+          await refresh(false);
+          if(route==='task')renderTask(); else if(route==='tasks')renderTasks();
+          notify(mode==='attach_task_id'?'已绑定云端 Task ID，队列将自动续查':'已归档旧记录并重新排队提交');
+        }catch(err){errEl.textContent=err.message;}
+      });
+    };
+  });
+});
 const chromeBeforeQueue=updateChrome;
 updateChrome=function(){chromeBeforeQueue();$('#works-count').textContent=state.tasks.filter(t=>!(state.archives||[]).some(a=>a.id===t.id)).reduce((n,t)=>n+t.results.filter(r=>r.video).length,0)+(state.archives||[]).reduce((n,t)=>n+t.results.length,0)+state.institutions.filter(x=>x.reference).length;};
 // acceptance.js starts the app after all lifecycle screens register.

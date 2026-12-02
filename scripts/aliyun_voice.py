@@ -480,8 +480,64 @@ def _concat_mp3_chunks(blobs, sample_rate=24000):
         return merged_mp3.read_bytes()
 
 
-def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None):
+def _chunk_cache_key(model, voice, dialect, rate, chunk_text):
+    import hashlib
+    payload = {
+        'model': str(model or ''),
+        'voice': str(voice or ''),
+        'dialect': str(dialect or ''),
+        'rate': round(float(rate), 4),
+        'text': str(chunk_text or ''),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:24]
+
+
+def _load_cached_chunk(cache_dir, key):
+    if not cache_dir:
+        return None
+    import hashlib
+    root = Path(cache_dir)
+    mp3_path = root / f'{key}.mp3'
+    meta_path = root / f'{key}.json'
+    if not (mp3_path.is_file() and meta_path.is_file()):
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        blob = mp3_path.read_bytes()
+        if not blob or hashlib.sha256(blob).hexdigest() != meta.get('sha256'):
+            return None
+        return blob, meta.get('requestId'), meta.get('guard')
+    except (OSError, ValueError):
+        return None
+
+
+def _save_cached_chunk(cache_dir, key, blob, request_id, guard_entry=None):
+    if not cache_dir:
+        return
+    import hashlib
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    mp3_path = root / f'{key}.mp3'
+    meta_path = root / f'{key}.json'
+    tmp_mp3 = root / f'.{key}.mp3.tmp'
+    tmp_meta = root / f'.{key}.json.tmp'
+    tmp_mp3.write_bytes(blob)
+    tmp_mp3.replace(mp3_path)
+    meta = {
+        'key': key,
+        'sha256': hashlib.sha256(blob).hexdigest(),
+        'bytes': len(blob),
+        'requestId': request_id,
+        'guard': guard_entry,
+        'cachedAt': time.time(),
+    }
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    tmp_meta.replace(meta_path)
+
+
+def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None, cache_dir=None):
     import os
+    import sys
     target_model = model_id(model)
     normalized = normalize_tts_text(text)
     if not normalized:
@@ -502,22 +558,41 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
             and _net_len(normalized) >= 60
             and os.environ.get('MONTAGE_DISABLE_CHUNK_GUARD') != '1'
         )
-    qc_model = _load_chunk_whisper_model() if verify_chunks else None
-    max_chunk_retries = 2 if qc_model is not None else 0
+    qc_model = None
+    max_chunk_retries = 0
+    rate_val = max(0.5, min(2.0, 1 + speech_rate / 100))
 
     blobs = []
     req_ids = []
     first_payload = None
     chunk_guard_log = []
+    cache_hits = 0
     for idx, chunk_text in enumerate(chunks):
         payload_input = {
             'text': chunk_text, 'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
-            'rate': max(0.5, min(2.0, 1 + speech_rate / 100)),
+            'rate': rate_val,
             **dialect_params,
         }
         payload = {'model': target_model, 'input': payload_input}
         if first_payload is None:
             first_payload = payload
+
+        ckey = _chunk_cache_key(target_model, voice, dialect, rate_val, chunk_text)
+        cached = _load_cached_chunk(cache_dir, ckey)
+        if cached is not None:
+            best_blob, best_rid, cached_guard = cached
+            cache_hits += 1
+            blobs.append(best_blob)
+            if best_rid:
+                req_ids.append(best_rid)
+            if isinstance(cached_guard, dict):
+                chunk_guard_log.append({**cached_guard, 'index': idx, 'fromCache': True})
+            print(f'[voice-chunk] {idx + 1}/{len(chunks)} cache-hit ({ckey})', file=sys.stderr, flush=True)
+            continue
+
+        if verify_chunks and qc_model is None:
+            qc_model = _load_chunk_whisper_model()
+            max_chunk_retries = 2 if qc_model is not None else 0
 
         best_blob = None
         best_rid = None
@@ -543,26 +618,33 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
                 best_blob, best_rid, best_qc = blob, rid, qc
             if qc['ok']:
                 break
-        blobs.append(best_blob)
-        if best_rid:
-            req_ids.append(best_rid)
+        guard_entry = None
         if attempts_log:
-            chunk_guard_log.append({
+            guard_entry = {
                 'index': idx,
                 'attempts': len(attempts_log),
                 'retried': len(attempts_log) > 1,
                 'selected': best_qc,
                 'history': attempts_log,
-            })
+            }
+            chunk_guard_log.append(guard_entry)
+        _save_cached_chunk(cache_dir, ckey, best_blob, best_rid, guard_entry)
+        print(f'[voice-chunk] {idx + 1}/{len(chunks)} synthesized ({ckey})', file=sys.stderr, flush=True)
+        blobs.append(best_blob)
+        if best_rid:
+            req_ids.append(best_rid)
 
     if len(chunks) == 1:
         if chunk_guard_log:
             first_payload = {**first_payload, 'chunkGuard': chunk_guard_log}
+        if cache_hits:
+            first_payload = {**first_payload, 'chunkCacheHits': cache_hits}
         return blobs[0], first_payload, (req_ids[0] if req_ids else None)
     audit_payload = {
         'model': target_model,
         'input': {**first_payload['input'], 'text': normalized},
         'chunks': chunks,
+        'chunkCacheHits': cache_hits,
     }
     if chunk_guard_log:
         audit_payload['chunkGuard'] = chunk_guard_log

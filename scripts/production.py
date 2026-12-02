@@ -124,7 +124,8 @@ def cutouts(job):
         normalized=folder/'presenter-cfr.mkv'
         run(['ffmpeg','-y','-v','error','-i',record['video'],'-t',a['duration'],'-vf','fps=30','-an','-c:v','ffv1',normalized])
         hyperframes(job,['remove-background',normalized,'-o',folder/'avatar-matte.mov','--device','auto','--json'])
-        run(['uv','run','--python','3.11',SKILL/'scripts/outline_presenter.py','--project',job,'--asset-dir',str(folder.relative_to(job)),'--min-seconds',str(max(.1,a['duration']-1/30))],cwd=job)
+        from runtime_env import python_command
+        run(python_command(SKILL/'scripts/outline_presenter.py','--project',job,'--asset-dir',str(folder.relative_to(job)),'--min-seconds',str(max(.1,a['duration']-1/30)),project_root=project_root()),cwd=job)
         c={'cacheKey':key,'file':str(target),'sha256':sha(target)};write(folder/'cutout-source.json',c);write(cache,c);shared.store_files('cutout',key,{'video':target},owner=job);results.append(str(target))
         # Both can be recreated from the retained, verified provider video.
         # The alpha WebM and its verification record are the actual render input.
@@ -183,12 +184,32 @@ def check(job):
         findings=d.get(section,{}).get('findings',[]);message=next((f.get('message','') for f in findings if f.get('severity')=='error'), '检查未完成')
         raise RuntimeError(('浏览器运行环境不可用' if d.get('browserSkipped') else section+' 检查失败')+'：'+message+'；查看 check.json/check.log。')
     return {'ok':True,'warnings':{k:v.get('warningCount') for k,v in d.items() if isinstance(v,dict) and v.get('warningCount')}}
+def _compress_qc_pngs_to_jpeg(folder):
+    """Convert bulky lossless QC PNG frames to high-quality JPEG (~q=88) to cut per-job disk by ~90%."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return
+    for png in sorted(folder.glob('*.png')):
+        jpg = png.with_suffix('.jpg')
+        tmp = png.with_name('.' + jpg.name + '.tmp.jpg')
+        try:
+            r = run(['ffmpeg', '-y', '-v', 'error', '-i', png, '-frames:v', '1', '-q:v', '3', tmp], check=False)
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                tmp.replace(jpg)
+                png.unlink(missing_ok=True)
+            else:
+                tmp.unlink(missing_ok=True)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+
+
 def snapshot(job,times=None):
     total=read(job/'natural-timeline.json')['duration'];avatars=read(job/'avatars.json')
     if not times:
         points=review_times(job,total)
         times=','.join(str(t) for t in sorted(set(max(0,min(total-1/30,x)) for x in points)))
     r=hyperframes(job,['snapshot','--at',times,'--no-end','--output','qc-layout'])
+    _compress_qc_pngs_to_jpeg(job/'qc-layout')
     return {'output':str(job/'qc-layout'),'result':r.stdout[-2200:]}
 def review_times(job,total):
     points=[0,1/30,.6,total/2,total-1/30]
@@ -228,7 +249,16 @@ def render(job):
     cfg=settings(job);out=job/'renders/final.mp4';out.parent.mkdir(exist_ok=True)
     # A published final may share this inode. A later render must get a new file.
     if out.is_file() and out.stat().st_nlink>1:out.unlink()
-    r=hyperframes(job,['render','--quality','delivery','--crf',str(cfg['render']['crf']),'--fps','30','--workers',str(cfg['render']['workers']),'--output',out],check=False)
+    crf_val = cfg['render'].get('crf', 18)
+    render_args = ['render','--quality','delivery','--crf',str(crf_val),'--fps','30','--workers',str(cfg['render']['workers'])]
+    # Preserve exact uncapped delivery encoding when crf <= 15 (e.g., locked body-v6 baseline regression).
+    if float(crf_val) > 15:
+        if cfg['render'].get('max_bitrate'):
+            render_args += ['--max-bitrate', str(cfg['render']['max_bitrate'])]
+        if cfg['render'].get('buffer_size'):
+            render_args += ['--buffer-size', str(cfg['render']['buffer_size'])]
+    render_args += ['--output', out]
+    r=hyperframes(job,render_args,check=False)
     (job/'render.log').write_text(r.stdout+'\n'+r.stderr, encoding='utf-8')
     if r.returncode:raise RuntimeError('Render failed; see render.log')
     state(job,phase='rendered',video=str(out),next='verify, inspect actual rendered frames, review')
@@ -255,7 +285,7 @@ def verify(job):
     qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
     frames=[]
     for i,t in enumerate(sorted(set(max(0,min(total-1/30,x)) for x in times))):
-        out=qc/f'frame-{i:02}-{t:.3f}s.png';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1',out]);frames.append(str(out))
+        out=qc/f'frame-{i:02}-{t:.3f}s.jpg';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1','-q:v','3',out]);frames.append(str(out))
     report={'video':str(video),'sha256':sha(video),'duration':float(m['format']['duration']),'frames':round(total*30),'width':1080,'height':1920,'fps':30,'audio':lev,'tailAfterAudio':tail,'fullDecode':True,'centralFootageBlackEvents':events,'renderedReviewFrames':frames,'visualReviewPending':True,'humanListeningPerformed':False}
     report['footageBlackCheckCrop']=crop;report['template']=settings(job).get('template',{}).get('id','fullscreen-orange')
     report['reviewCoverage']={'shots':len(read(job/'shot-list.json')),'captions':len(read(job/'captions.json')),'allSampleFramesRequired':True}
