@@ -1,91 +1,248 @@
 'use strict';
-labels.video='修改视频';
-let videoPage=null, coverApp=null, coverInput=null, videoDraftTimer, coverDraftTimer;
-const videoUrl=(id,index,action='')=>`/api/videos/${id}/${index}${action?'/'+action:''}`;
-const videoMedia=(id,index,kind,version)=>`/media/video/${id}/${index}/${kind}?version=${encodeURIComponent(version||'original')}`;
+// Per-video preferences on create form + modal video player for Works / Institution / Task lists.
+// Re-editing (cover editing / single revision) has been removed; finished videos are immutable deliverables.
 
-const creationBeforeVideo=renderCreate;
-renderCreate=function(){
+const creationBeforeVideo = renderCreate;
+renderCreate = function () {
   creationBeforeVideo();
-  const f=$('#create-form');if(!f)return;
-  const count=$('#count-input'),group=count.closest('.form-row');
-  group.insertAdjacentHTML('afterend','<details class="per-video-preferences" id="per-video-preferences"><summary>为每条视频补充偏好 <span>可选</span></summary><p class="form-help">单条要求优先于整批偏好；未填写的部分仍按整批偏好制作。</p><div id="video-preference-fields"></div></details>');
-  const paint=()=>{$('#video-preference-fields').innerHTML=Array.from({length:Number(count.value)},(_,i)=>`<div class="form-group"><label class="field-label" for="video-pref-${i}">第 ${i+1} 条视频的偏好</label><textarea id="video-pref-${i}" data-video-preference="${i}" rows="2" placeholder="留空沿用整批偏好。例如：这一条着重展示花园散步，封面突出户外生活，口播从子女关心的问题切入。">${E(createDraft.videoPreferences?.[i]||'')}</textarea></div>`).join('');};
-  paint();if((createDraft.videoPreferences||[]).some(Boolean))$('#per-video-preferences').open=true;
-  const previous=f.oninput;
-  f.oninput=e=>{const preferences=[...f.querySelectorAll('[data-video-preference]')].map(x=>x.value);previous(e);createDraft.videoPreferences=preferences;saveDraft();};
-  count.onchange=()=>{paint();if(Number(count.value)>1)$('#per-video-preferences').open=true;};
+  const f = $('#create-form');
+  if (!f) return;
+  const count = $('#count-input');
+  if (!count) return;
+  const group = count.closest('.form-row');
+  group.insertAdjacentHTML(
+    'afterend',
+    '<details class="per-video-preferences" id="per-video-preferences"><summary>为每条视频补充偏好 <span>可选</span></summary><p class="form-help">单条要求优先于整批偏好；未填写的部分仍按整批偏好制作。</p><div id="video-preference-fields"></div></details>'
+  );
+  const paint = () => {
+    $('#video-preference-fields').innerHTML = Array.from({ length: Number(count.value) }, (_, i) =>
+      `<div class="form-group"><label class="field-label" for="video-pref-${i}">第 ${i + 1} 条视频的偏好</label><textarea id="video-pref-${i}" data-video-preference="${i}" rows="2" placeholder="留空沿用整批偏好。例如：这一条着重展示花园散步，封面突出户外生活，口播从子女关心的问题切入。">${E(createDraft.videoPreferences?.[i] || '')}</textarea></div>`
+    ).join('');
+  };
+  paint();
+  if ((createDraft.videoPreferences || []).some(Boolean)) $('#per-video-preferences').open = true;
+  const previous = f.oninput;
+  f.oninput = e => {
+    const preferences = [...f.querySelectorAll('[data-video-preference]')].map(x => x.value);
+    previous(e);
+    createDraft.videoPreferences = preferences;
+    saveDraft();
+  };
+  count.onchange = () => {
+    paint();
+    if (Number(count.value) > 1) $('#per-video-preferences').open = true;
+  };
 };
 
-function editActions(id,index){return `<a class="secondary" href="#video/${id}/${index}/cover">${icon('image')} 修改封面</a><a class="secondary" href="#video/${id}/${index}/content">${icon('text')} 单条重做</a>`;}
-const previewBeforeVideo=renderPreview;
-renderPreview=function(){previewBeforeVideo();if(location.hash.startsWith('#preview/reference/')&&state.reference.currentVersion!=='original'){const h=main.querySelector('h1');if(h)h.textContent='项目样片 · 封面修改版';const p=main.querySelector('.page-heading p');if(p)p.textContent='基于历史样片另存，原始认可文件保留';}const parts=location.hash.split('/');const id=parts[1],index=id==='reference'?0:Number(parts[2]||0);if($('.video-view'))$('.video-view').insertAdjacentHTML('beforebegin',`<div class="preview-edit-actions">${editActions(id,index)}</div>`);};
-const taskBeforeVideo=renderTask;
-renderTask=function(){taskBeforeVideo();const t=state.tasks.find(t=>t.id===selectedTask);if(!t)return;const brief=main.querySelector('.task-brief');if(brief){brief.insertAdjacentHTML('beforeend',`<h3>逐条偏好</h3>${(t.videoPreferences||[]).map((text,i)=>`<p>第 ${i+1} 条：${E(text||'沿用整批偏好与默认规范')}</p>`).join('')}${t.revisedNarration?`<h3>本次修改后的口播</h3><p class="saved-narration">${E(t.revisedNarration)}</p>`:''}`);}if(t.results.some(r=>r.video)&&['completed','awaiting_acceptance','accepted'].includes(t.status))$('#task-preview').insertAdjacentHTML('beforeend',`<section class="panel result-editor-list"><h2>按单条视频修改</h2>${t.results.filter(r=>r.video).map(r=>`<div><strong>第 ${r.index+1} 条 · ${E(r.title)}</strong><div class="work-edit-actions">${editActions(t.id,r.index)}</div></div>`).join('')}</section>`);if(t.revisionOf){const p=t.revisionOf;$('.detail-top').insertAdjacentHTML('afterend',`<p class="revision-context">本次只重做原视频中的第 ${p.index+1} 条。<a class="text-button" href="#video/${p.taskId}/${p.index}/content">查看原视频与修改记录 ${icon('arrow-right')}</a></p>`);}};
-
-const renderBeforeVideo=render;
-render=function(){if(location.hash.split('/')[0]!=='#video'){delete main.dataset.surface;videoPage=null;coverApp=null;renderBeforeVideo();return;}route='video';main.dataset.surface='video-edit';updateChrome();renderVideoEditor();};
-
-async function renderVideoEditor(){
-  const [,id,num,section='cover']=location.hash.split('/'),index=Number(num||0),key=location.hash;
-  main.innerHTML='<div class="initial-state"><p>正在读取这条视频的编辑资料…</p></div>';
-  try{
-    const detail=await api(videoUrl(id,index));if(location.hash!==key)return;
-    videoPage={id,index,section,detail,key};coverApp=null;coverInput=null;
-    const back=id==='reference'?'#works':'#task/'+id;
-    main.innerHTML=`<a class="back-link" href="${back}">${icon('arrow-right')} 返回${id==='reference'?'成品库':'制作详情'}</a>${heading(E(detail.title),'只修改这一条视频，原始交付与已有版本都会保留。',`<a class="secondary" href="${videoMedia(id,index,'package',detail.currentVersion)}" download>${icon('download')} 下载当前发布包</a>`)}<div class="video-context"><span>${E(detail.institutionName)}</span><span>第 ${index+1} 条视频</span>${badge(detail.currentVersion==='original'?'原始交付':'封面已更新','neutral')}</div><nav class="content-tabs" aria-label="视频编辑分类">${[['cover','修改封面'],['content','单条重做'],['versions','版本记录']].map(([routeName,text])=>`<a href="#video/${id}/${index}/${routeName}" ${section===routeName?'aria-current="page"':''}>${text}</a>`).join('')}</nav><div id="video-editor-content"></div>`;
-    if(section==='content')renderContentEdit(detail);else if(section==='versions')renderVideoVersions(detail);else await renderCoverEdit(detail);
-  }catch(err){if(location.hash===key)main.innerHTML=emptyState('暂时无法编辑这条视频',E(err.message),'<a class="secondary" href="#works">返回成品库</a>');}
+// No-op stub so any legacy call sites remain safe while showing zero re-edit actions.
+function editActions() {
+  return '';
 }
 
-function operationHtml(op){if(!op?.status)return '';const title=op.status==='queued'?'已加入队尾，按提交顺序更新':op.status==='running'?'首帧正在更新':op.status==='stopping'?'正在停止':op.status==='cancelled'?'已取消首帧更新':op.status==='completed'?'修改已完成':'这次更新未完成';return `<div class="cover-operation ${op.status==='failed'?'inline-error':op.status==='completed'?'operation-done':'inline-note'}" role="status"><strong>${title}</strong><p>${E(op.message)}${['queued','running','stopping'].includes(op.status)?' 编辑区暂时锁定，结束后可继续修改。':''}</p>${['queued','running','stopping'].includes(op.status)&&videoPage.id!=='reference'?'<a class="text-button" href="#task/'+videoPage.id+'">查看本批排队进度 '+icon('arrow-right')+'</a>':''}${op.status==='completed'?'<a class="text-button" href="#video/'+videoPage.id+'/'+videoPage.index+'/versions">查看视频与版本 '+icon('arrow-right')+'</a>':''}</div>`;}
+const taskBeforeVideo = renderTask;
+renderTask = function () {
+  taskBeforeVideo();
+  const t = state.tasks.find(x => x.id === selectedTask);
+  if (!t) return;
+  const brief = main.querySelector('.task-brief');
+  if (brief) {
+    brief.insertAdjacentHTML(
+      'beforeend',
+      `<h3>逐条偏好</h3>${(t.videoPreferences || []).map((text, i) => `<p>第 ${i + 1} 条：${E(text || '沿用整批偏好与默认规范')}</p>`).join('')}`
+    );
+  }
+};
 
-async function renderCoverEdit(detail){
-  const page=videoPage,el=$('#video-editor-content');
-  el.innerHTML=`<div class="cover-editor-layout"><section class="cover-live-preview"><div class="cover-canvas-wrap"><canvas id="workbench-cover" width="1080" height="1920" aria-label="正在编辑的封面预览"></canvas></div><p>1080 × 1920 · 实时预览</p><a class="text-button" href="${videoMedia(page.id,page.index,'video',detail.currentVersion)}" target="_blank" rel="noopener">查看当前视频 ${icon('arrow-up-right')}</a></section><section class="panel cover-editor-controls"><h2>这次的封面，你来定。</h2><p class="subtle">调整文字和同机构实地图。确认后自动覆盖视频首帧，并更新发布包；视频时长与音轨保持不变。</p><div id="cover-form-content"><p>正在加载字体和原始图片…</p></div></section></div>`;
-  try{
-    const data=await api(videoUrl(page.id,page.index,'cover'));if(videoPage!==page)return;
-    const payload=data.payload,originalPhotos=data.payload.photos.map(p=>({...p})),draft=data.draft?.baseVersion===data.baseVersion?data.draft:{};coverInput={...data,photos:draft.photos||['','','']};
-    const institution=findInstitution(state.tasks.find(t=>t.id===page.id)?.institutionId)||state.institutions.find(x=>x.reference&&page.id==='reference');
-    const assets=institution?(await api('/api/library/'+institution.id)).assets.filter(a=>['image','video'].includes(a.kind)):[];
-    if(videoPage!==page)return;
-    const coverStyles=state.styles?.covers||[];
-    const initialTemplate=draft.template||payload.template||'teal-adaptive';
-    const initial={title:draft.title??payload.title,highlights:draft.highlights??payload.highlights,labels:draft.labels??payload.labels,template:initialTemplate};
-    const styleSelectHtml=coverStyles.length?`<div class="form-group"><label class="field-label" for="cover-template-select">封面样式</label><select id="cover-template-select">${coverStyles.map(s=>`<option value="${E(s.id)}" ${s.id===initialTemplate?'selected':''}>${E((s.num?s.num+' · ':'')+s.name+'（'+s.category+'）')}</option>`).join('')}</select></div>`:'';
-    $('#cover-form-content').innerHTML=`<div class="bound-identity">${icon('person')}<span>${E(payload.identity.person_name)} · ${E(payload.identity.social_media_name)}<small>${E(payload.institution_name)}</small></span></div><form id="cover-edit-form">${styleSelectHtml}<div class="form-group"><label class="field-label" for="cover-title">封面主标题</label><textarea id="cover-title" rows="2" maxlength="100" placeholder="写一句自然的话，可按语义分成两行。">${E(initial.title)}</textarea></div><div class="form-group"><label class="field-label" for="cover-highlights">高亮词<span class="optional">可选</span></label><input class="input" id="cover-highlights" value="${E(initial.highlights.join('、'))}" placeholder="填写标题里的词，多个用顿号分隔"></div><div class="cover-tags">${initial.labels.map((x,i)=>`<div class="form-group"><label class="field-label" for="cover-label-${i}">标签${['一','二','三'][i]}</label><input class="input" id="cover-label-${i}" value="${E(x)}" maxlength="30"></div>`).join('')}</div><details class="cover-photo-settings"><summary>调整三张实地图</summary><p class="form-help">仅显示这家机构的照片和视频。选视频时使用实拍画面。</p>${[0,1,2].map(i=>`<div class="form-group"><label class="field-label" for="cover-photo-${i}">图片${['一','二','三'][i]}</label><select id="cover-photo-${i}"><option value="">保留当前图片</option>${assets.map(a=>`<option value="${a.id}" ${coverInput.photos[i]===a.id?'selected':''}>${E(a.name)}</option>`).join('')}</select></div>`).join('')}</details><p id="cover-layout-status" class="form-help" role="status">正在检查排版…</p><p class="form-help">固定头标：${E(payload.header_text)}。人物、署名和机构全称沿用本条身份。</p><div id="cover-operation">${operationHtml(detail.operation)}</div><div id="cover-submit-error" class="inline-error" role="alert"></div><div class="cover-submit-actions"><button class="secondary" type="button" id="export-cover" disabled>${icon('download')} 导出 PNG</button><button class="primary" type="submit" id="apply-cover" disabled>${icon('check')} 确认并更新视频首帧</button></div><p id="cover-save-status" class="submit-hint">封面草稿自动保存；确认后生成新版本，原视频保留。</p></form>`;
-    const {mountCover}=await import('/assets/covers/engine/cover_engine.mjs');if(videoPage!==page)return;
-    let report,photoPending=coverInput.photos.some(Boolean),applyPending=['queued','running','stopping'].includes(detail.operation?.status);
-    const validate=r=>{if(videoPage!==page||!$('#cover-layout-status'))return;report=r;const op=videoPage?.detail.operation;$('#cover-layout-status').textContent=r.errors.length?r.errors.join('；'):'排版通过 · 标题清晰、标签同字号，完整院名保留';$('#cover-layout-status').classList.toggle('inline-error',!!r.errors.length);$('#export-cover').disabled=!!r.errors.length||photoPending;$('#apply-cover').disabled=!!r.errors.length||photoPending||applyPending||['queued','running','stopping'].includes(op?.status);$('#cover-edit-form').querySelectorAll('textarea,input,select').forEach(el=>el.disabled=photoPending||applyPending||['queued','running','stopping'].includes(op?.status));};
-    const fields=()=>({title:$('#cover-title').value,highlights:$('#cover-highlights').value.split(/[,，、]/).map(x=>x.trim()).filter(Boolean),labels:[0,1,2].map(i=>$('#cover-label-'+i).value),photos:[...coverInput.photos],template:$('#cover-template-select')?.value||initialTemplate,baseVersion:data.baseVersion});
-    const mountCurrentTemplate=async(tplId,curValues)=>{
-      const chosenStyle=coverStyles.find(s=>s.id===tplId);
-      const nextPayload={...payload,template:tplId,title:curValues.title,highlights:curValues.highlights,labels:curValues.labels,photos:payload.photos.map(p=>({...p}))};
-      if(chosenStyle&&tplId!=='teal-adaptive'){nextPayload.styleSpec=chosenStyle.coverSpec;nextPayload.styleName=chosenStyle.name;}else{delete nextPayload.styleSpec;delete nextPayload.styleName;}
-      const mounted=await mountCover($('#workbench-cover'),nextPayload,validate);if(videoPage!==page)return;coverApp=mounted;
-      for(let i=0;i<3;i++)if(coverInput.photos[i]){const a=assets.find(x=>x.id===coverInput.photos[i]);if(a)await coverApp.replacePhoto(i,a.thumbnail||a.url);}
-    };
-    await mountCurrentTemplate(initialTemplate,initial);
-    if(videoPage!==page)return;
-    photoPending=false;validate(report);
-    const f=$('#cover-edit-form');
-    const persistDraft=values=>{clearTimeout(coverDraftTimer);$('#cover-save-status').textContent='正在保存封面草稿…';coverDraftTimer=setTimeout(async()=>{try{await api(videoUrl(page.id,page.index,'cover-draft'),values);if(videoPage===page)$('#cover-save-status').textContent='封面草稿已保存 · 确认后应用到视频首帧';}catch(err){if(videoPage===page)$('#cover-save-status').textContent='草稿保存失败：'+err.message;}},500);};
-    f.oninput=e=>{if(e?.target?.id==='cover-template-select')return;const values=fields();coverApp.set({title:values.title,highlights:values.highlights.join('、'),tags:values.labels});persistDraft(values);};
-    $('#cover-template-select')?.addEventListener('change',async e=>{const tplId=e.target.value;photoPending=true;validate(report);try{const values=fields();await mountCurrentTemplate(tplId,values);photoPending=false;validate(report);persistDraft(values);}catch(err){photoPending=false;$('#cover-submit-error').textContent=err.message;validate(report);}});
-    for(let i=0;i<3;i++)$('#cover-photo-'+i).onchange=async e=>{const selected=e.target.value,previous=coverInput.photos[i];photoPending=true;validate(report);try{const a=assets.find(x=>x.id===selected);await coverApp.replacePhoto(i,a?(a.thumbnail||a.url):originalPhotos[i].data);if(!selected){payload.photos[i]={...originalPhotos[i]};coverApp.set({});}coverInput.photos[i]=selected;photoPending=false;validate(report);f.oninput();}catch(err){photoPending=false;e.target.value=previous;$('#cover-submit-error').textContent=err.message;validate(report);}};
-    $('#export-cover').onclick=async()=>{await busy($('#export-cover'),async()=>{try{const out=await api(videoUrl(page.id,page.index,'export'),{png:coverApp.png()});const a=document.createElement('a');a.href=out.url;a.download='封面.png';a.textContent='下载封面 PNG';$('#cover-save-status').replaceChildren(a);a.click();}catch(err){$('#cover-submit-error').textContent=err.message;}});};
-    f.onsubmit=async e=>{e.preventDefault();$('#cover-submit-error').textContent='';await busy($('#apply-cover'),async()=>{try{clearTimeout(coverDraftTimer);const values=fields();applyPending=true;validate(report);await api(videoUrl(page.id,page.index,'cover-draft'),values);page.detail.operation=await api(videoUrl(page.id,page.index,'apply'),{...values,png:coverApp.png()});$('#cover-operation').innerHTML=operationHtml(page.detail.operation);validate(report);await refresh(false);notify('已追加到队尾，可在本批任务的“成品修改”中查看。');}catch(err){applyPending=false;$('#cover-submit-error').textContent=err.message;}});validate(report);};
-  }catch(err){if(videoPage===page)$('#cover-form-content').innerHTML=`<div class="inline-error">${E(err.message)}</div><a class="secondary" href="#video/${page.id}/${page.index}/content">单条重做</a>`;}
+// Redirect deprecated #video/* edit hashes cleanly back to #works
+const renderBeforeVideo = render;
+render = function () {
+  if (location.hash.split('/')[0] === '#video') {
+    history.replaceState(null, '', '#works');
+    notify('成品再次编辑功能已移除，如需新版本请新建制作任务');
+  }
+  delete main.dataset.surface;
+  renderBeforeVideo();
+};
+
+// ---------------------------------------------------------------------------
+// Unified Modal Video Player — plays in-place without leaving the list page
+// ---------------------------------------------------------------------------
+function formatVideoDuration(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const m = Math.floor(n / 60);
+  const s = Math.round(n % 60);
+  return m > 0 ? `${m} 分 ${String(s).padStart(2, '0')} 秒` : `${s} 秒`;
 }
 
-function renderContentEdit(detail){
-  const page=videoPage,draft=detail.draft||{},active=state.tasks.some(t=>['running','queued','stopping'].includes(t.status)),online=state.config.agent.state==='connected';
-  $('#video-editor-content').innerHTML=`<div class="content-edit-layout"><section class="panel"><h2>只重做这一条</h2><p class="subtle">编辑完整口播，或说明想改什么。Agent 会同步适配封面、标题和画面，并保留原版。</p><form id="video-content-form"><div class="form-group"><label class="field-label" for="revised-narration">口播文案</label><textarea id="revised-narration" name="narration" rows="12" placeholder="填写这一条新的完整口播。留空时由 Agent 根据修改要求改写。">${E(draft.narration??detail.narration)}</textarea><p class="form-help">未编辑原文时，由 Agent 按下方偏好改写；直接编辑时按你的新稿核对后制作。文案变化会重新生成配音与口型。</p></div><div class="form-group"><label class="field-label" for="revision-requirements">这一条的修改偏好<span class="optional">可选</span></label><textarea id="revision-requirements" name="requirements" rows="3" placeholder="例如：这条着重介绍日常饮食，语气更像带家属参观。请让封面、发布标题、口播和镜头都围绕这个重点。留空沿用原要求。">${E(draft.requirements??detail.videoPreference)}</textarea></div><details class="publication-edit"><summary>直接指定发布标题与描述 <span>可选</span></summary><div class="form-group"><label class="field-label" for="revision-publication-title">发布标题</label><input id="revision-publication-title" name="publicationTitle" class="input" value="${E(draft.publicationTitle||'')}" placeholder="留空由 Agent 随新内容调整"></div><div class="form-group"><label class="field-label" for="revision-publication-description">发布描述</label><textarea id="revision-publication-description" name="publicationDescription" placeholder="留空由 Agent 根据新的口播与偏好撰写">${E(draft.publicationDescription||'')}</textarea></div></details><p class="form-help">整批原偏好：${E(detail.requirements||'按默认规范制作')}</p><div id="revision-error" class="inline-error" role="alert"></div><button class="primary wide" type="submit">${icon('clapper')} 提交单条重做，加入队尾</button><p id="revision-save-status" class="submit-hint">修改草稿自动保存；新版本按提交顺序制作，完成后会出现在本页。</p></form></section><aside class="revision-preview"><video controls playsinline preload="metadata" poster="${videoMedia(page.id,page.index,'cover',detail.currentVersion)}" src="${videoMedia(page.id,page.index,'video',detail.currentVersion)}"></video><p>当前版本 · 第 ${page.index+1} 条</p><section class="revision-history"><h2>这条视频的重做记录</h2><div id="revision-history-list">${revisionHistory(detail)}</div></section></aside></div>`;
-  const f=$('#video-content-form');f.oninput=()=>{const values=Object.fromEntries(new FormData(f));clearTimeout(videoDraftTimer);$('#revision-save-status').textContent='正在保存修改草稿…';videoDraftTimer=setTimeout(async()=>{try{await api(videoUrl(page.id,page.index,'draft'),values);if(videoPage===page)$('#revision-save-status').textContent='修改草稿已保存 · 原视频保留';}catch(err){if(videoPage===page)$('#revision-save-status').textContent='草稿保存失败：'+err.message;}},500);};
-  f.onsubmit=async e=>{e.preventDefault();$('#revision-error').textContent='';await busy(f.querySelector('[type=submit]'),async()=>{try{clearTimeout(videoDraftTimer);const values={...Object.fromEntries(new FormData(f)),baseVersion:detail.currentVersion};let t=await api(videoUrl(page.id,page.index,'revision'),values);await refresh(false);if(true){try{await api('/api/tasks/'+t.id+'/start',{});}catch(err){notify('单条重做已保存：'+err.message,true);}}await refresh(false);setRoute('task/'+t.id);}catch(err){$('#revision-error').textContent=err.message;}});};
+function workPlayerTriggerAttrs(meta) {
+  return [
+    'data-action="play-work"',
+    `data-task-id="${E(meta.taskId || '')}"`,
+    `data-index="${E(String(meta.index ?? 0))}"`,
+    `data-version="${E(meta.version || 'original')}"`,
+    `data-title="${E(meta.title || '')}"`,
+    `data-institution="${E(meta.institutionName || '')}"`,
+    `data-person="${E(meta.personName || '')}"`,
+    `data-video="${E(meta.video || '')}"`,
+    `data-cover="${E(meta.cover || '')}"`,
+    `data-package="${E(meta.package || '')}"`,
+    `data-key="${E(meta.key || '')}"`,
+  ].join(' ');
 }
-function revisionHistory(detail){return detail.revisionTasks.length?detail.revisionTasks.map(t=>`<a class="revision-record" href="#task/${t.id}"><strong>${E(t.title)}</strong>${badge(statusLabels[t.status],statusClass(t.status))}<small>${dateText(t.created)} · ${['completed','awaiting_acceptance','accepted'].includes(t.status)?'查看新成品':'查看进度'}</small></a>`).join(''):'<p class="subtle">还没有重做记录。每次只生成这一条的新版本。</p>';}
-function renderVideoVersions(detail){const page=videoPage;$('#video-editor-content').innerHTML=`<div class="version-editor-layout"><div class="video-view"><video id="edition-player" controls playsinline preload="metadata" src="${videoMedia(page.id,page.index,'video',detail.currentVersion)}" poster="${videoMedia(page.id,page.index,'cover',detail.currentVersion)}"></video></div><section class="panel"><h2>每次修改，都有原版可回。</h2><p class="subtle">切回某个版本会更新当前下载内容，其他版本仍保留。</p><div class="edition-list">${[...detail.versions].reverse().map(v=>`<div class="edition-row"><div><strong>${E(v.label)}</strong><small>${v.created?dateText(v.created):'已有项目交付'}</small></div>${v.id===detail.currentVersion?badge('当前版本'):`<button class="secondary" data-action="restore-video-version" data-version="${v.id}">切回此版</button>`}<a class="text-button" href="${videoMedia(page.id,page.index,'package',v.id)}" download>下载 ${icon('download')}</a></div>`).join('')}</div><div class="revision-history"><h2>内容重做记录</h2>${revisionHistory(detail)}</div></section></div>`;}
-document.addEventListener('click',async e=>{const button=e.target.closest('[data-action="restore-video-version"]');if(!button||!videoPage)return;const page=videoPage;await busy(button,async()=>{try{await api(videoUrl(page.id,page.index,'restore'),{version:button.dataset.version});await refresh(false);await renderVideoEditor();notify('已切换当前版本，其他版本保留。');}catch(err){notify(err.message,true);}});});
-setInterval(async()=>{const page=videoPage;if(!page||document.hidden)return;try{if(['queued','running','stopping'].includes(page.detail.operation?.status)){const op=await api(videoUrl(page.id,page.index,'operation'));if(videoPage!==page)return;page.detail.operation=op;if($('#cover-operation'))$('#cover-operation').innerHTML=operationHtml(op);if(!['queued','running','stopping'].includes(op.status)){await refresh(false);if(op.status==='completed'){notify('首帧与发布包已更新。');await renderVideoEditor();}else await renderVideoEditor();}}else if(page.section==='content'){const latest=await api(videoUrl(page.id,page.index));if(videoPage===page&&$('#revision-history-list'))$('#revision-history-list').innerHTML=revisionHistory(latest);}}catch{}},2500);
-// music.js starts the app after registering the music screens.
+window.workPlayerTriggerAttrs = workPlayerTriggerAttrs;
+
+function openWorkPlayerModal(meta, opener) {
+  const existing = document.querySelector('dialog.work-player-dialog');
+  if (existing) existing.close();
+
+  const taskId = String(meta.taskId || '');
+  const index = Number(meta.index || 0);
+  const version = String(meta.version || 'original');
+  const isRef = taskId === 'reference';
+  const title = meta.title || (isRef ? '已认可的项目样片' : '成品视频');
+  const videoSrc = meta.video || (isRef ? '/media/reference/video' : '');
+  const coverSrc = meta.cover || (isRef ? '/media/reference/cover' : '');
+  const pkgSrc = meta.package || '';
+  const videoDownload = videoSrc ? `${videoSrc}${videoSrc.includes('?') ? '&' : '?'}download=1` : '';
+  const canPublish = !isRef && (!window.hasAnyPerm || window.hasAnyPerm('publish.create_private', 'publish.create_public'));
+
+  const dialog = document.createElement('dialog');
+  dialog.className = 'work-player-dialog';
+  dialog.setAttribute('aria-label', title);
+  dialog.innerHTML = `
+    <div class="work-player-shell">
+      <div class="work-player-stage">
+        <video class="work-player-video" controls autoplay playsinline preload="metadata"
+          ${coverSrc ? `poster="${E(coverSrc)}"` : ''}
+          ${videoSrc ? `src="${E(videoSrc)}"` : ''}></video>
+      </div>
+      <aside class="work-player-sidebar">
+        <div class="work-player-head">
+          <div class="work-player-title-wrap">
+            <h2 id="work-player-title">${E(title)}</h2>
+            <p class="work-player-meta" id="work-player-meta">${E([meta.institutionName, meta.personName].filter(Boolean).join(' · ') || (isRef ? '项目样片' : ''))}</p>
+          </div>
+          <button type="button" class="work-player-close" data-player-close aria-label="关闭播放器">×</button>
+        </div>
+        <div id="work-player-badges"></div>
+        <div class="work-player-copy-box">
+          <div class="work-player-copy-head">
+            <strong>发布文案</strong>
+            <button type="button" class="text-button" id="work-player-copy-btn" hidden>复制文案</button>
+          </div>
+          <pre class="work-player-copy-text" id="work-player-copy">正在读取发布文案…</pre>
+        </div>
+        <div id="work-player-notices"></div>
+        <div class="work-player-actions" id="work-player-actions">
+          ${canPublish ? `<button type="button" class="primary" id="work-player-publish-btn">${icon('send')} 一键发布</button>` : ''}
+          ${pkgSrc ? `<a class="secondary" id="work-player-pkg" href="${E(pkgSrc)}" download>${icon('download')} 下载发布包</a>` : ''}
+          ${videoDownload ? `<a class="secondary" id="work-player-dl-video" href="${E(videoDownload)}" download>${icon('download')} 下载视频</a>` : ''}
+          ${coverSrc && !isRef ? `<a class="secondary" id="work-player-dl-cover" href="${E(coverSrc)}" download>下载封面</a>` : ''}
+        </div>
+      </aside>
+    </div>
+  `;
+
+  document.body.append(dialog);
+  const videoEl = dialog.querySelector('video');
+  const closePlayer = () => {
+    if (dialog.open) dialog.close();
+  };
+
+  dialog.querySelector('[data-player-close]').onclick = closePlayer;
+  dialog.addEventListener('click', ev => {
+    if (ev.target === dialog) closePlayer();
+  });
+  dialog.addEventListener('close', () => {
+    if (videoEl) {
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      } catch {}
+    }
+    dialog.remove();
+    if (opener && opener.isConnected) opener.focus({ preventScroll: true });
+  });
+
+  dialog.showModal();
+
+  // Hydrate full detail (copy text, duration, review notices, exact media URLs)
+  if (taskId) {
+    const detailUrl = `/api/products/${encodeURIComponent(taskId)}/${index}/detail` +
+      (version && !isRef ? `?version=${encodeURIComponent(version)}` : '');
+    api(detailUrl).then(detail => {
+      if (!dialog.isConnected) return;
+      if (detail.title) dialog.querySelector('#work-player-title').textContent = detail.title;
+      const metaParts = [detail.institutionName, detail.personName, formatVideoDuration(detail.duration)].filter(Boolean);
+      dialog.querySelector('#work-player-meta').textContent = metaParts.join(' · ');
+      if (!videoSrc && detail.video && videoEl) {
+        videoEl.src = detail.video;
+        if (detail.cover) videoEl.poster = detail.cover;
+      }
+      const copyEl = dialog.querySelector('#work-player-copy');
+      const copyBtn = dialog.querySelector('#work-player-copy-btn');
+      const copyText = String(detail.copyText || '').trim();
+      copyEl.textContent = copyText || '暂无发布文案。';
+      if (copyText && copyBtn) {
+        copyBtn.hidden = false;
+        copyBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(copyText);
+            notify('发布文案已复制');
+          } catch {
+            notify('复制失败，请手动选中复制', true);
+          }
+        };
+      }
+      if (!isRef && typeof renderProductPublishBadges === 'function') {
+        dialog.querySelector('#work-player-badges').innerHTML = renderProductPublishBadges(detail.pubInfo, true);
+      }
+      if (detail.reviewNotices?.length && typeof previewReviewNotices === 'function') {
+        dialog.querySelector('#work-player-notices').innerHTML = previewReviewNotices({ reviewNotices: detail.reviewNotices });
+      }
+      const pubBtn = dialog.querySelector('#work-player-publish-btn');
+      if (pubBtn && typeof openPublishDialog === 'function') {
+        pubBtn.onclick = () => {
+          const item = {
+            key: detail.key || `${detail.taskId}:${detail.index}:${detail.version || 'original'}`,
+            taskId: detail.taskId,
+            index: detail.index,
+            version: detail.version || 'original',
+            title: detail.title,
+          };
+          closePlayer();
+          openPublishDialog([item], opener);
+        };
+      }
+    }).catch(() => {
+      if (dialog.isConnected) {
+        const copyEl = dialog.querySelector('#work-player-copy');
+        if (copyEl) copyEl.textContent = '未能读取发布文案。';
+      }
+    });
+  }
+}
+window.openWorkPlayerModal = openWorkPlayerModal;
+
+document.addEventListener('click', e => {
+  const trigger = e.target.closest('[data-action="play-work"]');
+  if (!trigger) return;
+  e.preventDefault();
+  openWorkPlayerModal(
+    {
+      taskId: trigger.dataset.taskId,
+      index: Number(trigger.dataset.index || 0),
+      version: trigger.dataset.version || 'original',
+      title: trigger.dataset.title || '',
+      institutionName: trigger.dataset.institution || '',
+      personName: trigger.dataset.person || '',
+      video: trigger.dataset.video || '',
+      cover: trigger.dataset.cover || '',
+      package: trigger.dataset.package || '',
+      key: trigger.dataset.key || '',
+    },
+    trigger
+  );
+});

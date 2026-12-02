@@ -309,8 +309,7 @@ class App:
             if any(task.get('executor') == 'cli' and task['status'] in ('queued', 'running', 'stopping')
                    for task in tasks) or any(p.poll() is None for p in self.processes.values()):
                 return '还有视频任务在排队或制作中，请等任务处理完再退出。'
-            if (any(task.get('cleanupStatus') in ('queued', 'running') for task in tasks)
-                    or any(job.get('status') in ('queued', 'running') for job in self.archive.pending())):
+            if any(job.get('status') in ('queued', 'running') for job in self.archive.pending()):
                 return '正在清理任务文件，请等清理完成后再退出。'
             if any(self.voice_training.active(ident) for ident in self.pc.load()['people']):
                 return '正在复刻音色，请等复刻处理完再退出。'
@@ -1154,15 +1153,35 @@ class App:
         results = []
         queue_rows=self.queue.for_task(t['id'])
         queue_by_index={x['index']:x for x in queue_rows}
+        manifest = read(self.archive.root / t['id'] / 'manifest.json', {}) or {}
+        archived_by_index = {}
+        for p in manifest.get('products') or []:
+            idx_p = int(p.get('index', 0))
+            cur_v = (manifest.get('currentVersions') or {}).get(str(idx_p), 'original')
+            if idx_p not in archived_by_index or p.get('version') == cur_v:
+                archived_by_index[idx_p] = p
         for i, job in enumerate(jobs):
             deletion = product_deletion(t, i)
             if deletion == 'deleted':
                 continue
-            ready=t['status']=='completed' or queue_by_index.get(i,{}).get('status')=='completed'
+            ready=t['status'] in ('completed','accepted') or queue_by_index.get(i,{}).get('status')=='completed'
             spec=(t.get('videoSpecs') or [{}]*t['count'])[i]
-            result = {"index": i, "title": read(job / "plan.json", {}).get("publication", {}).get("title", t["title"]),'personName':spec.get('personName',t['personName'])}
+            arch_p = archived_by_index.get(i)
+            title = (arch_p.get('title') if arch_p else None) or read(job / "plan.json", {}).get("publication", {}).get("title", t["title"])
+            result = {"index": i, "title": title, 'personName': (arch_p.get('personName') if arch_p else None) or spec.get('personName', t['personName'])}
             if deletion == 'pending':
                 results.append({**result, 'deletionPending': True})
+                continue
+            if arch_p:
+                ver = arch_p.get('version') or 'original'
+                result.update({kind: f"/media/archive/{t['id']}/{i}/{ver}/{kind}" for kind in ('video', 'cover', 'package')})
+                result['currentVersion'] = ver
+                result['source'] = 'archive'
+                if arch_p.get('duration') is not None:
+                    result['duration'] = arch_p['duration']
+                if arch_p.get('reviewNotices'):
+                    result['reviewNotices'] = arch_p['reviewNotices']
+                results.append(result)
                 continue
             for kind, file in (("video", job / "final.mp4"), ("cover", job / "cover.png"), ("package", next(iter((job / "delivery").glob("*.zip")), job / "not-ready.zip"))):
                 if file.is_file() and (kind != "video" or ready):
@@ -1172,6 +1191,7 @@ class App:
                     edition = read(self.edits.root / t['id'] / str(i) / 'current.json', {}).get('version', 'original')
                     result.update({kind: f"/media/video/{t['id']}/{i}/{kind}?version={edition}" for kind in ('video','cover','package')})
                     result['currentVersion'] = edition
+                    result['source'] = 'task'
                     if edition == 'original':
                         from pipeline import review_notices
                         result['reviewNotices'] = review_notices(job, read)
@@ -1194,15 +1214,13 @@ class App:
             if planning['status']=='completed':credit=2
             out['progress']=int(sum(max(credit,x.get('phase',0)) for x in queue_rows)/len(queue_rows)/6*100)
             if planning['status']=='completed' and planning.get('settled'):out['phase']=max(2,out['phase'])
-        eligible, reason = self.acceptance.eligibility(t)
-        out['productionStatus'] = t['status']
-        out['workspaceMissing'] = not Path(t['job']).is_dir() and not t.get('intermediatesCleaned')
-        out['canAccept'] = eligible
-        out['canRetryCleanup'] = t.get('cleanupStatus')=='failed' and self.acceptance.eligibility(t,for_cleanup=True)[0]
-        out['acceptanceBlockedReason'] = reason
-        out['reviewStatus'] = t.get('reviewStatus', 'pending') if t['status'] in ('completed','partial') else None
-        if t.get('reviewStatus') == 'accepted': out['status'] = 'accepted'
-        elif t['status'] in ('completed','partial'): out['status'] = 'awaiting_acceptance'
+        # Normalize legacy 'accepted' status into 'completed'; acceptance step is removed.
+        raw_status = t.get('status', 'draft')
+        norm_status = 'completed' if raw_status in ('accepted', 'awaiting_acceptance') else raw_status
+        out['productionStatus'] = norm_status
+        out['status'] = norm_status
+        out['workspaceMissing'] = not Path(t['job']).is_dir() and not t.get('intermediatesCleaned') and not archived_by_index
+        out['intermediatesCleaned'] = bool(t.get('intermediatesCleaned') or (norm_status == 'completed' and len(archived_by_index) >= t['count']))
         return out
 
     def avatar_recovery_items(self, job: Path) -> list[dict]:
@@ -1631,16 +1649,15 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/publish/state":
                 self.require_perm(actor, "publish.read")
                 return self.reply(200, self.app.store.publish_overview_for_state(15))
+            match = re.fullmatch(r"/api/products/(reference|[a-f0-9]{12})/(\d+)/detail", url.path)
+            if match:
+                self.require_any_perm(actor, "works.read", "tasks.read")
+                ident, idx = match.groups()
+                ver = query.get("version", [None])[0]
+                return self.reply(200, self.app.archive.product_detail(ident, int(idx), ver))
             match = re.fullmatch(r"/api/videos/(reference|[a-f0-9]{12})/(\d+)(?:/(cover|operation))?", url.path)
             if match:
-                self.require_perm(actor, "works.read")
-                ident, index, action = match.groups()
-                if action == 'cover':
-                    return self.reply(200, self.app.edits.cover_payload(ident, int(index)))
-                if action == 'operation':
-                    _,_,_,folder = self.app.edits.resolve(ident, int(index))
-                    return self.reply(200, read(folder / 'operation.json', {}))
-                return self.reply(200, self.app.edits.detail(ident, int(index)))
+                return self.reply(410, {"error": "工作台已移除成品再次编辑功能，如需新版本请新建制作任务。", "code": "editing_removed"})
             match = re.fullmatch(r"/api/library/([a-f0-9]{12})(?:/text/([a-f0-9]{12}))?", url.path)
             if match:
                 self.require_perm(actor, "library.read")
@@ -1845,19 +1862,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, self.app.auth.reset_role_permissions(actor, rc, ip=ip))
                 return self.reply(200, self.app.auth.update_role_permissions(actor, rc, v.get("permissions") or [], ip=ip))
 
-            # Task acceptance
+            # Task acceptance (removed: videos finalize automatically on completion)
             match = re.fullmatch(r'/api/tasks/([a-f0-9]{12})/(acceptance-preview|accept)', url.path)
             if match:
-                self.require_perm(actor, "tasks.accept")
-                if match[2] == 'acceptance-preview':
-                    return self.reply(200, self.app.acceptance.prepare(match[1]))
-                if not v.get('token'):
-                    t = self.app.acceptance.submit(match[1], actor=actor)
-                    self.app.auth.log_audit(actor, action="task.accept", resource_type="task", resource_id=match[1], summary=f"验收任务「{t.get('title', match[1])}」并提交中间文件清理", ip=ip)
-                    return self.reply(202, self.app.public_task(t))
-                t = self.app.acceptance.accept(match[1], v.get('token'))
-                self.app.auth.log_audit(actor, action="task.accept", resource_type="task", resource_id=match[1], summary=f"确认验收任务「{t.get('title', match[1])}」", ip=ip)
-                return self.reply(200, self.app.public_task(t))
+                return self.reply(410, {"error": "验收功能已移除，视频制作完成即为最终成品并自动清理中间文件。", "code": "acceptance_removed"})
 
             # Management dispatch (credentials + dynamic-kind deletion)
             if url.path.startswith('/api/manage/'):
@@ -1938,25 +1946,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "music.update")
                 return self.reply(200, self.app.music.edit(match[1], v))
 
-            # Video cover edits & single revision
+            # Video cover edits & single revision (removed: finished products are immutable)
             match = re.fullmatch(r'/api/videos/(reference|[a-f0-9]{12})/(\d+)/(draft|cover-draft|apply|restore|revision|export)', url.path)
             if match:
-                ident, index, action = match.groups()
-                index = int(index)
-                if action == 'revision':
-                    self.require_perm(actor, "tasks.create")
-                    rev_task = self.app.edits.revision(ident, index, v)
-                    self.app.update(rev_task["id"], createdBy=actor.user_id, createdByName=actor.display_name)
-                    self.app.auth.log_audit(actor, action="task.revision", resource_type="task", resource_id=rev_task["id"], summary=f"从成品 {ident}#{index + 1} 发起单条重做", ip=ip)
-                    return self.reply(201, self.app.public_task(self.app.task(rev_task["id"])))
-                self.require_perm(actor, "works.update")
-                if action == 'apply':
-                    return self.reply(202, self.app.edits.apply(ident, index, v))
-                if action == 'export':
-                    return self.reply(200, self.app.edits.export(ident, index, v))
-                if action == 'restore':
-                    return self.reply(200, self.app.edits.restore(ident, index, str(v.get('version', ''))))
-                return self.reply(200, self.app.edits.save_draft(ident, index, v, action == 'cover-draft'))
+                return self.reply(410, {"error": "工作台已移除成品再次编辑与封面修改功能，如需新版本请新建制作任务。", "code": "editing_removed"})
 
             # Institution Library
             if url.path == "/api/library":
@@ -2289,11 +2282,12 @@ class Handler(BaseHTTPRequestHandler):
             elif section == "style-demo":
                 self.require_perm(actor, "styles.read")
         if parts[2]=='archive' and len(parts)==7:
+            query = parse_qs(urlsplit(self.path).query)
             if parts[6] == 'package':
                 product = self.app.archive.workspace_media(parts[3],int(parts[4]),parts[5])
                 if product is not None:
                     return self.package_file(*product)
-            return self.file(self.app.archive.media(parts[3],int(parts[4]),parts[5],parts[6]),download=parts[6] in ('cover','package'))
+            return self.file(self.app.archive.media(parts[3],int(parts[4]),parts[5],parts[6]),download=parts[6] in ('cover','package') or bool(query.get('download')))
         if parts[2]=='music' and len(parts)==4:
             _,path=self.app.music.track(parts[3])
             return self.file(path)
@@ -2306,12 +2300,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.file(Path(music['resource']))
         if parts[2] == 'video' and len(parts) == 6:
             query = parse_qs(urlsplit(self.path).query)
-            if parts[5] == 'export':
-                _,_,_,folder=self.app.edits.resolve(parts[3],int(parts[4]))
-                key=query.get('file',[''])[0]
-                if not re.fullmatch(r'[a-f0-9]{12}',key):raise ValueError('导出文件不存在')
-                return self.file(folder/'exports'/(key+'.png'),download=True)
             version = query.get('version',[None])[0]
+            if parts[3] != 'reference':
+                ver_key = version or 'original'
+                try:
+                    if parts[5] == 'package':
+                        product = self.app.archive.workspace_media(parts[3], int(parts[4]), ver_key)
+                        if product is not None:
+                            return self.package_file(*product)
+                    path = self.app.archive.media(parts[3], int(parts[4]), ver_key, parts[5])
+                    return self.file(path, download=parts[5] in ('package','cover') or bool(query.get('download')))
+                except ValueError:
+                    pass
             if parts[5] == 'package':
                 product = self.app.edits.workspace_media(parts[3], int(parts[4]), version)
                 if product is not None:
@@ -2365,13 +2365,22 @@ class Handler(BaseHTTPRequestHandler):
             index = int(parts[4])
             if not 0 <= index < t["count"] or product_deletion(t, index):
                 raise ValueError("作品不存在")
+            try:
+                if parts[5] == "package":
+                    product = self.app.archive.workspace_media(t['id'], index, 'original')
+                    if product is not None:
+                        return self.package_file(*product)
+                if parts[5] in ("video", "cover", "package"):
+                    return self.file(self.app.archive.media(t['id'], index, 'original', parts[5]), download=parts[5] in ('cover', 'package'))
+            except ValueError:
+                pass
             from workspace import video_job
             job = video_job(t, index)
-            if parts[5] == "video" and t["status"] == "completed":
+            if parts[5] == "video" and t["status"] in ("completed", "partial", "accepted"):
                 return self.file(self.app.edits.media(t['id'],index,'video'))
             if parts[5] == "cover":
                 return self.file(job / "cover.png")
-            if parts[5] == "package" and t["status"] == "completed":
+            if parts[5] == "package" and t["status"] in ("completed", "partial", "accepted"):
                 product = self.app.edits.workspace_media(t['id'], index)
                 if product is not None:
                     return self.package_file(*product)
@@ -2572,9 +2581,6 @@ def serve(args):
                     app.queue.expire_head()
                     app.queue.process_inbox()
                     app.queue.reconcile()
-                    if not app.updater.is_draining():
-                        app.queue.launch_local()
-                    app.acceptance.tick()
                     app.archive.tick()
                     app.voice_training.tick()
                     app.publish.tick()

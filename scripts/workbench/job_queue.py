@@ -171,6 +171,12 @@ class JobQueue:
         message=f"已完成 {completed}/{len(rows)} 条 · "+current['message']
         patch={'status':status,'message':message,'phase':current.get('phase',0),'completedCount':completed,'activeItemId':current['id'],'question':current.get('question') if status=='needs_input' else None}
         if any(original.get(k)!=v for k,v in patch.items()):self.app.update(ident,**patch)
+        all_settled = all(r.get('settled') and r['status'] in TERMINAL for r in rows)
+        if all_settled and status in ('completed', 'partial'):
+            try:
+                self.app.archive.cleanup_batch_intermediates(ident)
+            except Exception:
+                pass
 
     def claim_next(self, local=None):
         head=self.head()
@@ -232,7 +238,17 @@ class JobQueue:
                 row['timeoutMinutes']=self.app.models.production_timeout()
                 row['deadline']=row['started']+row['timeoutMinutes']*60
             self.mark_expired(row,now)
-            self.save(data);self.sync_task(row['taskId']);return row
+            self.save(data);self.sync_task(row['taskId'])
+            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
+                try:
+                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
+                    if res.get('finalized') and res.get('releasedBytes'):
+                        mb = res['releasedBytes'] / (1024 * 1024)
+                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
+                except Exception as exc:
+                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
+                self.sync_task(row['taskId'])
+            return row
 
     def mark_expired(self,row,now):
         if row['status'] not in ('assigned','running') or row.get('settled') or now<row.get('deadline',float('inf')):
@@ -317,7 +333,17 @@ class JobQueue:
                 row.setdefault('answerQuestion',row.get('question'))
                 row.update(status='queued',message='补充已保存，继续当前序号',answerPending=False,question=None)
                 row.pop('deadline',None);row.pop('timeoutMinutes',None)
-            self.save(data);self.sync_task(row['taskId']);return row
+            self.save(data);self.sync_task(row['taskId'])
+            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
+                try:
+                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
+                    if res.get('finalized') and res.get('releasedBytes'):
+                        mb = res['releasedBytes'] / (1024 * 1024)
+                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
+                except Exception as exc:
+                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
+                self.sync_task(row['taskId'])
+            return row
 
     def action(self,ident,action,answer=None):
         with self.app.transaction():
@@ -366,7 +392,17 @@ class JobQueue:
                     return current
                 row.update(recoveryRequested=True,recoveryDispatched=False,recoveryRequestedAt=time.time(),recoveryState='pending',updated=time.time())
             else:raise ValueError('不支持这个队列操作')
-            self.save(data);self.sync_task(row['taskId']);return row
+            self.save(data);self.sync_task(row['taskId'])
+            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
+                try:
+                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
+                    if res.get('finalized') and res.get('releasedBytes'):
+                        mb = res['releasedBytes'] / (1024 * 1024)
+                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
+                except Exception as exc:
+                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
+                self.sync_task(row['taskId'])
+            return row
 
     def recover(self,ident,lease,evidence,local=None):
         with self.app.transaction():
@@ -400,7 +436,17 @@ class JobQueue:
                 status='queued';message='本地服务重启，按原序号恢复检查点'
             row.update(status=status,settled=True,recoveryRequested=False,recoveryState='responded',message=message,recoveryEvidence=str(evidence)[:1000],updated=time.time())
             row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':local['id'] if local else row.get('platformAgentId'),'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':status,'ended':time.time(),'recovered':True})
-            self.save(data);self.sync_task(row['taskId']);return row
+            self.save(data);self.sync_task(row['taskId'])
+            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
+                try:
+                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
+                    if res.get('finalized') and res.get('releasedBytes'):
+                        mb = res['releasedBytes'] / (1024 * 1024)
+                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
+                except Exception as exc:
+                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
+                self.sync_task(row['taskId'])
+            return row
 
     def task_action(self,task_id,action,answer=None):
         rows=[x for x in self.data()['items'] if x['taskId']==task_id and x['kind'] in ('video','planning')]

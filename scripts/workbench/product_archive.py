@@ -54,6 +54,10 @@ class ProductArchive:
                     row['personId'] = p['personId']
                 if p.get('personName'):
                     row['personName'] = p['personName']
+                if p.get('duration') is not None:
+                    row['duration'] = p['duration']
+                if p.get('reviewNotices'):
+                    row['reviewNotices'] = p['reviewNotices']
                 row.update({kind:f"/media/archive/{item['id']}/{p['index']}/{p['version']}/{kind}" for kind in ('video','cover','package')})
                 versions.append(row)
             for index in sorted({p['index'] for p in versions}):
@@ -100,13 +104,346 @@ class ProductArchive:
     def blocked(self,task,*,deleting_product=False):
         if not deleting_product and 'pending' in task.get('productDeletions', {}).values():
             return '请先在成品库完成这条视频的删除'
-        if task.get('cleanupStatus') in ('queued','running'):return '正在验收清理，请等清理完成后再删除任务'
         for row in self.app.queue.data()['items']:
             if row['taskId']==task['id'] and (row['status'] in ('queued','assigned','running','stopping','needs_input') or not row.get('settled')):
                 return '仍在排队、制作或等待结束确认，请先结束该任务'
         if task['status'] in ('queued','running','stopping','needs_input'):
             return '任务尚未结束，请先结束该任务'
         return ''
+
+    def _dir_size_bytes(self, root: Path) -> int:
+        if not root.exists():
+            return 0
+        if root.is_symlink() or root.is_file():
+            try:
+                return root.lstat().st_size
+            except OSError:
+                return 0
+        total = 0
+        for folder, _, names in os.walk(root, followlinks=False):
+            for name in names:
+                try:
+                    total += (Path(folder) / name).lstat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def _is_protected_path(self, path: Path) -> bool:
+        baseline = self.read(self.app.project / '项目状态.json', {}) or {}
+        protected = [
+            Path(p).resolve()
+            for p in (
+                baseline.get('activeEditableProject'),
+                (baseline.get('latestApprovedDelivery') or {}).get('path'),
+            )
+            if p
+        ]
+        resolved = path.resolve()
+        return any(p == resolved or p in resolved.parents or resolved in p.parents for p in protected)
+
+    def finalize_video(self, ident: str, index: int) -> dict:
+        """Archive a completed video into its final product deliverable and immediately purge its intermediate job dir."""
+        from workspace import delivery_folder, owned_batch, video_job
+        from pipeline import review_notices
+
+        index = int(index)
+        with self.app.transaction():
+            task = self.read(self.app.task_path(ident), {})
+            if not task:
+                return {'finalized': False, 'reason': 'task_missing'}
+            if product_deletion(task, index):
+                return {'finalized': False, 'reason': 'deleted'}
+            job = video_job(task, index)
+            manifest_path = self.root / ident / 'manifest.json'
+            manifest = self.read(manifest_path, {}) or {}
+            existing = next(
+                (p for p in manifest.get('products', []) if p.get('index') == index and p.get('version') == 'original'),
+                None,
+            )
+            if not job.is_dir():
+                return {'finalized': bool(existing), 'alreadyCleaned': True, 'releasedBytes': 0}
+
+            if (job / 'final.mp4').is_file():
+                self.app.verify_job(job)
+                plan = self.read(job / 'plan.json', {}) or {}
+                publication = plan.get('publication', {}) or {}
+                verify_doc = self.read(job / 'verification.json', {}) or {}
+                notices = review_notices(job, self.read)
+                target = delivery_folder(task, index, 'original')
+                if target is not None:
+                    owned_batch(self.app, task)
+                    from publish_assets import workspace_product
+                    workspace_product(job, target, {'title': task['title'], **publication}, verify_doc['sha256'])
+                    hashes = {name: sha(target / name) for name in ('final.mp4', 'cover.png', '发布文案.txt')}
+                    verify_root = target
+                else:
+                    from publish_assets import publication_text
+                    package = self.app.edits.package(job, job / 'final.mp4', job / 'cover.png', plan, job / 'delivery/发布包.zip')
+                    target = self.root / ident / str(index) / 'original'
+                    hashes = {
+                        name: self.copy_product(source, target / name)
+                        for name, source in (
+                            ('final.mp4', job / 'final.mp4'),
+                            ('cover.png', job / 'cover.png'),
+                            ('发布包.zip', package),
+                        )
+                    }
+                    copy_file = target / '发布文案.txt'
+                    copy_file.write_text(publication_text(publication), encoding='utf-8')
+                    hashes['发布文案.txt'] = sha(copy_file)
+                    verify_root = target
+
+                for name, digest_val in hashes.items():
+                    fp = verify_root / name
+                    if fp.is_symlink() or not fp.is_file() or sha(fp) != digest_val:
+                        raise ValueError(f'成品归档校验失败（{name}），暂保留中间工程')
+
+                vp = task.get('videoSpecs') or task.get('videoPeople') or []
+                p_info = vp[index] if 0 <= index < len(vp) and isinstance(vp[index], dict) else {}
+                p_id = p_info.get('person') or task.get('person') or ''
+                p_name = p_info.get('personName') or task.get('personName') or ''
+                entry = {
+                    'index': index,
+                    'version': 'original',
+                    'label': '成品',
+                    'title': publication.get('title') or task['title'],
+                    'personId': p_id,
+                    'personName': p_name,
+                    'duration': verify_doc.get('duration'),
+                    'reviewNotices': notices,
+                    'sha256': hashes,
+                    'finalizedAt': time.time(),
+                }
+                products_map = {(p['index'], p['version']): p for p in manifest.get('products', [])}
+                products_map[(index, 'original')] = entry
+                current_versions = dict(manifest.get('currentVersions') or {})
+                current_versions[str(index)] = 'original'
+                new_manifest = {k: task.get(k) for k in ('id', 'title', 'institutionId', 'institutionName', 'personName', 'created')}
+                new_manifest.update(
+                    updated=time.time(),
+                    products=sorted(products_map.values(), key=lambda x: (x['index'], x['version'])),
+                    currentVersions=current_versions,
+                )
+                if task.get('workspace'):
+                    new_manifest.update(workspace=task['workspace'], job=task['job'])
+                self.write(manifest_path, new_manifest)
+            elif not existing:
+                return {'finalized': False, 'reason': 'no_final_video'}
+
+            # Safely delete this video's intermediate job dir & per-item worker artifacts
+            released = 0
+            if not self._is_protected_path(job):
+                # Only remove if no other active task references this job path
+                try:
+                    self.check_references(task, [job])
+                except ValueError:
+                    pass
+                else:
+                    released += self._dir_size_bytes(job)
+                    self.remove_tree(job)
+                    from shared_cache import SharedCache
+                    released += SharedCache(self.app.project).release_owners([job])
+
+            for row in self.app.queue.data()['items']:
+                if row['taskId'] == ident and row.get('kind') == 'video' and row.get('index') == index and row.get('settled'):
+                    for bucket in ('queue-workers', 'pipeline-runs'):
+                        d = self.app.data / bucket / row['id']
+                        if d.is_dir() and not d.is_symlink():
+                            released += self._dir_size_bytes(d)
+                            self.remove_tree(d)
+
+            # Re-verify archived final.mp4 still exists after deleting job dir (guard hardlink integrity)
+            manifest_now = self.read(manifest_path, {}) or {}
+            if manifest_now.get('workspace'):
+                df = delivery_folder(task, index, 'original')
+                if df is not None and not (df / 'final.mp4').is_file():
+                    raise ValueError('清理中间文件后检测到成品缺失')
+
+            cleaned = sorted({*task.get('cleanedIndices', []), index})
+            total_released = int(task.get('releasedBytes') or 0) + released
+            self.app.update(ident, cleanedIndices=cleaned, releasedBytes=total_released)
+            if hasattr(self.app, 'store'):
+                self.app.store.sync_archive(ident)
+                self.app.store.sync_task(ident)
+            return {'finalized': True, 'releasedBytes': released}
+
+    def cleanup_batch_intermediates(self, ident: str) -> dict:
+        """Remove batch-level temporary directories (batch-planning, task source snapshot) once all rows settle."""
+        from workspace import owned_batch, video_job
+
+        with self.app.transaction():
+            task = self.read(self.app.task_path(ident), {})
+            if not task or task.get('intermediatesCleaned'):
+                return {'cleaned': False, 'alreadyCleaned': True}
+            rows = [r for r in self.app.queue.data()['items'] if r['taskId'] == ident]
+            if any((r['status'] in ('queued', 'assigned', 'running', 'stopping', 'needs_input') or not r.get('settled')) for r in rows):
+                return {'cleaned': False, 'reason': 'active_rows'}
+
+            # Ensure every completed video row has been finalized first
+            for r in rows:
+                if r.get('kind') == 'video' and r.get('status') == 'completed':
+                    if video_job(task, r['index']).is_dir():
+                        self.finalize_video(ident, r['index'])
+
+            task = self.read(self.app.task_path(ident), {}) or task
+            released = 0
+            candidates = []
+            if task.get('workspace'):
+                try:
+                    batch_root = owned_batch(self.app, task, allow_missing=True)
+                    candidates.append(batch_root / 'batch-planning')
+                except ValueError:
+                    pass
+            source_dir = self.app.task_path(ident).parent / 'source'
+            if source_dir.is_dir():
+                candidates.append(source_dir)
+            for r in rows:
+                if r.get('kind') == 'planning':
+                    for bucket in ('queue-workers', 'pipeline-runs'):
+                        candidates.append(self.app.data / bucket / r['id'])
+
+            for folder in candidates:
+                if not folder.is_dir() or folder.is_symlink() or self._is_protected_path(folder):
+                    continue
+                try:
+                    self.check_references(task, [folder])
+                except ValueError:
+                    continue
+                released += self._dir_size_bytes(folder)
+                self.remove_tree(folder)
+
+            # Release batch-root SharedCache ownership once batch is terminal
+            if task.get('status') in ('completed', 'partial'):
+                from shared_cache import SharedCache
+                released += SharedCache(self.app.project).release_owners([Path(task['job'])])
+                total_released = int(task.get('releasedBytes') or 0) + released
+                self.app.update(ident, intermediatesCleaned=True, releasedBytes=total_released)
+                if hasattr(self.app, 'store'):
+                    self.app.store.sync_task(ident)
+            return {'cleaned': True, 'releasedBytes': released}
+
+    def product_detail(self, ident: str, index: int, version: str | None = None) -> dict:
+        """Read-only metadata + copy text for modal video playback (supports archive, legacy task, and reference)."""
+        index = int(index)
+        if ident == 'reference':
+            ref = self.app.reference()
+            if not ref.get('available'):
+                raise ValueError('已认可样片不可用')
+            inst = next((x for x in self.app.library.records() if x.get('reference')), {})
+            return {
+                'taskId': 'reference',
+                'index': 0,
+                'version': 'original',
+                'source': 'reference',
+                'title': ref.get('title') or '已认可的项目样片',
+                'institutionId': inst.get('id') or '',
+                'institutionName': inst.get('name') or '项目样片',
+                'personName': '税嘉',
+                'duration': ref.get('duration'),
+                'video': '/media/reference/video',
+                'cover': '/media/reference/cover',
+                'package': '',
+                'copyText': '真实已认可的历史交付样片（受保护，仅作参考）。',
+                'reviewNotices': [],
+                'canPublish': False,
+                'canDelete': False,
+            }
+
+        self.app.task_path(ident)
+        manifest = self.read(self.root / ident / 'manifest.json', {}) or {}
+        task = self.read(self.app.task_path(ident), {}) or {}
+        products = manifest.get('products') or []
+        prod = None
+        if products:
+            ver = version or (manifest.get('currentVersions') or {}).get(str(index), 'original')
+            prod = next((p for p in products if p.get('index') == index and p.get('version') == ver), None)
+            if prod is None:
+                prod = next((p for p in products if p.get('index') == index), None)
+        if prod is not None:
+            ver = prod['version']
+            from workspace import delivery_folder
+            folder = delivery_folder(manifest, index, ver) if manifest.get('workspace') else None
+            if folder is None or not folder.is_dir():
+                folder = self.root / ident / str(index) / ver
+            copy_path = folder / '发布文案.txt'
+            copy_text = copy_path.read_text(encoding='utf-8') if copy_path.is_file() else ''
+            pub_info = None
+            if hasattr(self.app, 'store'):
+                pub_map = self.app.store.publish_overview_for_state(1).get('productStatuses') or {}
+                pub_info = pub_map.get(f'{ident}:{index}:{ver}') or next(
+                    (v for k, v in pub_map.items() if k.startswith(f'{ident}:{index}:')), None
+                )
+            return {
+                'key': f'{ident}:{index}:{ver}',
+                'taskId': ident,
+                'index': index,
+                'version': ver,
+                'source': 'archive',
+                'title': prod.get('title') or manifest.get('title') or task.get('title') or '成品视频',
+                'institutionId': manifest.get('institutionId') or task.get('institutionId') or '',
+                'institutionName': manifest.get('institutionName') or task.get('institutionName') or '未关联机构',
+                'personId': prod.get('personId') or '',
+                'personName': prod.get('personName') or manifest.get('personName') or task.get('personName') or '',
+                'duration': prod.get('duration'),
+                'video': f'/media/archive/{ident}/{index}/{ver}/video',
+                'cover': f'/media/archive/{ident}/{index}/{ver}/cover',
+                'package': f'/media/archive/{ident}/{index}/{ver}/package',
+                'copyText': copy_text,
+                'reviewNotices': prod.get('reviewNotices') or [],
+                'pubInfo': pub_info,
+                'updated': manifest.get('updated') or task.get('updated') or 0,
+                'canPublish': True,
+                'canDelete': True,
+            }
+
+        if not task:
+            raise ValueError('成品不存在')
+        from workspace import delivery_folder, video_job
+        job = video_job(task, index)
+        ver = version or self.read(self.app.edits.root / ident / str(index) / 'current.json', {}).get('version', 'original')
+        df = delivery_folder(task, index, ver)
+        copy_text = ''
+        for candidate in (df / '发布文案.txt' if df else None, job / '发布文案.txt'):
+            if candidate and candidate.is_file():
+                copy_text = candidate.read_text(encoding='utf-8')
+                break
+        if not copy_text:
+            pub = (self.read(job / 'plan.json', {}) or {}).get('publication') or {}
+            if pub:
+                from publish_assets import publication_text
+                copy_text = publication_text(pub)
+        from pipeline import review_notices
+        verify_doc = self.read(job / 'verification.json', {}) or {}
+        spec = (task.get('videoSpecs') or [{} for _ in range(task.get('count', 1))])[index] if index < task.get('count', 1) else {}
+        title = (self.read(job / 'plan.json', {}) or {}).get('publication', {}).get('title') or task.get('title') or '成品视频'
+        pub_info = None
+        if hasattr(self.app, 'store'):
+            pub_map = self.app.store.publish_overview_for_state(1).get('productStatuses') or {}
+            pub_info = pub_map.get(f'{ident}:{index}:{ver}') or next(
+                (v for k, v in pub_map.items() if k.startswith(f'{ident}:{index}:')), None
+            )
+        return {
+            'key': f'{ident}:{index}:{ver}',
+            'taskId': ident,
+            'index': index,
+            'version': ver,
+            'source': 'task',
+            'title': title,
+            'institutionId': task.get('institutionId') or '',
+            'institutionName': task.get('institutionName') or '未关联机构',
+            'personId': spec.get('person') or task.get('person') or '',
+            'personName': spec.get('personName') or task.get('personName') or '',
+            'duration': verify_doc.get('duration'),
+            'video': f'/media/video/{ident}/{index}/video?version={ver}',
+            'cover': f'/media/video/{ident}/{index}/cover?version={ver}',
+            'package': f'/media/video/{ident}/{index}/package?version={ver}',
+            'copyText': copy_text,
+            'reviewNotices': review_notices(job, self.read) if job.is_dir() else [],
+            'pubInfo': pub_info,
+            'updated': task.get('updated') or 0,
+            'canPublish': True,
+            'canDelete': True,
+        }
 
     def delete_product(self, ident, index):
         from workspace import delivery_folder, owned_batch, video_job

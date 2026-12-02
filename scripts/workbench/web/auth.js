@@ -551,19 +551,13 @@ function applyPagePermissions() {
 
   // Tasks permissions
   if (!window.hasPerm('tasks.create')) {
-    hide('a[href="#create"], [data-action="revise-video"]');
+    hide('a[href="#create"]');
   }
   if (!window.hasPerm('tasks.update')) {
-    hide('[data-action="start-task"], [data-action="cancel-task"], [data-action="queue-retry"], [data-action="queue-cancel"], [data-action="queue-recover"], #answer-form');
-  }
-  if (!window.hasPerm('tasks.accept')) {
-    hide('[data-action="review-task"]');
+    hide('[data-action="start-task"], [data-action="cancel-task"], [data-action="queue-retry"], [data-action="queue-cancel"], [data-action="queue-recover"], [data-action="avatar-recover-open"]');
   }
 
   // Works permissions
-  if (!window.hasPerm('works.update')) {
-    hide('a[href^="#video/"], [data-action="edit-cover"]');
-  }
   if (!window.hasPerm('works.delete')) {
     hide('[data-action="delete-product"]');
   }
@@ -631,7 +625,7 @@ function applyPagePermissions() {
     const meta = main.querySelector('.detail-top p');
     if (t && meta && t.createdByName && !meta.dataset.creatorAdded) {
       meta.dataset.creatorAdded = '1';
-      meta.insertAdjacentHTML('beforeend', ` · 创建人：${E(t.createdByName)}${t.acceptedByName ? ' · 验收人：' + E(t.acceptedByName) : ''}`);
+      meta.insertAdjacentHTML('beforeend', ` · 创建人：${E(t.createdByName)}`);
     }
   }
 }
@@ -671,7 +665,6 @@ function isRouteAllowed(head) {
     task: () => window.hasPerm('tasks.read'),
     works: () => window.hasPerm('works.read'),
     preview: () => window.hasPerm('works.read'),
-    video: () => window.hasPerm('works.update'),
     publish: () => window.hasPerm('publish.read'),
     people: () => window.hasPerm('people.read'),
     styles: () => window.hasPerm('styles.read'),

@@ -67,10 +67,7 @@ function publishChipClass(status) {
   return '';
 }
 
-function renderProductPublishBadges(info, accepted) {
-  if (!accepted) {
-    return '<div class="work-publish-status-row"><span class="publish-chip">待验收 · 验收后可发布</span></div>';
-  }
+function renderProductPublishBadges(info) {
   if (!info || info.overall === 'unpublished') {
     return '<div class="work-publish-status-row"><span class="publish-chip">未发布</span></div>';
   }
@@ -116,7 +113,7 @@ function publishSettingsCardHtml() {
     : '<p class="form-help" style="margin-top:10px">保存 API Key 后点击「检测连接并同步账号」，即可在数字人资料中直接下拉绑定小红书、抖音、视频号账号。</p>';
 
   return `<section class="panel" id="publish-settings-section">
-    <div class="settings-section-heading"><span>${icon('send')}</span><div><h2>多平台分发（蚁小二）</h2><p>配置蚁小二 CLI 凭证与默认发布策略，用于将已验收成品一键发布到小红书、抖音和视频号。</p></div></div>
+    <div class="settings-section-heading"><span>${icon('send')}</span><div><h2>多平台分发（蚁小二）</h2><p>配置蚁小二 CLI 凭证与默认发布策略，用于将成品一键发布到小红书、抖音和视频号。</p></div></div>
     <div class="publish-settings-status">
       <div class="publish-settings-status-text">
         <strong>${s.apiKeyConfigured ? '已配置蚁小二 API Key' : '尚未配置蚁小二 API Key'}</strong>
@@ -456,45 +453,57 @@ function matchesWorkPublishFilter(item) {
   const overall = item.pubInfo?.overall || 'unpublished';
   if (workPublishFilter === 'published') return overall === 'published' || overall === 'partial';
   if (workPublishFilter === 'publishing') return overall === 'publishing';
-  if (workPublishFilter === 'unpublished') return item.accepted && (overall === 'unpublished' || overall === 'failed');
+  if (workPublishFilter === 'unpublished') return overall === 'unpublished' || overall === 'failed';
   return true;
 }
 
 function renderSingleWorkCard(item) {
   const selected = publishSelection.has(item.key);
-  const canPublish = item.accepted && !item.result?.deletionPending;
+  const canPublish = !item.result?.deletionPending;
   const topBar = canPublish
     ? `<div class="work-publish-top">
         <label class="work-publish-checkbox"><input type="checkbox" data-publish-select="${E(item.key)}" ${selected ? 'checked' : ''}><span>勾选发布</span></label>
         <button type="button" class="text-button" data-action="quick-publish-one" data-publish-key="${E(item.key)}">${icon('send')} 发布</button>
       </div>`
-    : `<div class="work-publish-top"><span class="publish-chip">待验收</span><a class="text-button" href="#task/${E(item.taskId)}">去验收 →</a></div>`;
+    : `<div class="work-publish-top"><span class="publish-chip">删除中</span></div>`;
 
-  const badges = renderProductPublishBadges(item.pubInfo, item.accepted);
+  const badges = renderProductPublishBadges(item.pubInfo, true);
+  const trigger = workPlayerTriggerAttrs({
+    taskId: item.taskId,
+    index: item.index,
+    version: item.version,
+    title: item.title,
+    institutionName: item.institutionName,
+    personName: item.personName,
+    video: item.result?.video || '',
+    cover: item.cover || '',
+    package: item.packageUrl || '',
+    key: item.key,
+  });
 
   if (item.source === 'archive') {
     return `<article class="work-card ${selected ? 'is-publish-selected' : ''}" data-work-key="${E(item.key)}">
       ${topBar}
-      <a class="work-art" href="${E(item.previewUrl)}" aria-label="播放${E(item.title)}"><img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></a>
-      <h2>${E(item.title)}</h2>
-      <p>${E(item.institutionName)} · ${E(item.personName)} · ${E(item.result.label || '已验收')}</p>
+      <button type="button" class="work-art" ${trigger} aria-label="播放${E(item.title)}"><img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button>
+      <h2><button type="button" class="work-title-trigger" ${trigger}>${E(item.title)}</button></h2>
+      <p>${E(item.institutionName)} · ${E(item.personName)} · ${dateText(item.updated)}</p>
       ${badges}
-      <div class="work-card-actions"><a href="${E(item.packageUrl)}" class="primary" download>${icon('download')} 下载发布包</a><a href="${E(item.previewUrl)}" class="secondary">${icon('play')} 预览成品</a>${deleteProductButton(item.archive, item.result)}</div>
+      <div class="work-card-actions"><a href="${E(item.packageUrl)}" class="primary" download>${icon('download')} 下载发布包</a><button type="button" class="secondary" ${trigger}>${icon('play')} 播放视频</button>${deleteProductButton(item.archive, item.result)}</div>
     </article>`;
   }
 
   const t = item.task, r = item.result;
   const artwork = r.deletionPending
     ? `<div class="work-art">${icon('video')}</div>`
-    : `<a class="work-art" href="${E(item.previewUrl)}" aria-label="播放${E(item.title)}">${r.cover ? `<img src="${E(r.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="play-button">${icon('play')}</span></a>`;
+    : `<button type="button" class="work-art" ${trigger} aria-label="播放${E(item.title)}">${r.cover ? `<img src="${E(r.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="play-button">${icon('play')}</span></button>`;
   const actions = r.deletionPending
     ? ''
-    : `<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a><a href="${E(item.previewUrl)}" class="secondary">${icon('play')} 预览成品</a>${editActions(t.id, r.index)}<a href="#task/${t.id}" class="secondary">制作详情</a>`;
+    : `<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a><button type="button" class="secondary" ${trigger}>${icon('play')} 播放视频</button>`;
 
   return `<article class="work-card ${selected ? 'is-publish-selected' : ''}" data-work-key="${E(item.key)}">
     ${topBar}
     ${artwork}
-    <h2>${E(item.title)}</h2>
+    <h2>${r.deletionPending ? E(item.title) : `<button type="button" class="work-title-trigger" ${trigger}>${E(item.title)}</button>`}</h2>
     <p>${E(item.institutionName)} · ${E(item.personName)} · ${r.deletionPending ? '删除待完成' : dateText(t.updated)}</p>
     ${badges}
     <div class="work-card-actions">${actions}${deleteProductButton(t, r)}</div>
@@ -502,7 +511,7 @@ function renderSingleWorkCard(item) {
 }
 
 function worksPublishToolbarHtml(visibleItems) {
-  const publishable = visibleItems.filter(x => x.accepted && !x.result?.deletionPending);
+  const publishable = visibleItems.filter(x => !x.result?.deletionPending);
   const allChecked = publishable.length > 0 && publishable.every(x => publishSelection.has(x.key));
   const selectedCount = publishSelection.size;
   return `<div class="works-publish-bar">
@@ -517,8 +526,7 @@ function worksPublishToolbarHtml(visibleItems) {
 const worksContentBeforePublish = worksContent;
 worksContent = function () {
   const allItems = collectWorksCatalog(workInstitution);
-  // Prune stale selection keys that no longer exist
-  const validKeys = new Set(allItems.filter(x => x.accepted).map(x => x.key));
+  const validKeys = new Set(allItems.filter(x => !x.result?.deletionPending).map(x => x.key));
   for (const k of [...publishSelection.keys()]) {
     if (!validKeys.has(k)) publishSelection.delete(k);
   }
@@ -538,14 +546,14 @@ worksContent = function () {
 
 const renderWorksBeforePublish = renderWorks;
 renderWorks = function () {
-  main.innerHTML = `${heading('成品库', '已验收的成品可直接勾选，一键发布到数字人绑定的多平台账号。', `<a class="secondary" href="#publish">${icon('send')} 发布任务</a>`)}
+  main.innerHTML = `${heading('成品库', '视频完成即自动归档入库，点击视频直接弹窗播放，支持一键发布到多平台账号。', `<a class="secondary" href="#publish">${icon('send')} 发布任务</a>`)}
     <div class="filter-tabs" role="group" aria-label="按发布状态筛选成品">
-      ${[['all', '全部成品'], ['unpublished', '待发布（已验收）'], ['publishing', '发布中'], ['published', '已发布']].map(([id, label]) =>
+      ${[['all', '全部成品'], ['unpublished', '待发布'], ['publishing', '发布中'], ['published', '已发布']].map(([id, label]) =>
         `<button type="button" data-action="works-publish-filter" data-filter="${id}" class="${workPublishFilter === id ? 'active' : ''}" aria-pressed="${workPublishFilter === id}">${label}</button>`
       ).join('')}
     </div>
     <div class="page-tools">
-      <span class="subtle">仅「已验收」成品支持发布 · 样片与待验收成品受保护</span>
+      <span class="subtle">完成即成品 · 点击卡片弹窗播放，勾选可直接发布</span>
       <select class="institution-filter" id="work-institution" aria-label="按机构筛选成品">
         <option value="">全部机构</option>
         ${(state.institutions || []).map(x => `<option value="${x.id}" ${workInstitution === x.id ? 'selected' : ''}>${E(x.name)}</option>`).join('')}
@@ -558,18 +566,18 @@ renderWorks = function () {
   };
 };
 
-// Also display publish status badges & quick publish inside accepted task detail
+// Also display publish status badges & quick publish inside completed task detail
 const taskBeforePublish = renderTask;
 renderTask = function () {
   taskBeforePublish();
   const t = state.tasks.find(x => x.id === selectedTask);
-  if (!t || t.status !== 'accepted') return;
+  if (!t || !['completed', 'partial'].includes(t.status)) return;
   const media = (t.results || []).filter(r => r.video && !r.deletionPending);
   if (!media.length) return;
   const previewCol = $('#task-preview');
   if (!previewCol || previewCol.querySelector('.task-publish-card')) return;
   const rows = media.map(r => {
-    const version = r.version || 'original';
+    const version = r.currentVersion || r.version || 'original';
     const info = productPublishInfo(t.id, r.index, version);
     const key = makeProductKey(t.id, r.index, version);
     return `<div class="task-publish-row">
@@ -577,7 +585,7 @@ renderTask = function () {
       <button type="button" class="secondary" data-action="quick-publish-one" data-publish-key="${E(key)}">${icon('send')} 发布这条</button>
     </div>`;
   }).join('');
-  previewCol.insertAdjacentHTML('beforeend', `<section class="panel task-publish-card" style="margin-top:20px"><h2 style="font-size:15px">多平台一键发布</h2><p class="subtle">本批已验收，可直接发布到数字人绑定的小红书、抖音和视频号账号。</p>${rows}</section>`);
+  previewCol.insertAdjacentHTML('beforeend', `<section class="panel task-publish-card" style="margin-top:20px"><h2 style="font-size:15px">多平台一键发布</h2><p class="subtle">本批成品已自动入库，可直接发布到数字人绑定的小红书、抖音和视频号账号。</p>${rows}</section>`);
 };
 
 // =========================================================================
@@ -585,7 +593,7 @@ renderTask = function () {
 // =========================================================================
 async function openPublishDialog(itemsToPublish, opener) {
   if (!itemsToPublish.length) {
-    notify('请先勾选至少一条已验收成品', true);
+    notify('请先勾选至少一条成品', true);
     return;
   }
   const pubSettings = getPublishState().settings || {};
@@ -594,7 +602,7 @@ async function openPublishDialog(itemsToPublish, opener) {
   d.setAttribute('aria-label', '确认发布到多平台');
   d.innerHTML = `<div class="publish-dialog-inner">
     <div class="publish-dialog-head">
-      <h2>确认发布（${itemsToPublish.length} 条已验收成品）</h2>
+      <h2>确认发布（${itemsToPublish.length} 条成品）</h2>
       <button type="button" class="text-button" data-close-publish aria-label="关闭">关闭</button>
     </div>
     <div class="publish-dialog-body"><p class="subtle">正在核验成品文案与蚁小二账号在线状态…</p></div>
@@ -802,7 +810,7 @@ function publishBatchesHtml() {
       (pub.batches || []).length ? '当前筛选下没有发布任务' : '还没有发布任务',
       (pub.batches || []).length
         ? '切换上方筛选条件查看全部发布记录。'
-        : '前往成品库勾选已验收的视频成品，点击「一键发布所选」即可开始分发。',
+        : '前往成品库勾选视频成品，点击「一键发布所选」即可开始分发。',
       `<a class="primary" href="#works">${icon('send')} 去成品库勾选发布</a>`
     );
   }
@@ -845,7 +853,7 @@ function renderPublishPage() {
 
   main.innerHTML = `${heading(
     '发布任务',
-    '跟踪每条已验收成品在小红书、抖音、视频号的上传、校验与平台确认进度。',
+    '跟踪每条成品在小红书、抖音、视频号的上传、校验与平台确认进度。',
     `<div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="secondary" data-action="publish-sync-page">${icon('retry')} 同步账号</button><a class="primary" href="#works">${icon('send')} 勾选成品发布</a></div>`
   )}
   ${!pub.settings?.apiKeyConfigured ? `<div class="inline-note" style="margin-bottom:18px">尚未配置蚁小二 API Key 与 ClientID。<a class="text-button" href="#settings">前往设置 →</a></div>` : ''}
@@ -927,7 +935,7 @@ document.addEventListener('click', async e => {
   if (action === 'select-unpublished-works') {
     publishSelection.clear();
     const visible = collectWorksCatalog(workInstitution).filter(matchesWorkPublishFilter);
-    visible.filter(x => x.accepted && !x.result?.deletionPending && (!x.pubInfo || ['unpublished', 'failed'].includes(x.pubInfo.overall)))
+    visible.filter(x => !x.result?.deletionPending && (!x.pubInfo || ['unpublished', 'failed'].includes(x.pubInfo.overall)))
       .forEach(x => publishSelection.set(x.key, x));
     if ($('#works-content')) $('#works-content').innerHTML = worksContent();
     return;
@@ -938,9 +946,9 @@ document.addEventListener('click', async e => {
   }
   if (action === 'quick-publish-one') {
     const key = btn.dataset.publishKey;
-    const item = collectWorksCatalog('').find(x => x.key === key && x.accepted);
+    const item = collectWorksCatalog('').find(x => x.key === key && !x.result?.deletionPending);
     if (!item) {
-      notify('仅已验收成品支持发起发布', true);
+      notify('该成品暂不可发布', true);
       return;
     }
     openPublishDialog([item], btn);

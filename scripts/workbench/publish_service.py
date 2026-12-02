@@ -386,11 +386,15 @@ class PublishService:
 
         if not task:
             raise ValueError("所选成品不存在。")
-        if task.get("reviewStatus") != "accepted" and task.get("status") != "accepted":
-            raise ValueError("只有已验收的成品才能发起发布，请先在制作任务中完成验收。")
         from product_archive import product_deletion
         if product_deletion(task, index):
             raise ValueError("该条成品已删除或正在删除中，无法发布。")
+        rows = self.app.queue.for_task(task_id)
+        item_ready = task.get("status") in ("completed", "partial", "accepted") or any(
+            row.get("index") == index and row.get("status") == "completed" for row in rows
+        )
+        if not item_ready:
+            raise ValueError("该条视频尚未制作完成，无法发布。")
 
         ver = version or self.read(self.app.edits.root / task_id / str(index) / "current.json", {}).get("version", "original")
         from workspace import delivery_folder
@@ -438,7 +442,7 @@ class PublishService:
 
     def prepare_publish(self, selections: list[dict[str, Any]], *, refresh_accounts: bool = False) -> dict[str, Any]:
         if not isinstance(selections, list) or not selections:
-            raise ValueError("请至少勾选一条已验收成品。")
+            raise ValueError("请至少勾选一条成品。")
         if len(selections) > 50:
             raise ValueError("单次最多勾选 50 条成品。")
         if refresh_accounts and self.api_key():

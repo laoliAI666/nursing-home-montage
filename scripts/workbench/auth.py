@@ -40,22 +40,20 @@ PERMISSION_MODULES: list[dict[str, Any]] = [
     {
         "id": "tasks",
         "label": "制作任务",
-        "description": "新建视频批次、排队控制、单条重做与成品验收",
+        "description": "新建视频批次、排队控制与任务管理（视频完成即成成品并自动清理中间数据）",
         "permissions": [
             {"code": "tasks.read", "kind": "read", "label": "查看任务与进度", "description": "查看任务列表、实时进度、队列状态与事件日志"},
-            {"code": "tasks.create", "kind": "create", "label": "新建制作与重做", "description": "提交视频制作批次、保存草稿、从成品发起单条重做"},
-            {"code": "tasks.update", "kind": "update", "label": "启停重试与补答", "description": "启动、取消、重试队列任务及回复补充问题"},
-            {"code": "tasks.accept", "kind": "action", "label": "验收成品", "description": "验收已完成任务、清理中间工程并解锁多平台发布"},
-            {"code": "tasks.delete", "kind": "delete", "label": "删除任务记录", "description": "删除任务与工程目录（已归档成品仍保留）"},
+            {"code": "tasks.create", "kind": "create", "label": "新建制作任务", "description": "提交视频制作批次、保存草稿"},
+            {"code": "tasks.update", "kind": "update", "label": "启停与重试任务", "description": "启动、取消、重试队列任务及异常恢复"},
+            {"code": "tasks.delete", "kind": "delete", "label": "删除任务记录", "description": "删除任务记录（成品仍保留在成品库）"},
         ],
     },
     {
         "id": "works",
         "label": "成品库",
-        "description": "已生成视频预览、发布包下载、封面修改与成品清理",
+        "description": "已完成视频弹窗播放、发布包下载与成品管理",
         "permissions": [
-            {"code": "works.read", "kind": "read", "label": "查看预览与下载", "description": "浏览成品库、播放成片、下载视频/封面/发布包"},
-            {"code": "works.update", "kind": "update", "label": "修改封面与版本", "description": "编辑封面文字与样式、重新渲染首帧、恢复历史版本"},
+            {"code": "works.read", "kind": "read", "label": "查看播放与下载", "description": "浏览成品库、弹窗播放成片、下载视频/封面/发布包"},
             {"code": "works.delete", "kind": "delete", "label": "永久删除成品", "description": "永久删除单条成品的视频、封面与发布包"},
         ],
     },
@@ -65,8 +63,8 @@ PERMISSION_MODULES: list[dict[str, Any]] = [
         "description": "多平台分发（小红书 / 抖音 / 视频号）队列管理与账号同步",
         "permissions": [
             {"code": "publish.read", "kind": "read", "label": "查看发布任务与状态", "description": "查看发布批次、各平台终态与成品发布状态"},
-            {"code": "publish.create_private", "kind": "create", "label": "发起发布（私密/草稿）", "description": "将已验收成品以私密可见方式提交到多平台"},
-            {"code": "publish.create_public", "kind": "action", "label": "发起发布（公开对外）", "description": "将已验收成品直接公开发布到社媒平台"},
+            {"code": "publish.create_private", "kind": "create", "label": "发起发布（私密/草稿）", "description": "将成品以私密可见方式提交到多平台"},
+            {"code": "publish.create_public", "kind": "action", "label": "发起发布（公开对外）", "description": "将成品直接公开发布到社媒平台"},
             {"code": "publish.update", "kind": "update", "label": "重试刷新与同步账号", "description": "失败项重试、手动刷新终态、同步平台授权账号"},
             {"code": "publish.delete", "kind": "delete", "label": "删除历史发布记录", "description": "清理已结束的发布批次记录"},
         ],
@@ -144,8 +142,8 @@ SUPER_ONLY_PERMISSIONS: set[str] = {c for c, m in ALL_PERMISSION_META.items() if
 
 ADMIN_DEFAULT_PERMISSIONS: set[str] = {
     "library.read", "library.create", "library.update", "library.delete",
-    "tasks.read", "tasks.create", "tasks.update", "tasks.accept", "tasks.delete",
-    "works.read", "works.update", "works.delete",
+    "tasks.read", "tasks.create", "tasks.update", "tasks.delete",
+    "works.read", "works.delete",
     "publish.read", "publish.create_private", "publish.create_public", "publish.update", "publish.delete",
     "people.read", "people.create", "people.update", "people.voice_clone", "people.delete",
     "styles.read", "styles.bind",
@@ -157,8 +155,8 @@ ADMIN_DEFAULT_PERMISSIONS: set[str] = {
 
 OPERATOR_DEFAULT_PERMISSIONS: set[str] = {
     "library.read", "library.create", "library.update",
-    "tasks.read", "tasks.create", "tasks.update", "tasks.accept",
-    "works.read", "works.update",
+    "tasks.read", "tasks.create", "tasks.update",
+    "works.read",
     "publish.read", "publish.create_private", "publish.create_public", "publish.update",
     "people.read",
     "styles.read",
@@ -439,6 +437,8 @@ class AuthService:
                     """,
                     (r["id"], r["code"], r["name"], r["description"], r["rank"], r["is_system"], now),
                 )
+            # Remove deprecated permissions (tasks.accept, works.update) from existing databases
+            conn.execute("DELETE FROM role_permissions WHERE perm_code IN ('tasks.accept', 'works.update')")
             # Ensure super_admin always has full permission catalog synced
             conn.execute("DELETE FROM role_permissions WHERE role_id = 'super_admin'")
             conn.executemany(

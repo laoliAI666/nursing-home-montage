@@ -32,3 +32,161 @@ main[data-production-unified=true] #task-current .current-step{display:none}
 .deletion-status { margin-block: 20px; }
 .deletion-status .acceptance-entry + .acceptance-entry { margin-top: 20px; }
 .deletion-status strong { display: flex; align-items: center; gap: 8px; }
+
+
+/* In-place modal video player for Works Library & Task/Institution lists */
+button.work-art {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: var(--surface-alt, #111817);
+  cursor: pointer;
+  display: block;
+  text-align: left;
+}
+button.work-title-trigger {
+  all: unset;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  display: inline;
+}
+button.work-title-trigger:hover {
+  color: var(--accent, #166a5b);
+  text-decoration: underline;
+}
+button.work-title-trigger:focus-visible,
+button.work-art:focus-visible {
+  outline: 2px solid var(--accent, #166a5b);
+  outline-offset: 2px;
+}
+
+dialog.work-player-dialog {
+  padding: 0;
+  border: 0;
+  border-radius: 18px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #172321);
+  width: min(940px, 94vw);
+  max-height: 92vh;
+  box-shadow: 0 28px 80px rgba(9, 25, 22, 0.38);
+  overflow: hidden;
+}
+dialog.work-player-dialog::backdrop {
+  background: rgba(11, 22, 20, 0.72);
+  backdrop-filter: blur(4px);
+}
+.work-player-shell {
+  display: grid;
+  grid-template-columns: minmax(280px, 410px) minmax(280px, 1fr);
+  max-height: 92vh;
+}
+.work-player-stage {
+  background: #0d1312;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  min-height: 460px;
+  max-height: 92vh;
+}
+.work-player-video {
+  width: 100%;
+  max-height: calc(92vh - 32px);
+  aspect-ratio: 9 / 16;
+  object-fit: contain;
+  border-radius: 10px;
+  background: #000;
+}
+.work-player-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  overflow-y: auto;
+  max-height: 92vh;
+}
+.work-player-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.work-player-title-wrap h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+  line-height: 1.35;
+}
+.work-player-meta {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted, #5c6c68);
+}
+.work-player-close {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #dce4e1);
+  background: var(--surface-soft, #f4f7f6);
+  color: var(--ink, #172321);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.work-player-close:hover {
+  background: var(--surface-alt, #e7efec);
+}
+.work-player-copy-box {
+  background: var(--surface-soft, #f6f8f7);
+  border: 1px solid var(--border, #e2e9e6);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 120px;
+}
+.work-player-copy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+}
+.work-player-copy-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: 13px/1.6 system-ui, -apple-system, sans-serif;
+  color: var(--ink, #1f2e2b);
+  overflow-y: auto;
+  max-height: 34vh;
+}
+.work-player-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border, #e4ebe8);
+}
+@media (max-width: 780px) {
+  .work-player-shell {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .work-player-stage {
+    min-height: 300px;
+    max-height: 54vh;
+  }
+  .work-player-video {
+    max-height: calc(54vh - 24px);
+  }
+  .work-player-sidebar {
+    max-height: none;
+    overflow: visible;
+  }
+}

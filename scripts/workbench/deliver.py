@@ -11,14 +11,19 @@ def main():
     p.add_argument('--project',type=Path,required=True);p.add_argument('task')
     args=p.parse_args();app=App(args.project,recover=False);task=app.task(args.task)
     public=app.public_task(task)
-    if public['status'] not in ('awaiting_acceptance','accepted'):
+    if public['status'] not in ('completed','partial'):
         raise ValueError('请等待制作及执行者回收完成后交付')
     products=[]
     for result in public['results']:
         if not result.get('video'):continue
         index=result['index']
-        products.append({'index':index,'title':result['title'],**{kind:str(app.edits.media(task['id'],index,kind)) for kind in ('video','cover','package')}})
-    return {'taskId':task['id'],'status':public['status'],'httpStarted':False,'products':products,'instruction':'交付这里的发布包；引擎内部编辑 HTML 不额外交付。用户验收前不清理中间资产。'}
+        ver=result.get('currentVersion','original')
+        try:
+            paths={kind:str(app.archive.media(task['id'],index,ver,kind)) for kind in ('video','cover')}
+        except ValueError:
+            paths={kind:str(app.edits.media(task['id'],index,kind)) for kind in ('video','cover','package')}
+        products.append({'index':index,'title':result['title'],**paths})
+    return {'taskId':task['id'],'status':public['status'],'httpStarted':False,'products':products,'instruction':'交付这里的成品文件；中间工程已自动清理。'}
 
 
 if __name__=='__main__':

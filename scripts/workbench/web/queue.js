@@ -173,18 +173,18 @@ function queueItemLink(row) {
   return row.kind === 'cover' ? '#video/' + row.taskId + '/' + row.index + '/cover' : '#task/' + row.taskId;
 }
 const overviewMetrics = [
-  ['working', '制作中'], ['all', '总任务'], ['queued', '排队中'], ['attention', '需处理'], ['review', '待验收']
+  ['working', '制作中'], ['all', '总任务'], ['queued', '排队中'], ['attention', '需处理'], ['completed', '已完成']
 ];
 const overviewIssueStatuses = ['failed', 'interrupted', 'needs_input', 'billing_hold', 'timed_out'];
 
 function overviewGroups() {
-  const groups = {all:state.tasks, working:[], queued:[], attention:[], review:[]};
+  const groups = {all:state.tasks, working:[], queued:[], attention:[], completed:[]};
   for (const task of state.tasks) {
     const status = task.status;
     if (['running','assigned','stopping'].includes(status)) groups.working.push(task);
     else if (status === 'queued') groups.queued.push(task);
     else if (overviewIssueStatuses.includes(status)) groups.attention.push(task);
-    else if (status === 'awaiting_acceptance' && task.results.some(result=>result.video)) groups.review.push(task);
+    else if (['completed','partial'].includes(status)) groups.completed.push(task);
   }
   return groups;
 }
@@ -236,12 +236,16 @@ function overviewResults() {
   const products = new Map();
   for (const task of state.archives || []) {
     for (const r of task.results) products.set(`${task.id}/${r.index}`,{
-      title:r.title, url:`#preview/archive/${task.id}/${r.index}/${r.version}`, time:task.updated
+      taskId:task.id, index:r.index, version:r.version||'original', title:r.title,
+      institutionName:task.institutionName||'', personName:r.personName||task.personName||'',
+      video:r.video, cover:r.cover, package:r.package, time:task.updated
     });
   }
   for (const task of state.tasks) {
     for (const r of task.results.filter(result=>result.video)) products.set(`${task.id}/${r.index}`,{
-      title:r.title, url:`#preview/${task.id}/${r.index}`, time:task.updated
+      taskId:task.id, index:r.index, version:r.currentVersion||'original', title:r.title,
+      institutionName:task.institutionName||'', personName:r.personName||task.personName||'',
+      video:r.video, cover:r.cover, package:r.package, time:task.updated
     });
   }
   return [...products.values()].sort((a,b)=>b.time-a.time).slice(0,2);
@@ -262,14 +266,10 @@ function overviewNext(queue, head, groups, hasAlerts) {
       <a class="secondary" href="${next?queueItemLink(next):`#task/${nextTask.id}`}">查看进度</a>
     </div>${head?.id===next?.id?connectionHelp(next):''}</section>`;
   }
-  if (groups.review.length) {
-    return `<section class="overview-status"><h3>待验收成品</h3>${groups.review.slice(0,2).map(task=>
-      `<div class="overview-status-row"><strong>${E(task.title)}</strong><a class="secondary" href="#task/${task.id}">查看验收</a></div>`).join('')}</section>`;
-  }
   if (hasAlerts) return '';
   const recent = overviewResults();
   return `<section class="overview-status"><h3>当前没有待处理任务</h3>${recent.length?
-    `<div class="overview-recent"><span>最近完成</span>${recent.map(r=>`<a class="text-button" href="${E(r.url)}">${E(r.title)} ${icon('arrow-right')}</a>`).join('')}</div>`:''}</section>`;
+    `<div class="overview-recent"><span>最近完成</span>${recent.map(r=>`<button type="button" class="text-button" ${workPlayerTriggerAttrs(r)}>${E(r.title)} ${icon('play')}</button>`).join('')}</div>`:''}</section>`;
 }
 
 function projectOverview() {
@@ -382,8 +382,9 @@ function batchPlanningHtml(t){
 function batchItems(t) {
   return `<section class="batch-items panel" aria-label="本批视频">${batchPlanningHtml(t)}${t.targetDurationSeconds ? `<p class="form-help">每条目标 ${E(t.targetDurationSeconds)} 秒。 ${durationHelp(t.targetDurationSeconds)}</p>` : ''}<div class="section-heading"><h2>本批视频</h2><span>${t.completedCount||0}/${t.count} 条已完成</span></div>${t.queueItems.map(x=>{
     const r=t.results.find(r=>r.index===x.index&&r.video);
-    return `<div class="batch-item ${x.status==='running'?'is-active':''}"><span class="queue-number" aria-label="本批第 ${x.index+1} 条">${x.index+1}</span><strong class="queue-item-title">${queueItemTitle(x)}</strong><div class="batch-item-tools">${badge(queueStatusLabel(x),statusClass(x.status))}<div class="queue-actions">${r?`<a class="secondary" href="#preview/${t.id}/${x.index}">查看成品</a>${editActions(t.id,x.index)}${!x.settled?queueButton(x,{inspect:false}):''}`:queueButton(x,{inspect:false})}</div></div><p class="queue-item-description">${E(queueDisplayMessage(x))}</p></div>`;
-  }).join('')}${batchCoverOperations(t)}</section>`;
+    const playBtn=r?`<button type="button" class="secondary" ${workPlayerTriggerAttrs({taskId:t.id,index:x.index,version:r.currentVersion||'original',title:r.title,institutionName:t.institutionName||'',personName:r.personName||x.personName||t.personName||'',video:r.video,cover:r.cover,package:r.package})}>${icon('play')} 播放成品</button>`:'';
+    return `<div class="batch-item ${x.status==='running'?'is-active':''}"><span class="queue-number" aria-label="本批第 ${x.index+1} 条">${x.index+1}</span><strong class="queue-item-title">${queueItemTitle(x)}</strong><div class="batch-item-tools">${badge(queueStatusLabel(x),statusClass(x.status))}<div class="queue-actions">${r?`${playBtn}${!x.settled?queueButton(x,{inspect:false}):''}`:queueButton(x,{inspect:false})}</div></div><p class="queue-item-description">${E(queueDisplayMessage(x))}</p></div>`;
+  }).join('')}</section>`;
 }
 // Display batch order rather than historical global job IDs; retain the stored audit event.
 const eventLogBeforeQueue = eventLog;

@@ -412,12 +412,7 @@ class Pipeline:
             self.write(journal_path,journal)
             if time.monotonic()>=deadline: return {'state':'checkpoint','step':step,'job':str(job)}
         self.app.verify_job(job)
-        if self.app.task(row['taskId']).get('workspace'):
-            try:
-                self.prune_checks(job)
-            except OSError as exc:
-                self.app.event(row['taskId'], '成品已保存，检查缓存暂未精简：'+self.app.redact(str(exc)), 'warning')
-        self.app.queue.report(ident,lease,5,'completed','视频已核验，交付产物已保存，等待用户验收')
+        self.app.queue.report(ident,lease,5,'completed','视频已核验完成，成品已自动入库')
         return {'state':'completed','job':str(job)}
 
     def calibrate_person_pace(self, job):

@@ -549,7 +549,6 @@ class WorkbenchStore:
     ) -> list[str]:
         keys: list[str] = []
         tid = pub_t["id"]
-        accepted = 1 if pub_t.get("status") == "accepted" else 0
         specs = raw_t.get("videoSpecs") or raw_t.get("videoPeople") or []
         for r in pub_t.get("results") or []:
             if not (r.get("video") or r.get("deletionPending")):
@@ -571,7 +570,7 @@ class WorkbenchStore:
                     accepted, deletion_pending, publish_overall, publish_json,
                     cover_url, video_url, package_url, preview_url, label,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'task', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'task', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pk,
@@ -583,7 +582,6 @@ class WorkbenchStore:
                     str(pub_t.get("institutionName") or "未关联机构"),
                     pid,
                     pname,
-                    accepted,
                     1 if r.get("deletionPending") else 0,
                     overall,
                     json.dumps(pstat or {}, ensure_ascii=False),
@@ -591,7 +589,7 @@ class WorkbenchStore:
                     str(r.get("video") or ""),
                     str(r.get("package") or ""),
                     f"#preview/{tid}/{idx}",
-                    "已验收" if accepted else "待验收",
+                    "成品",
                     float(pub_t.get("created") or 0),
                     float(pub_t.get("updated") or 0),
                 ),
@@ -933,7 +931,7 @@ class WorkbenchStore:
         params: list[Any] = []
 
         if publish_status == "unpublished":
-            clauses.append("accepted = 1 AND publish_overall IN ('unpublished','failed')")
+            clauses.append("publish_overall IN ('unpublished','failed')")
         elif publish_status == "publishing":
             clauses.append("publish_overall = 'publishing'")
         elif publish_status == "published":
@@ -1010,8 +1008,8 @@ class WorkbenchStore:
         summary_row = conn.execute(
             """
             SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN accepted = 1 THEN 1 ELSE 0 END) AS accepted_cnt,
-                   SUM(CASE WHEN accepted = 1 AND publish_overall IN ('unpublished','failed') THEN 1 ELSE 0 END) AS unpub_cnt,
+                   COUNT(*) AS accepted_cnt,
+                   SUM(CASE WHEN publish_overall IN ('unpublished','failed') THEN 1 ELSE 0 END) AS unpub_cnt,
                    SUM(CASE WHEN publish_overall = 'publishing' THEN 1 ELSE 0 END) AS pubing_cnt,
                    SUM(CASE WHEN publish_overall IN ('published','partial') THEN 1 ELSE 0 END) AS pubed_cnt
             FROM products
@@ -1155,7 +1153,7 @@ class WorkbenchStore:
         conn = self._conn()
         active_tasks = int(
             conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('completed','partial','accepted','cancelled','timed_out')"
+                "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('completed','partial','accepted','awaiting_acceptance','cancelled','timed_out')"
             ).fetchone()[0]
         )
         total_tasks = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
