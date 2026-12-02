@@ -50,7 +50,7 @@ function profileSection(x) {return `<div class="profile-layout"><form class="pan
 function bindProfile(x) {const f=$('#institution-profile');f.onsubmit=async e=>{e.preventDefault();await busy(f.querySelector('button[type=submit]'),async()=>{try{const result=await api('/api/library/'+x.id,Object.fromEntries(new FormData(f)));institutionCache.set(x.id,result);await refresh(false);paintInstitution(result,'profile');notify('机构资料已保存，新任务将使用这次更新');}catch(err){$('#profile-error').textContent=err.message;}});};}
 function historySection(x) {return `<section class="panel history-panel"><h2>资料更新记录</h2><p class="subtle">保留每次资料变化，制作任务记录它使用的版本。</p><ol class="history-list">${[...x.history].reverse().map(h=>`<li><span class="history-dot"></span><div><strong>${E(h.message)}</strong><p>资料第 ${h.revision} 版 · ${dateText(h.time)}</p></div></li>`).join('')}</ol></section>`;}
 function referenceCard(x) {
-  const trigger = workPlayerTriggerAttrs({
+  const meta = {
     taskId: 'reference',
     index: 0,
     version: 'original',
@@ -60,13 +60,15 @@ function referenceCard(x) {
     video: '/media/reference/video',
     cover: state.reference.cover,
     package: '',
-  });
-  return `<article class="work-card"><button type="button" class="work-art" ${trigger} aria-label="播放${E(x.name)}已认可样片"><img src="${E(state.reference.cover)}" alt="已认可样片的实际画面" loading="lazy"><span class="play-button">${icon('play')}</span></button><div class="work-card-heading"><h2><button type="button" class="work-title-trigger" ${trigger}>已认可的项目样片</button></h2>${badge('历史交付','neutral')}</div><p>${E(x.name)} · ${state.reference.duration||''} 秒</p><div class="work-card-actions"><a href="/media/reference/video?download=1" class="primary" download>${icon('download')} 下载视频</a><button type="button" class="secondary" ${trigger}>${icon('play')} 播放样片</button></div></article>`;
+  };
+  const inlineTrigger = workPlayerTriggerAttrs(meta, 'play-work-inline');
+  const modalTrigger = workPlayerTriggerAttrs(meta, 'play-work');
+  return `<article class="work-card"><div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(x.name)}已认可样片"><img src="${E(state.reference.cover)}" alt="已认可样片的实际画面" loading="lazy"><span class="play-button">${icon('play')}</span></button></div><div class="work-card-heading"><h2><button type="button" class="work-title-trigger" ${modalTrigger}>已认可的项目样片</button></h2>${badge('历史交付','neutral')}</div><p>${E(x.name)} · ${state.reference.duration||''} 秒</p><div class="work-card-actions">${editActions('reference',0)}<a href="/media/reference/video?download=1" class="primary" download>${icon('download')} 下载视频</a></div></article>`;
 }
 function productCardVisible(result) {return Boolean(result.video || result.deletionPending);}
 function completedCards(tasks) {
   return tasks.flatMap(t=>t.results.filter(productCardVisible).map(r=>{
-    const trigger = workPlayerTriggerAttrs({
+    const meta = {
       taskId: t.id,
       index: r.index,
       version: r.currentVersion || 'original',
@@ -76,10 +78,12 @@ function completedCards(tasks) {
       video: r.video,
       cover: r.cover,
       package: r.package,
-    });
-    const artwork = r.deletionPending ? `<div class="work-art">${icon('video')}</div>` : `<button type="button" class="work-art" ${trigger} aria-label="播放${E(r.title)}">${r.cover?`<img src="${E(r.cover)}" alt="${E(r.title)}封面" loading="lazy">`:icon('video')}<span class="play-button">${icon('play')}</span></button>`;
-    const actions = r.deletionPending ? '' : `<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a><button type="button" class="secondary" ${trigger}>${icon('play')} 播放视频</button>`;
-    return `<article class="work-card">${artwork}<h2>${r.deletionPending ? E(r.title) : `<button type="button" class="work-title-trigger" ${trigger}>${E(r.title)}</button>`}</h2><p>${E(t.institutionName||'未关联机构')} · ${E(r.personName||t.personName)} · ${r.deletionPending?'删除待完成':dateText(t.updated)}</p><div class="work-card-actions">${actions}${deleteProductButton(t,r)}</div></article>`;
+    };
+    const inlineTrigger = workPlayerTriggerAttrs(meta, 'play-work-inline');
+    const modalTrigger = workPlayerTriggerAttrs(meta, 'play-work');
+    const artwork = r.deletionPending ? `<div class="work-art">${icon('video')}</div>` : `<div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(r.title)}">${r.cover?`<img src="${E(r.cover)}" alt="${E(r.title)}封面" loading="lazy">`:icon('video')}<span class="play-button">${icon('play')}</span></button></div>`;
+    const actions = r.deletionPending ? '' : `${editActions(t.id,r.index)}<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a>`;
+    return `<article class="work-card">${artwork}<h2>${r.deletionPending ? E(r.title) : `<button type="button" class="work-title-trigger" ${modalTrigger}>${E(r.title)}</button>`}</h2><p>${E(t.institutionName||'未关联机构')} · ${E(r.personName||t.personName)} · ${r.deletionPending?'删除待完成':dateText(t.updated)}</p><div class="work-card-actions">${actions}${deleteProductButton(t,r)}</div></article>`;
   })).join('');
 }
 function institutionResults(x) {const complete=x.tasks.filter(t=>!(state.archives||[]).some(a=>a.id===t.id)&&t.results.some(productCardVisible)),archives=archivedCards(x.id);return `<div class="section-heading results-heading"><div><h2>这家机构的成品</h2><p class="subtle">每次新交付，都会自动归到这里。</p></div><a href="#create/${x.id}" class="primary">${icon('plus')} 再制作一条</a></div>${complete.length||x.reference||archives?`<div class="works-grid">${completedCards(complete)}${x.reference?referenceCard(x):''}${archives}</div>`:emptyState('这家机构的第一条成片，等待开始。','创建制作任务后，可以在任务管理查看进度；完成的作品会自动显示在这里。',`<a href="#create/${x.id}" class="primary">开始制作 ${icon('arrow-right')}</a>`)}${x.tasks.some(t=>!['completed','awaiting_acceptance','accepted'].includes(t.status))?`<div class="section-heading"><h2>尚未完成的制作</h2><a class="text-button" href="#tasks/${x.id}">管理任务 ${icon('arrow-right')}</a></div>${taskRows(x.tasks.filter(t=>!['completed','awaiting_acceptance','accepted'].includes(t.status)))}`:''}`;}

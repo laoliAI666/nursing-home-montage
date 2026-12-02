@@ -58,7 +58,11 @@ class ProductArchive:
                     row['duration'] = p['duration']
                 if p.get('reviewNotices'):
                     row['reviewNotices'] = p['reviewNotices']
-                row.update({kind:f"/media/archive/{item['id']}/{p['index']}/{p['version']}/{kind}" for kind in ('video','cover','package')})
+                bust = int(p.get('coverUpdatedAt') or item.get('updated') or 0)
+                q = f"?v={bust}" if bust else ""
+                row['video'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/video{q}"
+                row['cover'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/cover{q}"
+                row['package'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/package"
                 versions.append(row)
             for index in sorted({p['index'] for p in versions}):
                 options=[p for p in versions if p['index']==index]
@@ -198,6 +202,23 @@ class ProductArchive:
                     if fp.is_symlink() or not fp.is_file() or sha(fp) != digest_val:
                         raise ValueError(f'成品归档校验失败（{name}），暂保留中间工程')
 
+                # Preserve lightweight cover-input.json (~1-3 MB) so cover editing still works after purging 工程/
+                cover_input_dst = self.root / ident / str(index) / 'cover-input.json'
+                cover_input_data = self.read(job / 'cover-input.json')
+                if not cover_input_data and (job / 'cover-editor.html').is_file():
+                    html_text = (job / 'cover-editor.html').read_text(encoding='utf-8')
+                    m = re.search(r'<script\b[^>]*id=[\"\']cover-data[\"\'][^>]*>(.*?)</script>', html_text, re.S)
+                    if m:
+                        try:
+                            import json as _json
+                            cover_input_data = _json.loads(m.group(1))
+                        except ValueError:
+                            cover_input_data = None
+                if isinstance(cover_input_data, dict):
+                    self.write(cover_input_dst, cover_input_data)
+                if publication:
+                    self.write(self.root / ident / str(index) / 'publication.json', publication)
+
                 vp = task.get('videoSpecs') or task.get('videoPeople') or []
                 p_info = vp[index] if 0 <= index < len(vp) and isinstance(vp[index], dict) else {}
                 p_id = p_info.get('person') or task.get('person') or ''
@@ -211,6 +232,7 @@ class ProductArchive:
                     'personName': p_name,
                     'duration': verify_doc.get('duration'),
                     'reviewNotices': notices,
+                    'hasCoverInput': cover_input_dst.is_file(),
                     'sha256': hashes,
                     'finalizedAt': time.time(),
                 }
@@ -322,6 +344,90 @@ class ProductArchive:
                     self.app.store.sync_task(ident)
             return {'cleaned': True, 'releasedBytes': released}
 
+    def update_cover_in_place(self, ident: str, index: int, new_video: Path, new_cover: Path, new_cover_input: dict | None = None, new_plan: dict | None = None) -> dict:
+        """Atomically overwrite a finished product's final.mp4 & cover.png in-place (no multi-version bloat)."""
+        from workspace import delivery_folder, owned_batch, video_job
+        index = int(index)
+        now_ts = time.time()
+        with self.app.transaction():
+            manifest_path = self.root / ident / 'manifest.json'
+            manifest = self.read(manifest_path, {}) or {}
+            task = self.read(self.app.task_path(ident), {}) or {}
+
+            def _replace_file(src: Path, dst: Path):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_name(f'.{dst.name}.{uuid.uuid4().hex[:8]}.tmp')
+                try:
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, dst)
+                finally:
+                    tmp.unlink(missing_ok=True)
+
+            products = manifest.get('products') or []
+            prod = next((p for p in products if int(p.get('index', -1)) == index), None)
+            if prod is not None:
+                ver = prod.get('version') or 'original'
+                target = None
+                if manifest.get('workspace'):
+                    owned_batch(self.app, manifest)
+                    target = delivery_folder(manifest, index, ver)
+                if target is None or not target.is_dir():
+                    target = self.root / ident / str(index) / ver
+                _replace_file(new_video, target / 'final.mp4')
+                _replace_file(new_cover, target / 'cover.png')
+                if not manifest.get('workspace'):
+                    plan_for_pkg = new_plan or {'publication': self.read(self.root / ident / str(index) / 'publication.json', {})}
+                    self.app.edits.package(target, target / 'final.mp4', target / 'cover.png', plan_for_pkg, target / '发布包.zip')
+                if isinstance(new_cover_input, dict):
+                    self.write(self.root / ident / str(index) / 'cover-input.json', new_cover_input)
+                hashes = dict(prod.get('sha256') or {})
+                hashes['final.mp4'] = sha(target / 'final.mp4')
+                hashes['cover.png'] = sha(target / 'cover.png')
+                if (target / '发布包.zip').is_file():
+                    hashes['发布包.zip'] = sha(target / '发布包.zip')
+                prod['sha256'] = hashes
+                prod['coverUpdatedAt'] = now_ts
+                prod['hasCoverInput'] = (self.root / ident / str(index) / 'cover-input.json').is_file()
+                manifest['updated'] = now_ts
+                self.write(manifest_path, manifest)
+            elif task:
+                job = video_job(task, index)
+                df = delivery_folder(task, index, 'original')
+                if df is not None and df.is_dir():
+                    _replace_file(new_video, df / 'final.mp4')
+                    _replace_file(new_cover, df / 'cover.png')
+                if job.is_dir():
+                    _replace_file(new_video, job / 'final.mp4')
+                    _replace_file(new_cover, job / 'cover.png')
+                    if isinstance(new_cover_input, dict):
+                        self.write(job / 'cover-input.json', new_cover_input)
+                    vpath = job / 'verification.json'
+                    if vpath.is_file():
+                        vdoc = self.read(vpath, {}) or {}
+                        vdoc['sha256'] = sha(job / 'final.mp4')
+                        self.write(vpath, vdoc)
+                    spath = job / 'state.json'
+                    if spath.is_file():
+                        sdoc = self.read(spath, {}) or {}
+                        sdoc['sha256'] = sha(job / 'final.mp4')
+                        self.write(spath, sdoc)
+                    dpath = job / 'delivery.json'
+                    if dpath.is_file():
+                        ddoc = self.read(dpath, {}) or {}
+                        ddoc['videoSha256'] = sha(job / 'final.mp4')
+                        self.write(dpath, ddoc)
+                if isinstance(new_cover_input, dict):
+                    self.write(self.root / ident / str(index) / 'cover-input.json', new_cover_input)
+                self.app.update(ident, updated=now_ts)
+            else:
+                raise ValueError('成品不存在，无法更新封面')
+
+            if hasattr(self.app, 'store'):
+                self.app.store.sync_archive(ident)
+                if task:
+                    self.app.store.sync_task(ident)
+        return {'updatedAt': now_ts}
+
     def product_detail(self, ident: str, index: int, version: str | None = None) -> dict:
         """Read-only metadata + copy text for modal video playback (supports archive, legacy task, and reference)."""
         index = int(index)
@@ -373,6 +479,8 @@ class ProductArchive:
                 pub_info = pub_map.get(f'{ident}:{index}:{ver}') or next(
                     (v for k, v in pub_map.items() if k.startswith(f'{ident}:{index}:')), None
                 )
+            bust = int(prod.get('coverUpdatedAt') or manifest.get('updated') or 0)
+            q = f'?v={bust}' if bust else ''
             return {
                 'key': f'{ident}:{index}:{ver}',
                 'taskId': ident,
@@ -385,8 +493,8 @@ class ProductArchive:
                 'personId': prod.get('personId') or '',
                 'personName': prod.get('personName') or manifest.get('personName') or task.get('personName') or '',
                 'duration': prod.get('duration'),
-                'video': f'/media/archive/{ident}/{index}/{ver}/video',
-                'cover': f'/media/archive/{ident}/{index}/{ver}/cover',
+                'video': f'/media/archive/{ident}/{index}/{ver}/video{q}',
+                'cover': f'/media/archive/{ident}/{index}/{ver}/cover{q}',
                 'package': f'/media/archive/{ident}/{index}/{ver}/package',
                 'copyText': copy_text,
                 'reviewNotices': prod.get('reviewNotices') or [],
@@ -665,6 +773,20 @@ class ProductArchive:
                 target=self.root/ident/str(index)/version
                 hashes={name:self.copy_product(source,target/name) for name,source in [('final.mp4',job/'final.mp4'),('cover.png',job/'cover.png'),('发布包.zip',package)]}
                 (target/'发布文案.txt').write_text(publication_text(publication),encoding='utf-8')
+            # Keep lightweight cover-input.json if available so cover editing stays usable
+            cover_dst = self.root / ident / str(index) / 'cover-input.json'
+            if not cover_dst.is_file():
+                c_data = self.read(job / 'cover-input.json')
+                if not c_data and (job / 'cover-editor.html').is_file():
+                    m = re.search(r'<script\b[^>]*id=[\"\']cover-data[\"\'][^>]*>(.*?)</script>', (job / 'cover-editor.html').read_text(encoding='utf-8'), re.S)
+                    if m:
+                        try:
+                            import json as _json
+                            c_data = _json.loads(m.group(1))
+                        except ValueError:
+                            c_data = None
+                if isinstance(c_data, dict):
+                    self.write(cover_dst, c_data)
             vp = task.get('videoSpecs') or task.get('videoPeople') or []
             p_info = vp[index] if 0 <= index < len(vp) and isinstance(vp[index], dict) else {}
             p_id = p_info.get('person') or task.get('person') or ''

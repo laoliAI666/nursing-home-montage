@@ -49,17 +49,49 @@ class VideoEdits:
             task.update(institutionId=institution.get('id'), institutionName=institution.get('name', plan.get('institution', {}).get('name', '')))
         else:
             from product_archive import product_deletion
-            task = self.app.task(ident)
-            if product_deletion(task, index):
+            manifest = self.read(self.app.archive.root / ident / 'manifest.json', {}) or {}
+            task = self.read(self.app.task_path(ident), {}) or {}
+            prod = next((p for p in (manifest.get('products') or []) if int(p.get('index', -1)) == index), None)
+            if task and product_deletion(task, index):
                 raise ValueError('这条成品已删除或正在清理')
-            ready=task['status']=='completed' or any(x['index']==index and x['status']=='completed' for x in self.app.queue.for_task(ident))
-            if not ready or not 0 <= index < task['count']:
-                raise ValueError('请在视频制作完成后编辑')
-            from workspace import video_job
-            job = video_job(task,index)
-            video = job / 'final.mp4'
-            if task.get('videoSpecs'):
-                spec=task['videoSpecs'][index];task={**task,'person':spec['person'],'personName':spec['personName']}
+            if prod is not None:
+                ver = prod.get('version') or 'original'
+                from workspace import delivery_folder, video_job
+                df = delivery_folder(manifest, index, ver) if manifest.get('workspace') else None
+                arch_dir = self.app.archive.root / ident / str(index)
+                job = df if (df is not None and (df / 'final.mp4').is_file()) else (arch_dir / ver)
+                video = job / 'final.mp4'
+                merged_task = {
+                    'id': ident,
+                    'title': prod.get('title') or manifest.get('title') or task.get('title') or '成品视频',
+                    'institutionId': manifest.get('institutionId') or task.get('institutionId') or '',
+                    'institutionName': manifest.get('institutionName') or task.get('institutionName') or '',
+                    'person': prod.get('personId') or task.get('person') or '',
+                    'personName': prod.get('personName') or manifest.get('personName') or task.get('personName') or '',
+                    'created': manifest.get('created') or task.get('created') or 0,
+                    'updated': prod.get('coverUpdatedAt') or manifest.get('updated') or task.get('updated') or 0,
+                    'count': task.get('count', index + 1),
+                    'status': 'completed',
+                }
+                if manifest.get('workspace'):
+                    merged_task['workspace'] = manifest['workspace']
+                    merged_task['job'] = manifest.get('job') or task.get('job') or ''
+                task = merged_task
+            else:
+                if not task:
+                    raise ValueError('成品不存在')
+                ready = task['status'] in ('completed', 'partial', 'accepted') or any(
+                    x['index'] == index and x['status'] == 'completed' for x in self.app.queue.for_task(ident)
+                )
+                if not ready or not 0 <= index < task['count']:
+                    raise ValueError('请在视频制作完成后编辑封面')
+                from workspace import delivery_folder, video_job
+                job = video_job(task, index)
+                df = delivery_folder(task, index, 'original')
+                video = (df / 'final.mp4') if (df is not None and (df / 'final.mp4').is_file()) else (job / 'final.mp4')
+                if task.get('videoSpecs') and index < len(task['videoSpecs']):
+                    spec = task['videoSpecs'][index]
+                    task = {**task, 'person': spec['person'], 'personName': spec['personName']}
         if not video.is_file():
             raise ValueError('原视频不存在')
         folder = self.root / ident / str(index)
@@ -124,25 +156,47 @@ class VideoEdits:
 
     def detail(self, ident, index):
         task, job, video, folder, edition = self.current(ident, index)
-        plan = self.read(Path(edition['job']) / 'plan.json', {})
-        original = {'id':'original', 'label':'原始交付', 'created':task.get('created',0)}
-        versions = [self.read(p) for p in (folder / 'versions').glob('*/edition.json')]
-        history = [original]+[{k:r[k] for k in ('id','label','created')} for r in sorted(versions,key=lambda r:r['created']) if r.get('status')=='completed']
-        return {'taskId':ident, 'index':int(index), 'title':plan.get('publication', {}).get('title') or task['title'], 'institutionName':task.get('institutionName',''), 'personName':task.get('personName',''), 'currentVersion':edition['id'], 'versions':history, 'narration':'\n'.join(s.get('text','') for s in plan.get('sentences',[])), 'publication':plan.get('publication',{}), 'cover':plan.get('cover',{}), 'requirements':task.get('requirements',''), 'videoPreference':task.get('videoPreferences',[''])[int(index)] if task.get('videoPreferences') else '', 'draft':self.read(folder / 'draft.json',{}), 'operation':self.read(folder / 'operation.json',{}), 'revisionTasks':[self.app.public_task(t) for t in self.app.tasks() if t.get('revisionOf')=={'taskId':ident,'index':int(index)}]}
+        plan = self.read(Path(edition['job']) / 'plan.json', {}) or {}
+        pub = plan.get('publication') or self.read(self.app.archive.root / ident / str(index) / 'publication.json', {}) or {}
+        return {
+            'taskId': ident,
+            'index': int(index),
+            'title': pub.get('title') or task['title'],
+            'institutionId': task.get('institutionId', ''),
+            'institutionName': task.get('institutionName', ''),
+            'personName': task.get('personName', ''),
+            'currentVersion': edition['id'],
+            'updated': task.get('updated') or task.get('created') or 0,
+            'operation': self.read(folder / 'operation.json', {}),
+        }
 
     def cover_payload(self, ident, index):
-        task, job, video, folder, edition = self.current(ident,index)
+        task, job, video, folder, edition = self.current(ident, index)
         root = Path(edition['job'])
-        payload = self.read(root / 'cover-input.json')
+        arch_cover_input = self.app.archive.root / ident / str(index) / 'cover-input.json'
+        payload = self.read(arch_cover_input) or self.read(root / 'cover-input.json')
         if not payload:
-            html = (job / 'cover-editor.html').read_text(encoding='utf-8') if (job / 'cover-editor.html').is_file() else ''
-            match = re.search(r'<script\b[^>]*id=[\"\']cover-data[\"\'][^>]*>(.*?)</script>', html, re.S)
-            if not match:
-                raise ValueError('这个旧工程缺少封面编辑数据，请先用“单条重做”生成新版本。')
-            payload = json.loads(match[1])
+            # Also check original 工程/ directory for legacy uncleaned tasks
+            from workspace import video_job
+            legacy_job = video_job(task, int(index)) if ident != 'reference' and task.get('job') else job
+            for candidate in (legacy_job / 'cover-input.json', job / 'cover-input.json'):
+                if candidate.is_file():
+                    payload = self.read(candidate)
+                    if payload:
+                        break
+            if not payload:
+                for html_candidate in (legacy_job / 'cover-editor.html', job / 'cover-editor.html'):
+                    if html_candidate.is_file():
+                        html = html_candidate.read_text(encoding='utf-8')
+                        match = re.search(r'<script\b[^>]*id=[\"\']cover-data[\"\'][^>]*>(.*?)</script>', html, re.S)
+                        if match:
+                            payload = json.loads(match[1])
+                            break
+            if not payload:
+                raise ValueError('这个旧成品缺少封面编辑数据，无法修改封面。')
         payload = copy.deepcopy(payload)
         # Assets and identity remain server-owned; browsers select only same-institution photos.
-        payload.pop('provided_cover',None)
+        payload.pop('provided_cover', None)
         plan_tpl = self.read(root / 'plan.json', {}).get('settings', {}).get('cover', {}).get('template')
         cover_tpl = self.read(job / 'cover.json', {}).get('template')
         tid = payload.get('template') or plan_tpl or cover_tpl or self.app.styles.DEFAULT_COVER_ID
@@ -153,22 +207,20 @@ class VideoEdits:
             payload['styleSpec'] = entry['coverSpec']
         elif tid == self.app.styles.DEFAULT_COVER_ID:
             payload.pop('styleSpec', None)
-        return {'payload':payload,'baseVersion':edition['id'],'draft':self.read(folder/'cover-draft.json',{})}
+        return {'payload': payload, 'baseVersion': edition['id'], 'draft': self.read(folder / 'cover-draft.json', {})}
 
-    def save_draft(self, ident,index, values, cover=False):
+    def save_draft(self, ident, index, values, cover=False):
         with self.app.transaction():
-            self.app.acceptance.ensure_editable(ident)
-            return self._save_draft(ident,index,values,cover)
+            return self._save_draft(ident, index, values, cover)
 
-    def _save_draft(self, ident,index, values, cover=False):
-        self.app.acceptance.ensure_editable(ident)
-        _,_,_,folder,_ = self.current(ident,index)
-        allowed = ('title','highlights','labels','photos','template','baseVersion') if cover else ('narration','requirements','publicationTitle','publicationDescription')
-        clean = {k:values[k] for k in allowed if k in values}
-        if len(json.dumps(clean,ensure_ascii=False)) > 100000:
+    def _save_draft(self, ident, index, values, cover=False):
+        _, _, _, folder, _ = self.current(ident, index)
+        allowed = ('title', 'highlights', 'labels', 'photos', 'template', 'baseVersion') if cover else ('narration', 'requirements', 'publicationTitle', 'publicationDescription')
+        clean = {k: values[k] for k in allowed if k in values}
+        if len(json.dumps(clean, ensure_ascii=False)) > 100000:
             raise ValueError('草稿过长')
-        self.write(folder/('cover-draft.json' if cover else 'draft.json'),clean)
-        return {'saved':True}
+        self.write(folder / ('cover-draft.json' if cover else 'draft.json'), clean)
+        return {'saved': True}
 
     def checked(self, args, timeout=600):
         result = self.run(args,capture_output=True,timeout=timeout)
@@ -194,7 +246,6 @@ class VideoEdits:
 
     def export(self,ident,index,values):
         with self.app.transaction():
-            self.app.acceptance.ensure_editable(ident)
             return self._export(ident,index,values)
 
     def _export(self,ident,index,values):
@@ -206,9 +257,8 @@ class VideoEdits:
 
     def apply(self,ident,index,values):
         with self.app.transaction():
-            self.app.acceptance.ensure_editable(ident)
             task,job,video,folder,edition = self.current(ident,index)
-            if values.get('baseVersion') != edition['id']:
+            if values.get('baseVersion') and values.get('baseVersion') != edition['id']:
                 raise ValueError('这个视频已有新版本，请重新打开封面编辑后确认。')
             if self.read(folder/'operation.json',{}).get('status') in ('queued','running','stopping'):
                 raise ValueError('正在更新这个视频，请等待完成。')
@@ -251,7 +301,11 @@ class VideoEdits:
             key=uuid.uuid4().hex[:12];out=folder/'versions'/key;out.mkdir(parents=True)
             (out/'cover.png').write_bytes(data)
             self.write(out/'cover-input.json',payload)
-            plan=copy.deepcopy(self.read(Path(edition['job'])/'plan.json',{}))
+            plan=copy.deepcopy(self.read(Path(edition['job'])/'plan.json',{}) or {})
+            if 'publication' not in plan:
+                pub = self.read(self.app.archive.root / ident / str(index) / 'publication.json', {})
+                if pub:
+                    plan['publication'] = pub
             plan.setdefault('cover',{})['main_title']={'text':title.replace('\n',''),'lines':title.split('\n') if '\n' in title else None,'highlights':highlights}
             plan.setdefault('settings',{}).setdefault('cover',{})['template']=template_id
             for i,text in enumerate(labels):
@@ -263,7 +317,6 @@ class VideoEdits:
             queued=self.app.queue.enqueue_cover(ident,int(index),operation,video,out)
             operation['sequence']=queued['sequence']
             self.write(folder/'operation.json',operation)
-            if ident != 'reference': self.app.update(ident, reviewStatus='pending')
             return operation
 
     def _render(self,ident,index,source,out,folder,operation):
@@ -295,28 +348,28 @@ class VideoEdits:
                 if not audio:raise ValueError('音轨一致性检查失败')
             report={'fullDecode':True,'firstFrameMeanError':first,'secondFrameMeanError':second,'audioUnchanged':audio,'frameCount':a.get('nb_frames'),'duration':a.get('duration'),'sha256':digest(final),'sourceSha256':digest(source),'operation':'cover-first-frame'}
             self.write(out/'verification.json',report)
-            from workspace import delivery_folder
-            task = self.app.task(ident) if ident != 'reference' else {}
-            output = delivery_folder(task,index,operation['id'])
-            if output is not None:
-                from publish_assets import workspace_product
-                self.write(out/'delivery.json',workspace_product(out,output,self.read(out/'plan.json')['publication'],report['sha256']))
-            else:
-                self.package(out,final,out/'cover.png',self.read(out/'plan.json'),out/'delivery/workbench/发布包.zip')
-            edition={'id':operation['id'],'created':time.time(),'status':'completed','label':'封面修改 · '+time.strftime('%m/%d %H:%M'),'job':str(out),'video':str(final),'parentVersion':operation['baseVersion']}
-            self.write(out/'edition.json',edition)
+            new_cover_input = self.read(out/'cover-input.json')
+            new_plan = self.read(out/'plan.json', {})
             with self.app.transaction():
-                if self.app.queue.item(operation['id'])['status']=='stopping':raise ValueError('已取消首帧更新，原版本保留')
-                self.write(folder/'current.json',{'version':edition['id']})
-                self.write(folder/'operation.json',dict(operation,status='completed',message='封面已应用到首帧，视频与发布包已更新。'))
+                if self.app.queue.item(operation['id'])['status']=='stopping':
+                    raise ValueError('已取消首帧更新，原版本保留')
+                if ident == 'reference':
+                    # Keep protected reference delivery untouched; save separate edition only for reference
+                    self.package(out,final,out/'cover.png',new_plan,out/'delivery/workbench/发布包.zip')
+                    edition={'id':operation['id'],'created':time.time(),'status':'completed','label':'封面修改 · '+time.strftime('%m/%d %H:%M'),'job':str(out),'video':str(final),'parentVersion':operation['baseVersion']}
+                    self.write(out/'edition.json',edition)
+                    self.write(folder/'current.json',{'version':edition['id']})
+                else:
+                    # Update the finished deliverable in place (no multi-version directory bloat)
+                    self.app.archive.update_cover_in_place(ident, int(index), final, out/'cover.png', new_cover_input, new_plan)
+                    self.write(folder/'current.json',{'version':'original'})
+                    shutil.rmtree(out, ignore_errors=True)
+                self.write(folder/'operation.json',dict(operation,status='completed',updatedAt=time.time(),message='封面已应用到视频首帧，成品与发布包已更新。'))
                 pending=self.read(folder/'cover-draft.json',{})
                 if pending==operation['submittedDraft']:
                     (folder/'cover-draft.json').unlink(missing_ok=True)
-                elif pending and pending.get('baseVersion')==operation['baseVersion']:
-                    pending['baseVersion']=edition['id']
-                    self.write(folder/'cover-draft.json',pending)
-                if ident!='reference':self.app.update(ident, reviewStatus='pending')
         except Exception as exc:
+            shutil.rmtree(out, ignore_errors=True)
             self.write(folder/'operation.json',dict(operation,status='failed',message=self.app.redact(str(exc))[:700]))
 
     def restore(self,ident,index,version):

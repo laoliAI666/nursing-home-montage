@@ -563,16 +563,11 @@ class JobQueue:
                 try:os.kill(row['localPid'],0)
                 except ProcessLookupError:
                     folder=self.app.edits.root/row['taskId']/str(row['index']);out=Path(row['output'])
-                    edition=self.read(out/'edition.json',{});verify=self.read(out/'verification.json',{})
-                    committed=self.read(folder/'current.json',{}).get('version')==row['id'] and edition.get('status')=='completed'
-                    if committed and verify.get('fullDecode') and verify.get('audioUnchanged') and (out/'final.mp4').is_file():
-                        from video_edits import digest
-                        committed=verify.get('sha256')==digest(out/'final.mp4')
-                    else:committed=False
-                    if committed:
-                        row.update(status='completed',settled=True,phase=6,message='首帧更新已核验完成，视频与发布包已保存',updated=time.time());self.save(data);self.cover_state(row,'completed',row['message'])
+                    op = self.read(folder/'operation.json', {})
+                    if op.get('id') == row['id'] and op.get('status') == 'completed':
+                        row.update(status='completed',settled=True,phase=6,message=op.get('message','首帧更新已完成'),updated=time.time());self.save(data)
                     else:
-                        row.update(status='interrupted',settled=True,message='本地首帧进程已结束但未完成交付，可重试当前序号',updated=time.time());self.save(data);self.cover_state(row,'failed',row['message'])
+                        row.update(status='interrupted',settled=True,message='本地首帧进程已结束但未完成交付，可重试',updated=time.time());self.save(data);self.cover_state(row,'failed',row['message'])
 
     def migrate(self):
         for task in sorted(self.app.tasks(),key=lambda t:t.get('submitted',t['created'])):

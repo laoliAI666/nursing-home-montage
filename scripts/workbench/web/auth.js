@@ -558,6 +558,9 @@ function applyPagePermissions() {
   }
 
   // Works permissions
+  if (!window.hasPerm('works.update')) {
+    hide('a[href^="#video/"], [data-action="edit-cover"]');
+  }
   if (!window.hasPerm('works.delete')) {
     hide('[data-action="delete-product"]');
   }
@@ -665,6 +668,7 @@ function isRouteAllowed(head) {
     task: () => window.hasPerm('tasks.read'),
     works: () => window.hasPerm('works.read'),
     preview: () => window.hasPerm('works.read'),
+    video: () => window.hasPerm('works.update'),
     publish: () => window.hasPerm('publish.read'),
     people: () => window.hasPerm('people.read'),
     styles: () => window.hasPerm('styles.read'),

@@ -51,9 +51,10 @@ PERMISSION_MODULES: list[dict[str, Any]] = [
     {
         "id": "works",
         "label": "成品库",
-        "description": "已完成视频弹窗播放、发布包下载与成品管理",
+        "description": "已完成视频播放、修改封面、发布包下载与成品管理",
         "permissions": [
-            {"code": "works.read", "kind": "read", "label": "查看播放与下载", "description": "浏览成品库、弹窗播放成片、下载视频/封面/发布包"},
+            {"code": "works.read", "kind": "read", "label": "查看播放与下载", "description": "浏览成品库、播放成片、下载视频/封面/发布包"},
+            {"code": "works.update", "kind": "update", "label": "修改封面", "description": "编辑成品封面文字、样式与同机构图片并更新视频首帧"},
             {"code": "works.delete", "kind": "delete", "label": "永久删除成品", "description": "永久删除单条成品的视频、封面与发布包"},
         ],
     },
@@ -143,7 +144,7 @@ SUPER_ONLY_PERMISSIONS: set[str] = {c for c, m in ALL_PERMISSION_META.items() if
 ADMIN_DEFAULT_PERMISSIONS: set[str] = {
     "library.read", "library.create", "library.update", "library.delete",
     "tasks.read", "tasks.create", "tasks.update", "tasks.delete",
-    "works.read", "works.delete",
+    "works.read", "works.update", "works.delete",
     "publish.read", "publish.create_private", "publish.create_public", "publish.update", "publish.delete",
     "people.read", "people.create", "people.update", "people.voice_clone", "people.delete",
     "styles.read", "styles.bind",
@@ -156,7 +157,7 @@ ADMIN_DEFAULT_PERMISSIONS: set[str] = {
 OPERATOR_DEFAULT_PERMISSIONS: set[str] = {
     "library.read", "library.create", "library.update",
     "tasks.read", "tasks.create", "tasks.update",
-    "works.read",
+    "works.read", "works.update",
     "publish.read", "publish.create_private", "publish.create_public", "publish.update",
     "people.read",
     "styles.read",
@@ -437,8 +438,15 @@ class AuthService:
                     """,
                     (r["id"], r["code"], r["name"], r["description"], r["rank"], r["is_system"], now),
                 )
-            # Remove deprecated permissions (tasks.accept, works.update) from existing databases
-            conn.execute("DELETE FROM role_permissions WHERE perm_code IN ('tasks.accept', 'works.update')")
+            # Remove deprecated permissions (tasks.accept) from existing databases
+            conn.execute("DELETE FROM role_permissions WHERE perm_code = 'tasks.accept'")
+            # Restore works.update (cover editing) once if previously stripped by v3.14.0
+            if not conn.execute("SELECT value FROM meta WHERE key = 'restore_works_update_v315'").fetchone():
+                conn.executemany(
+                    "INSERT OR IGNORE INTO role_permissions (role_id, perm_code) VALUES (?, 'works.update')",
+                    [("admin",), ("operator",)],
+                )
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('restore_works_update_v315', '1')")
             # Ensure super_admin always has full permission catalog synced
             conn.execute("DELETE FROM role_permissions WHERE role_id = 'super_admin'")
             conn.executemany(

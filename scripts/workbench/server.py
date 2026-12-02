@@ -1657,7 +1657,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, self.app.archive.product_detail(ident, int(idx), ver))
             match = re.fullmatch(r"/api/videos/(reference|[a-f0-9]{12})/(\d+)(?:/(cover|operation))?", url.path)
             if match:
-                return self.reply(410, {"error": "工作台已移除成品再次编辑功能，如需新版本请新建制作任务。", "code": "editing_removed"})
+                self.require_perm(actor, "works.read")
+                ident, index, action = match.groups()
+                if action == 'cover':
+                    return self.reply(200, self.app.edits.cover_payload(ident, int(index)))
+                if action == 'operation':
+                    _, _, _, folder = self.app.edits.resolve(ident, int(index))
+                    return self.reply(200, read(folder / 'operation.json', {}))
+                return self.reply(200, self.app.edits.detail(ident, int(index)))
             match = re.fullmatch(r"/api/library/([a-f0-9]{12})(?:/text/([a-f0-9]{12}))?", url.path)
             if match:
                 self.require_perm(actor, "library.read")
@@ -1946,10 +1953,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "music.update")
                 return self.reply(200, self.app.music.edit(match[1], v))
 
-            # Video cover edits & single revision (removed: finished products are immutable)
+            # Video cover edits (preserved); single revision & multi-version restore remain removed
             match = re.fullmatch(r'/api/videos/(reference|[a-f0-9]{12})/(\d+)/(draft|cover-draft|apply|restore|revision|export)', url.path)
             if match:
-                return self.reply(410, {"error": "工作台已移除成品再次编辑与封面修改功能，如需新版本请新建制作任务。", "code": "editing_removed"})
+                ident, index, action = match.groups()
+                index = int(index)
+                if action in ('draft', 'restore', 'revision'):
+                    return self.reply(410, {"error": "工作台已移除单条重做与版本切回功能，仅保留修改封面。", "code": "editing_removed"})
+                self.require_perm(actor, "works.update")
+                if action == 'apply':
+                    res = self.app.edits.apply(ident, index, v)
+                    self.app.auth.log_audit(actor, action="works.cover_apply", resource_type="product", resource_id=f"{ident}:{index}", summary=f"提交成品封面修改（{ident}#{index + 1}）", ip=ip)
+                    return self.reply(202, res)
+                if action == 'export':
+                    return self.reply(200, self.app.edits.export(ident, index, v))
+                return self.reply(200, self.app.edits.save_draft(ident, index, v, True))
 
             # Institution Library
             if url.path == "/api/library":
@@ -2300,6 +2318,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.file(Path(music['resource']))
         if parts[2] == 'video' and len(parts) == 6:
             query = parse_qs(urlsplit(self.path).query)
+            if parts[5] == 'export':
+                _, _, _, folder = self.app.edits.resolve(parts[3], int(parts[4]))
+                key = query.get('file', [''])[0]
+                if not re.fullmatch(r'[a-f0-9]{12}', key):
+                    raise ValueError('导出文件不存在')
+                return self.file(folder / 'exports' / (key + '.png'), download=True)
             version = query.get('version',[None])[0]
             if parts[3] != 'reference':
                 ver_key = version or 'original'
@@ -2581,6 +2605,8 @@ def serve(args):
                     app.queue.expire_head()
                     app.queue.process_inbox()
                     app.queue.reconcile()
+                    if not app.updater.is_draining():
+                        app.queue.launch_local()
                     app.archive.tick()
                     app.voice_training.tick()
                     app.publish.tick()

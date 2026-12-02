@@ -482,7 +482,7 @@ function archivedCards(institution = '') {
     .filter(t => !institution || t.institutionId === institution)
     .flatMap(t =>
       t.results.map(r => {
-        const trigger = workPlayerTriggerAttrs({
+        const meta = {
           taskId: t.id,
           index: r.index,
           version: r.version,
@@ -492,8 +492,10 @@ function archivedCards(institution = '') {
           video: r.video,
           cover: r.cover,
           package: r.package,
-        });
-        return `<article class="work-card"><button type="button" class="work-art" ${trigger} aria-label="播放${E(r.title)}"><img src="${E(r.cover)}" alt="${E(r.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button><h2><button type="button" class="work-title-trigger" ${trigger}>${E(r.title)}</button></h2><p>${E(t.institutionName || '未关联机构')} · ${E(r.personName || t.personName || '')}</p><div class="work-card-actions"><a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a><button type="button" class="secondary" ${trigger}>${icon('play')} 播放视频</button>${deleteProductButton(t, r)}</div></article>`;
+        };
+        const inlineTrigger = workPlayerTriggerAttrs(meta, 'play-work-inline');
+        const modalTrigger = workPlayerTriggerAttrs(meta, 'play-work');
+        return `<article class="work-card"><div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(r.title)}"><img src="${E(r.cover)}" alt="${E(r.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button></div><h2><button type="button" class="work-title-trigger" ${modalTrigger}>${E(r.title)}</button></h2><p>${E(t.institutionName || '未关联机构')} · ${E(r.personName || t.personName || '')}</p><div class="work-card-actions">${editActions(t.id, r.index)}<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a>${deleteProductButton(t, r)}</div></article>`;
       })
     )
     .join('');
