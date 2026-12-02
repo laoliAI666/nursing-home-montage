@@ -5,7 +5,7 @@ const pagerState = {
   tasks: { page: 1, pageSize: 20, status: 'all', institutionId: '', personId: '', q: '', data: null, seq: 0 },
   works: {
     page: 1,
-    pageSize: 24,
+    pageSize: 20,
     publishStatus: 'all',
     institutionId: '',
     personId: '',
@@ -19,7 +19,7 @@ const pagerState = {
 
 const PAGE_SIZE_OPTIONS = {
   tasks: [20, 50, 100],
-  works: [24, 48, 96],
+  works: [20, 40, 60, 100],
   publish: [15, 30, 50, 100],
 };
 
@@ -261,37 +261,60 @@ function renderPagedWorkCard(item) {
   </article>`;
 }
 
+function worksListHeaderHtml(pageItems) {
+  const publishable = (pageItems || []).filter(x => !x.deletionPending);
+  const allChecked = publishable.length > 0 && publishable.every(x => publishSelection.has(x.key));
+  return `<div class="works-list-head" role="row">
+    <div class="work-list-select"><input type="checkbox" data-works-select-all-head aria-label="全选本页可发布" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}></div>
+    <div class="work-list-col-title">标题</div>
+    <div class="work-list-col-time">时间</div>
+    <div class="work-list-col-status">发布状态</div>
+    <div class="work-list-col-platforms">发布平台</div>
+    <div class="work-list-col-actions">操作</div>
+  </div>`;
+}
+
 function renderPagedWorkRow(item) {
   const selected = publishSelection.has(item.key);
-  const canPublish = !item.deletionPending;
-  const badges = renderProductPublishBadges(item.pubInfo, true);
-  const fakeTask = { id: item.taskId };
-  const fakeProd = { index: item.index, title: item.title, deletionPending: item.deletionPending };
+  const canPublish = !item.deletionPending && (!window.hasPerm || window.hasPerm('publish.create'));
+  const canUpdate = !item.deletionPending && (!window.hasPerm || window.hasPerm('works.update'));
+  const canDelete = !window.hasPerm || window.hasPerm('works.delete');
   const modalTrigger = workPlayerTriggerAttrs(item, 'play-work');
+  const statusHtml = item.deletionPending
+    ? '<span class="publish-chip is-failed">删除待完成</span>'
+    : renderProductPublishStatusChip(item.pubInfo);
+  const platformsHtml = item.deletionPending
+    ? '<span class="work-list-empty">—</span>'
+    : renderProductPublishPlatformChips(item.pubInfo);
+  const metaText = `${item.institutionName || ''} · ${item.personName || ''}`.replace(/^\s*·\s*|\s*·\s*$/g, '');
 
-  return `<div class="work-list-row ${selected ? 'is-publish-selected' : ''}" data-work-key="${E(item.key)}">
+  return `<div class="work-list-row ${selected ? 'is-publish-selected' : ''}" role="row" data-work-key="${E(item.key)}">
     <div class="work-list-select">
-      ${canPublish ? `<input type="checkbox" data-publish-select-paged="${E(item.key)}" aria-label="勾选发布 ${E(item.title)}" ${selected ? 'checked' : ''}>` : ''}
+      ${!item.deletionPending ? `<input type="checkbox" data-publish-select-paged="${E(item.key)}" aria-label="勾选发布 ${E(item.title)}" ${selected ? 'checked' : ''}>` : ''}
     </div>
-    ${item.deletionPending
-      ? `<div class="work-list-thumb">${icon('video')}</div>`
-      : `<button type="button" class="work-list-thumb" ${modalTrigger} aria-label="播放${E(item.title)}">${item.cover ? `<img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="work-list-play">${icon('play')}</span></button>`}
-    <div class="work-list-main">
-      <div class="work-list-title-row">
-        <h3>${item.deletionPending ? E(item.title) : `<button type="button" class="work-title-trigger" ${modalTrigger}>${E(item.title)}</button>`}</h3>
-        ${badges}
+    <div class="work-list-title-cell">
+      ${item.deletionPending
+        ? `<div class="work-list-thumb">${icon('video')}</div>`
+        : `<button type="button" class="work-list-thumb" ${modalTrigger} aria-label="播放${E(item.title)}">${item.cover ? `<img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="work-list-play">${icon('play')}</span></button>`}
+      <div class="work-list-title-text">
+        <h3 title="${E(item.title)}">${item.deletionPending ? `<span class="work-list-title-plain">${E(item.title)}</span>` : `<button type="button" class="work-title-trigger" ${modalTrigger} title="${E(item.title)}">${E(item.title)}</button>`}</h3>
+        <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
       </div>
-      <p class="work-list-meta">${E(item.institutionName)} · ${E(item.personName)} · ${item.deletionPending ? '删除待完成' : dateText(item.updated)}</p>
     </div>
-    <div class="work-list-actions">
-      ${canPublish ? `<button type="button" class="secondary" data-action="quick-publish-paged" data-publish-key="${E(item.key)}">${icon('send')} 发布</button>` : ''}
-      ${item.deletionPending ? '' : `${editActions(item.taskId, item.index)}<a href="${E(item.package)}" class="primary" download>${icon('download')} 下载发布包</a>`}
-      ${deleteProductButton(fakeTask, fakeProd)}
+    <div class="work-list-time" data-label="时间">${item.deletionPending ? '删除中' : dateText(item.updated)}</div>
+    <div class="work-list-status" data-label="发布状态">${statusHtml}</div>
+    <div class="work-list-platforms" data-label="发布平台">${platformsHtml}</div>
+    <div class="work-list-actions" data-label="操作">
+      ${canPublish ? `<button type="button" class="secondary work-act-btn" data-action="quick-publish-paged" data-publish-key="${E(item.key)}" title="发布这条成品">发布</button>` : ''}
+      ${canUpdate ? `<a class="secondary work-act-btn" data-action="edit-cover" href="#video/${E(item.taskId)}/${Number(item.index)}/cover" title="修改封面">修改</a>` : ''}
+      ${!item.deletionPending ? `<a href="${E(item.package)}" class="primary work-act-btn" download title="下载发布包">下载</a>` : ''}
+      ${canDelete ? `<button type="button" class="danger-button work-act-btn work-delete" data-action="delete-product" data-id="${E(item.taskId)}" data-index="${Number(item.index)}" data-title="${E(item.title)}" title="${item.deletionPending ? '重试删除' : '删除成品'}">${item.deletionPending ? '重试' : '删除'}</button>` : ''}
     </div>
   </div>`;
 }
 
 function renderReferenceRow(x) {
+  const canUpdate = !window.hasPerm || window.hasPerm('works.update');
   const modalTrigger = workPlayerTriggerAttrs({
     taskId: 'reference',
     index: 0,
@@ -303,19 +326,22 @@ function renderReferenceRow(x) {
     cover: state.reference.cover,
     package: '',
   }, 'play-work');
-  return `<div class="work-list-row">
+  const metaText = `${x.name} · ${state.reference.duration || ''} 秒 · 已认可样片受保护`;
+  return `<div class="work-list-row" role="row">
     <div class="work-list-select"></div>
-    <button type="button" class="work-list-thumb" ${modalTrigger} aria-label="播放${E(x.name)}已认可样片"><img src="${E(state.reference.cover)}" alt="样片封面" loading="lazy"><span class="work-list-play">${icon('play')}</span></button>
-    <div class="work-list-main">
-      <div class="work-list-title-row">
-        <h3><button type="button" class="work-title-trigger" ${modalTrigger}>已认可的项目样片</button></h3>
-        ${badge('历史交付', 'neutral')}
+    <div class="work-list-title-cell">
+      <button type="button" class="work-list-thumb" ${modalTrigger} aria-label="播放${E(x.name)}已认可样片"><img src="${E(state.reference.cover)}" alt="样片封面" loading="lazy"><span class="work-list-play">${icon('play')}</span></button>
+      <div class="work-list-title-text">
+        <h3 title="已认可的项目样片"><button type="button" class="work-title-trigger" ${modalTrigger} title="已认可的项目样片">已认可的项目样片</button></h3>
+        <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
       </div>
-      <p class="work-list-meta">${E(x.name)} · ${state.reference.duration || ''} 秒 · 已认可样片受保护</p>
     </div>
-    <div class="work-list-actions">
-      ${editActions('reference', 0)}
-      <a href="/media/reference/video?download=1" class="primary" download>${icon('download')} 下载视频</a>
+    <div class="work-list-time" data-label="时间">—</div>
+    <div class="work-list-status" data-label="发布状态">${badge('历史交付', 'neutral')}</div>
+    <div class="work-list-platforms" data-label="发布平台"><span class="work-list-empty">—</span></div>
+    <div class="work-list-actions" data-label="操作">
+      ${canUpdate ? `<a class="secondary work-act-btn" data-action="edit-cover" href="#video/reference/0/cover" title="修改封面">修改</a>` : ''}
+      <a href="/media/reference/video?download=1" class="primary work-act-btn" download title="下载视频">下载</a>
     </div>
   </div>`;
 }
@@ -389,7 +415,7 @@ worksContent = function () {
   }
   const isList = (st.viewMode || 'grid') === 'list';
   const bodyHtml = isList
-    ? `<div class="works-list">${items.map(renderPagedWorkRow).join('')}${refs.map(renderReferenceRow).join('')}</div>`
+    ? `<div class="works-list-table" role="table" aria-label="成品列表">${worksListHeaderHtml(items)}<div class="works-list" role="rowgroup">${items.map(renderPagedWorkRow).join('')}${refs.map(renderReferenceRow).join('')}</div></div>`
     : `<div class="works-grid">${items.map(renderPagedWorkCard).join('')}${refs.map(referenceCard).join('')}</div>`;
   return `${worksPagedToolbarHtml(items)}${bodyHtml}${paginationBarHtml('works', data)}`;
 };
@@ -611,10 +637,15 @@ document.addEventListener('change', e => {
     cb.closest('.work-card,.work-list-row')?.classList.toggle('is-publish-selected', cb.checked);
     const bar = main.querySelector('.works-publish-bar');
     if (bar) bar.outerHTML = worksPagedToolbarHtml(items);
+    const headCb = main.querySelector('input[data-works-select-all-head]');
+    if (headCb) {
+      const publishable = items.filter(x => !x.deletionPending);
+      headCb.checked = publishable.length > 0 && publishable.every(x => publishSelection.has(x.key));
+    }
     return;
   }
 
-  if (e.target.id === 'works-select-page-publish') {
+  if (e.target.id === 'works-select-page-publish' || e.target.matches('input[data-works-select-all-head]')) {
     const items = (pagerState.works.data?.items || []).filter(x => !x.deletionPending);
     if (e.target.checked) items.forEach(x => publishSelection.set(x.key, x));
     else items.forEach(x => publishSelection.delete(x.key));

@@ -567,7 +567,7 @@ function applyPagePermissions() {
 
   // Publish permissions
   if (!window.hasAnyPerm('publish.create_private', 'publish.create_public')) {
-    hide('[data-action="quick-publish-one"], [data-action="open-publish-selected"], [data-action="select-unpublished-works"]');
+    hide('[data-action="quick-publish-one"], [data-action="quick-publish-paged"], [data-action="open-publish-selected"], [data-action="select-unpublished-works"], [data-action="select-unpublished-page-works"]');
   }
   if (!window.hasPerm('publish.update')) {
     hide('[data-action="publish-retry-item"], [data-action="publish-refresh-item"], [data-action="sync-person-publish-accounts"]');

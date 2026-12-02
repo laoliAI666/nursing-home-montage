@@ -67,9 +67,9 @@ function publishChipClass(status) {
   return '';
 }
 
-function renderProductPublishBadges(info) {
+function renderProductPublishStatusChip(info) {
   if (!info || info.overall === 'unpublished') {
-    return '<div class="work-publish-status-row"><span class="publish-chip">未发布</span></div>';
+    return '<span class="publish-chip">未发布</span>';
   }
   const overallLabel = info.overall === 'published'
     ? '已发布'
@@ -78,12 +78,26 @@ function renderProductPublishBadges(info) {
       : info.overall === 'partial'
         ? `部分发布（${info.publishedCount}/${info.totalPlatforms}）`
         : '发布失败';
-  const chips = Object.values(info.platforms || {}).map(p => {
+  return `<span class="publish-chip ${publishChipClass(info.overall)}">${E(overallLabel)}</span>`;
+}
+
+function renderProductPublishPlatformChips(info) {
+  const list = Object.values(info?.platforms || {});
+  if (!list.length) return '<span class="work-list-empty">—</span>';
+  return list.map(p => {
     const suffix = p.status === 'published' ? ' ✓' : p.status === 'failed' ? ' 失败' : ' 发布中';
     const vis = p.visibility === 'private' ? '·私密' : '';
     return `<a href="#publish" class="publish-chip is-link ${publishChipClass(p.status)}" title="${E(p.accountName ? p.accountName + ' · ' + p.message : p.message)}">${E(p.platformName)}${vis}${suffix}</a>`;
   }).join('');
-  return `<div class="work-publish-status-row"><span class="publish-chip ${publishChipClass(info.overall)}">${E(overallLabel)}</span>${chips}</div>`;
+}
+
+function renderProductPublishBadges(info) {
+  if (!info || info.overall === 'unpublished') {
+    return '<div class="work-publish-status-row"><span class="publish-chip">未发布</span></div>';
+  }
+  const statusChip = renderProductPublishStatusChip(info);
+  const platformChips = Object.values(info.platforms || {}).length ? renderProductPublishPlatformChips(info) : '';
+  return `<div class="work-publish-status-row">${statusChip}${platformChips}</div>`;
 }
 
 function updatePublishNavBadge() {

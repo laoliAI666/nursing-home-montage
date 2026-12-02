@@ -1641,7 +1641,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "works.read")
                 return self.reply(200, self.app.store.query_works(
                     page=query.get("page", [1])[0],
-                    page_size=query.get("pageSize", [24])[0],
+                    page_size=query.get("pageSize", [20])[0],
                     publish_status=query.get("publishStatus", ["all"])[0],
                     accepted=query.get("accepted", [""])[0],
                     institution_id=query.get("institutionId", [""])[0],

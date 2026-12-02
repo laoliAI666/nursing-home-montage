@@ -918,7 +918,7 @@ class WorkbenchStore:
         self,
         *,
         page: int = 1,
-        page_size: int = 24,
+        page_size: int = 20,
         publish_status: str = "all",
         accepted: str = "",
         institution_id: str = "",
@@ -926,7 +926,7 @@ class WorkbenchStore:
         q: str = "",
     ) -> dict[str, Any]:
         self.ensure_synced()
-        page, page_size = _clamp_pagination(page, page_size, default_size=24, max_size=100)
+        page, page_size = _clamp_pagination(page, page_size, default_size=20, max_size=100)
         clauses: list[str] = []
         params: list[Any] = []
 
