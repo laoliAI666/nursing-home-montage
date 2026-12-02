@@ -1535,6 +1535,10 @@ class Handler(BaseHTTPRequestHandler):
             if filename:
                 return self.file(HERE / "web" / filename)
 
+            # 1.5 Unauthenticated minimal liveness probe (no version or sensitive metadata)
+            if url.path == "/healthz":
+                return self.reply(200, {"ok": True})
+
             # 2. Public auth bootstrap endpoint
             if url.path == "/api/auth/status":
                 settings = self.app.auth.get_settings()
@@ -1555,7 +1559,15 @@ class Handler(BaseHTTPRequestHandler):
                     "user": actor.public_user(reauth_win) if actor else None,
                 })
 
-            # 3. Internal launcher health/runtime endpoints (loopback + internal token OR logged-in user)
+            # 3. Internal launcher / CI deploy endpoints (loopback + internal token)
+            if url.path == "/api/internal/blockers":
+                if not self.is_internal():
+                    raise AuthError("仅限本机内部部署探针访问", status=403, code="forbidden")
+                return self.reply(200, {
+                    "ok": True,
+                    "version": self.app.updater.current_version(),
+                    "blockers": self.app.updater.list_active_blockers(),
+                })
             if url.path == '/api/runtime':
                 if not self.is_internal():
                     self.require_auth(allow_password_change_pending=True)

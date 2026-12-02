@@ -1,0 +1,158 @@
+name: Verify & Deploy Linux Workbench
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      wait_seconds:
+        description: "若线上存在活跃视频任务，最多等待多少秒（0 表示立即拦截不等待）"
+        required: false
+        default: "0"
+      force:
+        description: "紧急跳过活跃任务保护（慎用，可能中断正在生成的付费视频）"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: production-linux-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Syntax & Import Preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify VERSION, shell syntax, py_compile & core imports
+        run: |
+          python3 - <<'PY'
+          import json, py_compile, subprocess, sys
+          from pathlib import Path
+
+          root = Path(".")
+          ver = (root / "VERSION").read_text(encoding="utf-8").strip()
+          rel = json.loads((root / "release.json").read_text(encoding="utf-8"))
+          assert ver and rel.get("version") == ver, f"VERSION({ver}) != release.json({rel.get('version')})"
+
+          for pyf in sorted(root.rglob("*.py")):
+              if ".git" in pyf.parts:
+                  continue
+              py_compile.compile(str(pyf), doraise=True)
+
+          sys.path.insert(0, str(root / "scripts" / "workbench"))
+          sys.path.insert(0, str(root / "scripts"))
+          for mod in ("project_config", "server", "auth", "updater"):
+              __import__(mod)
+          print(f"Preflight OK: v{ver}")
+          PY
+          bash -n scripts/deploy/setup-linux.sh scripts/deploy/remote-deploy.sh
+
+  deploy:
+    name: Deploy to Linux Server
+    needs: verify
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'release' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && vars.AUTO_DEPLOY_ON_PUSH != 'false')
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check deploy secrets
+        id: check_secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DEPLOY_HOST 或 DEPLOY_SSH_KEY 尚未配置，本次仅完成预检并跳过远程部署。"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package clean runtime bundle
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          python3 - <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+
+          root = Path(".").resolve()
+          sys.path.insert(0, str(root / "scripts"))
+          import project_config as pc
+
+          files = pc.runtime_files(root)
+          out = Path("/tmp/nursing-home-montage-deploy.zip")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in files:
+                  zf.write(p, "nursing-home-montage/" + p.relative_to(root).as_posix())
+          print(f"Packaged {len(files)} runtime files -> {out} ({out.stat().st_size} bytes)")
+          PY
+
+      - name: Upload bundle & execute safe remote swap
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PROJECT_DIR: ${{ secrets.DEPLOY_PROJECT_DIR }}
+          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
+          DEPLOY_WORKBENCH_PORT: ${{ secrets.DEPLOY_WORKBENCH_PORT }}
+          WAIT_SECONDS: ${{ inputs.wait_seconds || '0' }}
+          FORCE_DEPLOY: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          SSH_USER="${DEPLOY_USER:-montage}"
+          SSH_PORT="${DEPLOY_PORT:-22}"
+          PROJECT_DIR="${DEPLOY_PROJECT_DIR:-/srv/montage-project}"
+          SERVICE_NAME="${DEPLOY_SERVICE:-montage-workbench}"
+          WB_PORT="${DEPLOY_WORKBENCH_PORT:-8765}"
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+
+          SSH_OPTS="-i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15"
+          SCP_OPTS="-i $HOME/.ssh/deploy_key -P $SSH_PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15"
+
+          STAGE_DIR="/tmp/montage-ci-${GITHUB_RUN_ID}"
+          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "mkdir -p '${STAGE_DIR}'"
+          scp $SCP_OPTS /tmp/nursing-home-montage-deploy.zip scripts/deploy/remote-deploy.py "${SSH_USER}@${DEPLOY_HOST}:${STAGE_DIR}/"
+
+          EXTRA_ARGS=""
+          if [ "$WAIT_SECONDS" != "0" ] && [ -n "$WAIT_SECONDS" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --wait-seconds $WAIT_SECONDS"
+          fi
+          if [ "$FORCE_DEPLOY" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --force"
+          fi
+
+          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "
+            set -euo pipefail
+            trap 'rm -rf \"${STAGE_DIR}\"' EXIT
+            python3 '${STAGE_DIR}/remote-deploy.py' \
+              --project '${PROJECT_DIR}' \
+              --source '${STAGE_DIR}/nursing-home-montage-deploy.zip' \
+              --service '${SERVICE_NAME}' \
+              --port '${WB_PORT}' \
+              ${EXTRA_ARGS}
+          "
