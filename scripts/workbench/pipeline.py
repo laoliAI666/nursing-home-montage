@@ -540,7 +540,7 @@ class Pipeline:
         kept = {}
         remove = []
         for folder, kind in (('qc-layout','layout'), ('qc-final','final')):
-            frames = sorted([*(job/folder).glob('*.jpg'), *(job/folder).glob('*.png')])
+            frames = sorted([*(job/folder).glob('frame-*.jpg'), *(job/folder).glob('frame-*.png')])
             required = {f for f in frames[:2]}
             timed = [(frame, float(match[1])) for frame in frames
                      if (match := re.search(r'-(?:at-)?(\d+(?:\.\d+)?)s\.(?:png|jpg)$',frame.name))]
@@ -639,7 +639,7 @@ class Pipeline:
         code, _ = self.invoke(row, lease, 'snapshot', extra=['--at', ','.join(map(str, times))])
         if code: return False
         frames = []
-        for path in sorted([*(job / 'qc-layout').glob('*.jpg'), *(job / 'qc-layout').glob('*.png')]):
+        for path in sorted([*(job / 'qc-layout').glob('frame-*.jpg'), *(job / 'qc-layout').glob('frame-*.png')]):
             sample = re.search(r'-at-([0-9.]+)s', path.name)
             if sample and any(abs(float(sample[1])-t)<.004 for t in times):
                 frames.append(path)

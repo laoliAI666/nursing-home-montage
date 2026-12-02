@@ -847,7 +847,7 @@ class Production:
             )
         elif name == 'layout':
             layout_dir = self.job / 'qc-layout'
-            frames = sorted([*layout_dir.glob('*.jpg'), *layout_dir.glob('*.png')])
+            frames = sorted([*layout_dir.glob('frame-*.jpg'), *layout_dir.glob('frame-*.png')])
             instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面是否与内容协调。' + dialect_vision_note
         else:
             frames = self.read(self.job / 'verification.json')['renderedReviewFrames']

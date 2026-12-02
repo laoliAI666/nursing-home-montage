@@ -185,15 +185,17 @@ def check(job):
         raise RuntimeError(('浏览器运行环境不可用' if d.get('browserSkipped') else section+' 检查失败')+'：'+message+'；查看 check.json/check.log。')
     return {'ok':True,'warnings':{k:v.get('warningCount') for k,v in d.items() if isinstance(v,dict) and v.get('warningCount')}}
 def _compress_qc_pngs_to_jpeg(folder):
-    """Convert bulky lossless QC PNG frames to high-quality JPEG (~q=88) to cut per-job disk by ~90%."""
+    """Convert bulky lossless QC PNG frames to high-quality JPEG (~q=85) and drop contact-sheet collages."""
     folder = Path(folder)
     if not folder.is_dir():
         return
+    for sheet in folder.glob('contact-sheet-*.jpg'):
+        sheet.unlink(missing_ok=True)
     for png in sorted(folder.glob('*.png')):
         jpg = png.with_suffix('.jpg')
         tmp = png.with_name('.' + jpg.name + '.tmp.jpg')
         try:
-            r = run(['ffmpeg', '-y', '-v', 'error', '-i', png, '-frames:v', '1', '-q:v', '3', tmp], check=False)
+            r = run(['ffmpeg', '-y', '-v', 'error', '-i', png, '-frames:v', '1', '-q:v', '5', tmp], check=False)
             if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
                 tmp.replace(jpg)
                 png.unlink(missing_ok=True)
@@ -285,7 +287,7 @@ def verify(job):
     qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
     frames=[]
     for i,t in enumerate(sorted(set(max(0,min(total-1/30,x)) for x in times))):
-        out=qc/f'frame-{i:02}-{t:.3f}s.jpg';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1','-q:v','3',out]);frames.append(str(out))
+        out=qc/f'frame-{i:02}-{t:.3f}s.jpg';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1','-q:v','5',out]);frames.append(str(out))
     report={'video':str(video),'sha256':sha(video),'duration':float(m['format']['duration']),'frames':round(total*30),'width':1080,'height':1920,'fps':30,'audio':lev,'tailAfterAudio':tail,'fullDecode':True,'centralFootageBlackEvents':events,'renderedReviewFrames':frames,'visualReviewPending':True,'humanListeningPerformed':False}
     report['footageBlackCheckCrop']=crop;report['template']=settings(job).get('template',{}).get('id','fullscreen-orange')
     report['reviewCoverage']={'shots':len(read(job/'shot-list.json')),'captions':len(read(job/'captions.json')),'allSampleFramesRequired':True}
