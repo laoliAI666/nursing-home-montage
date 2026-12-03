@@ -110,7 +110,11 @@ renderCreate=function(){
 function queueButton(row,options={}){
   if(row.stopReason==='timeout'&&!row.settled)return '<span class="subtle">超时，等待执行者退出</span>';
   if(['completed','cancelled'].includes(row.status)&&row.settled)return '';
-  if(row.status==='timed_out'&&row.settled)return `<button class="secondary" data-action="queue-retry" data-id="${row.id}">重试当前条</button>`;
+  const cleaned = Boolean(row.intermediatesCleaned || state.tasks?.find(t=>t.id===row.taskId)?.intermediatesCleaned);
+  if(row.status==='timed_out'&&row.settled){
+    if(cleaned)return '<button class="secondary" disabled title="本批共享中间材料已清理，请新建批次制作">中间材料已清理 · 请新建批次</button>';
+    return `<button class="secondary" data-action="queue-retry" data-id="${row.id}">重试当前条</button>`;
+  }
   const atHead=row.id===state.queue.headId;
   const inspect=options.inspect!==false&&!row.settled&&atHead?`<button class="text-button" data-action="inspect-progress" data-id="${row.id}">查看状态诊断</button>`:'';
   const planning = row.kind === 'planning';
@@ -123,8 +127,12 @@ function queueButton(row,options={}){
     const confirm=atHead&&row.kind==='video'&&!row.settled?`<button class="text-button" data-action="queue-recover" data-id="${row.id}" ${pending?'disabled':''}>${pending?'已请求，等待 Agent 确认':'请求确认结束'}</button>`:'';
     return (cancelling?'<button class="text-button" disabled aria-label="取消已提交，等待执行者退出确认">取消中</button>':'<span class="subtle">制作完成，等待执行者退出</span>')+confirm+inspect;
   }
-  if(row.status==='billing_hold')return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${row.settled?'':'disabled'}>充值后继续</button>`+cancel;
+  if(row.status==='billing_hold'){
+    if(cleaned)return '<button class="secondary" disabled title="本批共享中间材料已清理，请新建批次制作">中间材料已清理 · 请新建批次</button>'+cancel;
+    return `<button class="secondary" data-action="queue-retry" data-id="${row.id}" ${row.settled?'':'disabled'}>充值后继续</button>`+cancel;
+  }
   if(['failed','interrupted','needs_input'].includes(row.status)){
+    if(cleaned)return '<button class="secondary" disabled title="本批共享中间材料已清理，请新建批次制作">中间材料已清理 · 请新建批次</button>'+cancel+inspect;
     const hasAvatarRecovery = Array.isArray(row.avatarRecovery) && row.avatarRecovery.length > 0 && row.settled;
     const recoverBtn = hasAvatarRecovery
       ? `<button class="primary" data-action="avatar-recover-open" data-id="${row.id}" data-avatar-id="${E(row.avatarRecovery[0].avatarId || 'opening')}">恢复数字人提交</button>`
@@ -361,6 +369,7 @@ function taskAnswerNotice(t) {
 taskControls=function(t){
   if(t.queueItems?.length){
     if(inFlight.includes(t.status))return `<button class="danger-button" data-action="cancel-task" data-id="${t.id}">取消本批剩余制作</button><p class="form-help">当前条需等确认停止；本批尚未开始的条目直接取消，已有成品保留。</p>`;
+    if(['failed','interrupted','needs_input','timed_out'].includes(t.status)&&t.intermediatesCleaned)return `<p class="form-help">本批共享中间材料已清理，无法继续重试，请 <a href="#create">新建批次</a> 制作。</p>`;
     if(['failed','interrupted','needs_input'].includes(t.status))return `<button class="primary" data-action="start-task" data-id="${t.id}">继续队首这一条</button>`;
     return '';
   }

@@ -151,6 +151,7 @@ class ProductArchive:
         from pipeline import review_notices
 
         index = int(index)
+        # Phase 1: fast read under lock to validate eligibility and snapshot task metadata.
         with self.app.transaction():
             task = self.read(self.app.task_path(ident), {})
             if not task:
@@ -166,56 +167,80 @@ class ProductArchive:
             )
             if not job.is_dir():
                 return {'finalized': bool(existing), 'alreadyCleaned': True, 'releasedBytes': 0}
+            has_final = (job / 'final.mp4').is_file()
+            if not has_final and not existing:
+                return {'finalized': False, 'reason': 'no_final_video'}
+            task_snapshot = dict(task)
 
-            if (job / 'final.mp4').is_file():
-                self.app.verify_job(job)
-                plan = self.read(job / 'plan.json', {}) or {}
-                publication = plan.get('publication', {}) or {}
-                verify_doc = self.read(job / 'verification.json', {}) or {}
-                notices = review_notices(job, self.read)
-                target = delivery_folder(task, index, 'original')
-                if target is not None:
-                    owned_batch(self.app, task)
-                    from publish_assets import workspace_product
-                    workspace_product(job, target, {'title': task['title'], **publication}, verify_doc['sha256'])
-                    hashes = {name: sha(target / name) for name in ('final.mp4', 'cover.png', '发布文案.txt')}
-                    verify_root = target
-                else:
-                    from publish_assets import publication_text
-                    package = self.app.edits.package(job, job / 'final.mp4', job / 'cover.png', plan, job / 'delivery/发布包.zip')
-                    target = self.root / ident / str(index) / 'original'
-                    hashes = {
-                        name: self.copy_product(source, target / name)
-                        for name, source in (
-                            ('final.mp4', job / 'final.mp4'),
-                            ('cover.png', job / 'cover.png'),
-                            ('发布包.zip', package),
-                        )
-                    }
-                    copy_file = target / '发布文案.txt'
-                    copy_file.write_text(publication_text(publication), encoding='utf-8')
-                    hashes['发布文案.txt'] = sha(copy_file)
-                    verify_root = target
+        # Phase 2: perform heavy file copies, packaging, and SHA-256 hashing outside the transaction lock.
+        prepared = None
+        if has_final:
+            self.app.verify_job(job)
+            plan = self.read(job / 'plan.json', {}) or {}
+            publication = plan.get('publication', {}) or {}
+            verify_doc = self.read(job / 'verification.json', {}) or {}
+            notices = review_notices(job, self.read)
+            target = delivery_folder(task_snapshot, index, 'original')
+            if target is not None:
+                owned_batch(self.app, task_snapshot)
+                from publish_assets import workspace_product
+                workspace_product(job, target, {'title': task_snapshot['title'], **publication}, verify_doc['sha256'])
+                hashes = {name: sha(target / name) for name in ('final.mp4', 'cover.png', '发布文案.txt')}
+                verify_root = target
+            else:
+                from publish_assets import publication_text
+                package = self.app.edits.package(job, job / 'final.mp4', job / 'cover.png', plan, job / 'delivery/发布包.zip')
+                target = self.root / ident / str(index) / 'original'
+                hashes = {
+                    name: self.copy_product(source, target / name)
+                    for name, source in (
+                        ('final.mp4', job / 'final.mp4'),
+                        ('cover.png', job / 'cover.png'),
+                        ('发布包.zip', package),
+                    )
+                }
+                copy_file = target / '发布文案.txt'
+                copy_file.write_text(publication_text(publication), encoding='utf-8')
+                hashes['发布文案.txt'] = sha(copy_file)
+                verify_root = target
 
-                for name, digest_val in hashes.items():
-                    fp = verify_root / name
-                    if fp.is_symlink() or not fp.is_file() or sha(fp) != digest_val:
-                        raise ValueError(f'成品归档校验失败（{name}），暂保留中间工程')
+            for name, digest_val in hashes.items():
+                fp = verify_root / name
+                if fp.is_symlink() or not fp.is_file() or sha(fp) != digest_val:
+                    raise ValueError(f'成品归档校验失败（{name}），暂保留中间工程')
 
-                # Preserve lightweight cover-input.json (~1-3 MB) so cover editing still works after purging 工程/
+            # Preserve lightweight cover-input.json (~1-3 MB) so cover editing still works after purging 工程/
+            cover_input_data = self.read(job / 'cover-input.json')
+            if not cover_input_data and (job / 'cover-editor.html').is_file():
+                html_text = (job / 'cover-editor.html').read_text(encoding='utf-8')
+                m = re.search(r'<script\b[^>]*id=[\"\']cover-data[\"\'][^>]*>(.*?)</script>', html_text, re.S)
+                if m:
+                    try:
+                        import json as _json
+                        cover_input_data = _json.loads(m.group(1))
+                    except ValueError:
+                        cover_input_data = None
+            prepared = {
+                'publication': publication,
+                'verify_doc': verify_doc,
+                'notices': notices,
+                'hashes': hashes,
+                'cover_input_data': cover_input_data if isinstance(cover_input_data, dict) else None,
+            }
+
+        # Phase 3: commit manifest/task metadata and purge intermediate job directory under lock.
+        with self.app.transaction():
+            task = self.read(self.app.task_path(ident), {})
+            if not task:
+                return {'finalized': False, 'reason': 'task_missing'}
+            if product_deletion(task, index):
+                return {'finalized': False, 'reason': 'deleted'}
+            manifest = self.read(manifest_path, {}) or {}
+            if prepared is not None:
                 cover_input_dst = self.root / ident / str(index) / 'cover-input.json'
-                cover_input_data = self.read(job / 'cover-input.json')
-                if not cover_input_data and (job / 'cover-editor.html').is_file():
-                    html_text = (job / 'cover-editor.html').read_text(encoding='utf-8')
-                    m = re.search(r'<script\b[^>]*id=[\"\']cover-data[\"\'][^>]*>(.*?)</script>', html_text, re.S)
-                    if m:
-                        try:
-                            import json as _json
-                            cover_input_data = _json.loads(m.group(1))
-                        except ValueError:
-                            cover_input_data = None
-                if isinstance(cover_input_data, dict):
-                    self.write(cover_input_dst, cover_input_data)
+                if prepared['cover_input_data'] is not None:
+                    self.write(cover_input_dst, prepared['cover_input_data'])
+                publication = prepared['publication']
                 if publication:
                     self.write(self.root / ident / str(index) / 'publication.json', publication)
 
@@ -230,10 +255,10 @@ class ProductArchive:
                     'title': publication.get('title') or task['title'],
                     'personId': p_id,
                     'personName': p_name,
-                    'duration': verify_doc.get('duration'),
-                    'reviewNotices': notices,
+                    'duration': prepared['verify_doc'].get('duration'),
+                    'reviewNotices': prepared['notices'],
                     'hasCoverInput': cover_input_dst.is_file(),
-                    'sha256': hashes,
+                    'sha256': prepared['hashes'],
                     'finalizedAt': time.time(),
                 }
                 products_map = {(p['index'], p['version']): p for p in manifest.get('products', [])}
@@ -249,12 +274,10 @@ class ProductArchive:
                 if task.get('workspace'):
                     new_manifest.update(workspace=task['workspace'], job=task['job'])
                 self.write(manifest_path, new_manifest)
-            elif not existing:
-                return {'finalized': False, 'reason': 'no_final_video'}
 
             # Safely delete this video's intermediate job dir & per-item worker artifacts
             released = 0
-            if not self._is_protected_path(job):
+            if job.is_dir() and not self._is_protected_path(job):
                 # Only remove if no other active task references this job path
                 try:
                     self.check_references(task, [job])
@@ -289,25 +312,44 @@ class ProductArchive:
                 self.app.store.sync_task(ident)
             return {'finalized': True, 'releasedBytes': released}
 
-    def cleanup_batch_intermediates(self, ident: str) -> dict:
-        """Remove batch-level temporary directories (batch-planning, task source snapshot) once all rows settle."""
+    def cleanup_batch_intermediates(self, ident: str, *, force: bool = False) -> dict:
+        """Remove batch-level temporary directories (batch-planning, task source snapshot) once all rows reach non-retryable terminal states."""
         from workspace import owned_batch, video_job
+
+        NON_RETRYABLE_TERMINAL = ('completed', 'cancelled')
+        pending_finalize = []
+        with self.app.transaction():
+            task = self.read(self.app.task_path(ident), {})
+            if not task or task.get('intermediatesCleaned'):
+                return {'cleaned': False, 'alreadyCleaned': True}
+            rows = [r for r in self.app.queue.data()['items'] if r['taskId'] == ident]
+            if not force:
+                if rows:
+                    if any((not r.get('settled')) or r.get('status') not in NON_RETRYABLE_TERMINAL for r in rows):
+                        return {'cleaned': False, 'reason': 'retryable_or_active_rows'}
+                elif task.get('status') not in NON_RETRYABLE_TERMINAL:
+                    return {'cleaned': False, 'reason': 'retryable_or_active_rows'}
+            for r in rows:
+                if r.get('kind') == 'video' and r.get('status') == 'completed':
+                    if video_job(task, r['index']).is_dir():
+                        pending_finalize.append(r['index'])
+
+        # Ensure every completed video row has been finalized outside the cleanup lock first
+        for idx in pending_finalize:
+            self.finalize_video(ident, idx)
 
         with self.app.transaction():
             task = self.read(self.app.task_path(ident), {})
             if not task or task.get('intermediatesCleaned'):
                 return {'cleaned': False, 'alreadyCleaned': True}
             rows = [r for r in self.app.queue.data()['items'] if r['taskId'] == ident]
-            if any((r['status'] in ('queued', 'assigned', 'running', 'stopping', 'needs_input') or not r.get('settled')) for r in rows):
-                return {'cleaned': False, 'reason': 'active_rows'}
+            if not force:
+                if rows:
+                    if any((not r.get('settled')) or r.get('status') not in NON_RETRYABLE_TERMINAL for r in rows):
+                        return {'cleaned': False, 'reason': 'retryable_or_active_rows'}
+                elif task.get('status') not in NON_RETRYABLE_TERMINAL:
+                    return {'cleaned': False, 'reason': 'retryable_or_active_rows'}
 
-            # Ensure every completed video row has been finalized first
-            for r in rows:
-                if r.get('kind') == 'video' and r.get('status') == 'completed':
-                    if video_job(task, r['index']).is_dir():
-                        self.finalize_video(ident, r['index'])
-
-            task = self.read(self.app.task_path(ident), {}) or task
             released = 0
             candidates = []
             if task.get('workspace'):
@@ -334,8 +376,8 @@ class ProductArchive:
                 released += self._dir_size_bytes(folder)
                 self.remove_tree(folder)
 
-            # Release batch-root SharedCache ownership once batch is terminal
-            if task.get('status') in ('completed', 'partial'):
+            # Release batch-root SharedCache ownership once batch is non-retryable terminal (or forced)
+            if force or task.get('status') in ('completed', 'partial', 'cancelled'):
                 from shared_cache import SharedCache
                 released += SharedCache(self.app.project).release_owners([Path(task['job'])])
                 total_released = int(task.get('releasedBytes') or 0) + released

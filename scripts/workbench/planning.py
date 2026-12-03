@@ -190,21 +190,54 @@ class BatchPlanning:
         self.write(folder / 'approved.json', value)
         return {'approved':True, 'items':len(receipts), 'path':str(folder / 'approved.json')}
 
-    def verify(self, task):
+    def _is_archived_index(self, task, index: int) -> bool:
+        from product_archive import product_deletion
+        if index in (task.get('cleanedIndices') or []):
+            return True
+        if product_deletion(task, index):
+            return True
+        archive = getattr(self.app, 'archive', None)
+        if archive is not None:
+            manifest = self.read(archive.root / task['id'] / 'manifest.json', {}) or {}
+            if any(int(p.get('index', -1)) == index and p.get('version') == 'original'
+                   for p in (manifest.get('products') or [])):
+                return True
+        return False
+
+    def verify(self, task, target_index=None):
         folder = self.folder(task)
-        value = self.read(folder / 'approved.json', {})
-        if value.get('inputFingerprint') != digest(self.inputs(task)): raise ValueError('整批策划尚未通过或固定输入已变化')
-        if value.get('draftSha256') != file_digest(folder / 'draft.json'): raise ValueError('策划草稿在复核后发生变化')
-        if len(value.get('plans', [])) != task['count']: raise ValueError('逐条策划核验记录不完整')
+        if not folder.is_dir():
+            raise ValueError('整批策划尚未通过或固定输入已变化')
+        expected_fp = digest(self.inputs(task))
+        inputs_doc = self.read(folder / 'inputs.json', {}) or {}
+        if inputs_doc and inputs_doc.get('fingerprint') != expected_fp:
+            raise ValueError('整批策划尚未通过或固定输入已变化')
+        value = self.read(folder / 'approved.json', {}) or {}
+        if value.get('inputFingerprint') != expected_fp:
+            raise ValueError('整批策划尚未通过或固定输入已变化')
+        draft_path = folder / 'draft.json'
+        if not draft_path.is_file() or value.get('draftSha256') != file_digest(draft_path):
+            raise ValueError('策划草稿在复核后发生变化')
+        if len(value.get('plans', [])) != task['count']:
+            raise ValueError('逐条策划核验记录不完整')
+        target = int(target_index) if target_index is not None else None
         for row in value['plans']:
             expected = folder / 'plans' / Path(row['path']).name
-            if Path(row['path']).resolve() != expected.resolve() or row['sha256'] != file_digest(expected):
+            if not expected.is_file() or Path(row['path']).resolve() != expected.resolve() or row['sha256'] != file_digest(expected):
                 raise ValueError('逐条计划在复核后发生变化')
+            row_index = int(row['index'])
+            if target is not None and row_index != target:
+                continue
+            if target is None and self._is_archived_index(task, row_index):
+                continue
             from workspace import video_job
-            job = video_job(task,row['index'])
-            original = row.get('planFingerprint',digest(self.read(expected)))
-            current = digest(self.read(job/'plan.json'))
-            revision = self.read(job/'duration-revision.json', {})
+            job = video_job(task, row_index)
+            original = row.get('planFingerprint', digest(self.read(expected)))
+            plan_data = self.read(job / 'plan.json')
+            if not isinstance(plan_data, dict):
+                raise ValueError('视频工程与批准计划不一致')
+            current = digest(plan_data)
+            revision = self.read(job / 'duration-revision.json', {})
             accepted_revision = (task.get('targetDurationSeconds') is not None
                                  and revision.get('target') == task['targetDurationSeconds']
                                  and revision.get('approvedPlan') == original

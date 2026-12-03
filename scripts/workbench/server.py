@@ -2,6 +2,7 @@
 """Local visual companion for an installed nursing-home-montage skill."""
 from __future__ import annotations
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import hashlib
@@ -33,21 +34,80 @@ PHASES = ["素材整理", "文案与分镜", "配音与数字人", "画面与封
 MEDIA = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".txt", ".md", ".docx", ".pdf"}
 
 
-def read(path, default=None):
+_BAK_PROTECTED_NAMES = frozenset({"queue.json", "project.json"})
+
+
+def _backup_path(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def _fsync_dir(directory: Path) -> None:
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def read(path, default=None):
+    path = Path(path)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        if path.name in _BAK_PROTECTED_NAMES:
+            bak = _backup_path(path)
+            try:
+                return json.loads(bak.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
         return default
+    except json.JSONDecodeError:
+        if path.name in _BAK_PROTECTED_NAMES:
+            bak = _backup_path(path)
+            try:
+                data = json.loads(bak.read_text(encoding="utf-8"))
+                print(f"[workbench] 警告：{path.name} 已损坏或为空，已自动回退读取 {bak.name}", file=sys.stderr, flush=True)
+                return data
+            except (OSError, json.JSONDecodeError):
+                pass
+        raise
 
 
 def write(path, value):
     path = Path(path)
     ensure_dir(path.parent)
+    if path.name in _BAK_PROTECTED_NAMES and path.is_file():
+        try:
+            existing = path.read_bytes()
+            if existing.strip():
+                json.loads(existing.decode("utf-8"))
+                bak = _backup_path(path)
+                bak_tmp = path.with_name(bak.name + "." + uuid.uuid4().hex + ".tmp")
+                bfd = os.open(bak_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(bfd, "wb") as bf:
+                        bf.write(existing)
+                        bf.flush()
+                        os.fsync(bf.fileno())
+                    bak_tmp.replace(bak)
+                finally:
+                    bak_tmp.unlink(missing_ok=True)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
     tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(value, f, ensure_ascii=False, indent=2)
-    tmp.replace(path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+        _fsync_dir(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def ensure_dir(path):
@@ -1305,8 +1365,32 @@ DELETE_KIND_PERMS = {
 }
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+    max_workers = 32
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *, max_workers=None):
+        self.max_workers = max(1, int(max_workers or self.max_workers))
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="workbench-http")
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        try:
+            self._executor.submit(self.process_request_thread, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._executor.shutdown(wait=False, cancel_futures=False)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MontageWorkbench/0.7"
+    timeout = 60
 
     @property
     def app(self):
@@ -2557,6 +2641,47 @@ def main():
         serve(args)
 
 
+def pump_once(app, coordinator, last_errors=None):
+    if last_errors is None:
+        last_errors = {}
+    with app.lifecycle:
+        if app.exiting:
+            return False
+
+    def _run(name, fn, *, check_draining=False):
+        with app.lifecycle:
+            if app.exiting:
+                return False
+            if check_draining and app.updater.is_draining():
+                return True
+        try:
+            fn()
+            last_errors.pop(name, None)
+        except Exception as exc:
+            error = app.redact(str(exc))
+            if last_errors.get(name) != error:
+                print(f'Queue[{name}]: {error}', file=sys.stderr, flush=True)
+                last_errors[name] = error
+        return True
+
+    steps = (
+        ('expire_head', app.queue.expire_head, False),
+        ('process_inbox', app.queue.process_inbox, False),
+        ('reconcile', app.queue.reconcile, False),
+        ('launch_local', app.queue.launch_local, True),
+        ('archive', app.archive.tick, False),
+        ('voice_training', app.voice_training.tick, False),
+        ('publish', app.publish.tick, False),
+        ('coordinator', coordinator.tick, True),
+        ('updater', app.updater.tick, False),
+        ('gc', app.gc.tick, False),
+    )
+    for name, fn, check_draining in steps:
+        if not _run(name, fn, check_draining=check_draining):
+            return False
+    return True
+
+
 def serve(args):
     deploy_mode = getattr(args, "mode", "local")
     bind_addr = getattr(args, "bind", "127.0.0.1")
@@ -2567,11 +2692,11 @@ def serve(args):
     from auto_worker import LocalCoordinator
     coordinator = LocalCoordinator(app, read, write)
     try:
-        server = ThreadingHTTPServer((bind_addr, args.port), Handler)
+        server = BoundedThreadingHTTPServer((bind_addr, args.port), Handler)
     except OSError as exc:
         if not args.fallback_port or exc.errno != errno.EADDRINUSE:
             raise
-        server = ThreadingHTTPServer((bind_addr, 0), Handler)
+        server = BoundedThreadingHTTPServer((bind_addr, 0), Handler)
     server.daemon_threads = True
     server.app = app
     server.code_fingerprint = code_fingerprint()
@@ -2608,29 +2733,8 @@ def serve(args):
         )
 
     def pump():
-        last_error=None
-        while True:
-            try:
-                with app.lifecycle:
-                    if app.exiting:
-                        return
-                    app.queue.expire_head()
-                    app.queue.process_inbox()
-                    app.queue.reconcile()
-                    if not app.updater.is_draining():
-                        app.queue.launch_local()
-                    app.archive.tick()
-                    app.voice_training.tick()
-                    app.publish.tick()
-                    if not app.updater.is_draining():
-                        coordinator.tick()
-                app.updater.tick()
-                app.gc.tick()
-                last_error=None
-            except Exception as exc:
-                error=app.redact(str(exc))
-                if error!=last_error:print('Queue: '+error,file=sys.stderr,flush=True)
-                last_error=error
+        last_errors = {}
+        while pump_once(app, coordinator, last_errors):
             time.sleep(1)
     threading.Thread(target=pump,daemon=True).start()
     display_host = "127.0.0.1" if bind_addr in ("0.0.0.0", "::", "") else bind_addr

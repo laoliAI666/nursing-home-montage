@@ -5,15 +5,55 @@ from file_transfer import storage_settings
 
 SKILL=Path(__file__).resolve().parent.parent
 SCHEMA=1
-def read(path):return json.loads(Path(path).read_text(encoding='utf-8'))
+_BAK_PROTECTED_NAMES=frozenset({'project.json'})
+def _backup_path(path):return Path(path).with_name(Path(path).name+'.bak')
+def _fsync_dir(directory):
+    try:
+        dfd=os.open(directory,os.O_RDONLY)
+        try:os.fsync(dfd)
+        finally:os.close(dfd)
+    except OSError:pass
+def read(path):
+    path=Path(path)
+    try:return json.loads(path.read_text(encoding='utf-8'))
+    except (FileNotFoundError,json.JSONDecodeError):
+        if path.name in _BAK_PROTECTED_NAMES:
+            bak=_backup_path(path)
+            if bak.is_file():
+                try:return json.loads(bak.read_text(encoding='utf-8'))
+                except (OSError,json.JSONDecodeError):pass
+        raise
 def write(path,value,private=False):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    mode=0o600 if private else 0o644
+    if path.name in _BAK_PROTECTED_NAMES and path.is_file():
+        try:
+            existing=path.read_bytes()
+            if existing.strip():
+                json.loads(existing.decode('utf-8'))
+                bak=_backup_path(path)
+                bak_tmp=path.with_name(bak.name+'.'+uuid.uuid4().hex+'.tmp')
+                bfd=os.open(bak_tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,mode)
+                try:
+                    with os.fdopen(bfd,'wb') as bf:
+                        bf.write(existing);bf.flush();os.fsync(bf.fileno())
+                    if private:os.chmod(bak_tmp,0o600)
+                    bak_tmp.replace(bak)
+                finally:
+                    bak_tmp.unlink(missing_ok=True)
+        except (OSError,UnicodeDecodeError,json.JSONDecodeError):pass
     # Open private files with restrictive permissions from the first byte.
-    tmp=path.with_name(path.name+'.tmp')
-    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600 if private else 0o644)
-    with os.fdopen(fd,'w',encoding='utf-8') as f:json.dump(value,f,ensure_ascii=False,indent=2);f.write('\n')
-    if private:os.chmod(tmp,0o600)
-    tmp.replace(path)
+    tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,mode)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as f:
+            json.dump(value,f,ensure_ascii=False,indent=2);f.write('\n')
+            f.flush();os.fsync(f.fileno())
+        if private:os.chmod(tmp,0o600)
+        tmp.replace(path)
+        _fsync_dir(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
 def root(start=None):
     if os.environ.get('MONTAGE_PROJECT_ROOT'):return Path(os.environ['MONTAGE_PROJECT_ROOT']).resolve()
     current=Path(start or Path.cwd()).resolve()
@@ -31,7 +71,7 @@ def init():
     return {'project':str(root()),'config':str(p),'initialized':True,'people':len(config['people'])}
 def load():
     p=directory()/'project.json'
-    if not p.exists():raise ValueError('项目尚未初始化：先运行 project.py init，再只补齐 doctor 列出的缺项。')
+    if not p.exists() and not _backup_path(p).exists():raise ValueError('项目尚未初始化：先运行 project.py init，再只补齐 doctor 列出的缺项。')
     cfg=read(p)
     if cfg.get('schema_version',0)>SCHEMA:raise ValueError('此项目配置来自更新版本，请先更新skill；不会重置配置。')
     if cfg.get('schema_version')!=SCHEMA:

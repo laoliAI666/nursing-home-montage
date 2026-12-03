@@ -11,6 +11,8 @@ import time
 import uuid
 
 TERMINAL={'completed','cancelled','timed_out'}
+NON_RETRYABLE_TERMINAL={'completed','cancelled'}
+RETRYABLE={'timed_out','failed','billing_hold','interrupted','needs_input'}
 BLOCKED={'failed','needs_input','interrupted'}
 BILLING_MESSAGE='MiniMax 配音余额不足。充值后点「充值后继续」，工作台会从配音继续。'
 
@@ -135,8 +137,16 @@ class JobQueue:
             pending.sort(key=lambda row: row['id'] != head['id'])
         positions = {row['id']: i for i, row in enumerate(
             (row for row in pending if row['kind'] != 'planning'), start=1)}
+        cleaned_tasks = {}
+        for x in data['items']:
+            tid = x.get('taskId')
+            if tid and tid != 'reference' and x.get('status') in RETRYABLE and tid not in cleaned_tasks:
+                try:
+                    cleaned_tasks[tid] = bool(self.app.task(tid).get('intermediatesCleaned'))
+                except (OSError, ValueError):
+                    cleaned_tasks[tid] = False
         fields=('id','taskId','index','kind','sequence','personName','number','title','status','phase','message','created','updated','deadline','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
-        return {'items':[{k:x.get(k) for k in fields}|{'position':positions.get(x['id']),'answerSaved':bool(x.get('answer'))} for x in data['items']],
+        return {'items':[{k:x.get(k) for k in fields}|{'position':positions.get(x['id']),'answerSaved':bool(x.get('answer')),'intermediatesCleaned':cleaned_tasks.get(x.get('taskId'),False)} for x in data['items']],
                 'headId':head['id'] if head else None,'waiting':sum(x['status']=='queued' and x['id'] in positions for x in pending),'paused':bool(head and head['status'] in BLOCKED),
                 'busy':bool(head and (head['status'] in ('assigned','running','stopping') or not head.get('settled'))),
                 'coordinator':'local' if self.app.workbench_host == 'local' else 'native-subagent','total':len(positions)}
@@ -144,12 +154,24 @@ class JobQueue:
     def for_task(self,ident):
         return [x for x in self.data()['items'] if x.get('taskId')==ident and x['kind']=='video']
 
-    def sync_task(self,ident):
+    def _finalize_after_tx(self, task_id, item_index):
+        try:
+            res = self.app.archive.finalize_video(task_id, item_index)
+            if res.get('finalized') and res.get('releasedBytes'):
+                mb = res['releasedBytes'] / (1024 * 1024)
+                self.app.event(task_id, f"第 {item_index + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
+        except Exception as exc:
+            self.app.event(task_id, f"第 {item_index + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
+        with self.app.transaction():
+            self.sync_task(task_id)
+
+    def sync_task(self,ident,*,defer_cleanup=False):
         if ident=='reference':return
-        rows=self.for_task(ident)
+        all_items=self.data()['items']
+        rows=[x for x in all_items if x.get('taskId')==ident and x['kind']=='video']
         if not rows:return
         original=self.app.task(ident)
-        planner=next((x for x in self.data()['items'] if x['taskId']==ident and x['kind']=='planning'),None)
+        planner=next((x for x in all_items if x['taskId']==ident and x['kind']=='planning'),None)
         if planner and not(planner['status'] in TERMINAL and planner.get('settled')):
             status='running' if planner['status'] in ('assigned','completed') else planner['status']
             self.app.update(ident,status=status,phase=min(1,planner.get('phase',0)),message=planner['message'],completedCount=0,activeItemId=planner['id'],question=planner.get('question'))
@@ -171,8 +193,9 @@ class JobQueue:
         message=f"已完成 {completed}/{len(rows)} 条 · "+current['message']
         patch={'status':status,'message':message,'phase':current.get('phase',0),'completedCount':completed,'activeItemId':current['id'],'question':current.get('question') if status=='needs_input' else None}
         if any(original.get(k)!=v for k,v in patch.items()):self.app.update(ident,**patch)
-        all_settled = all(r.get('settled') and r['status'] in TERMINAL for r in rows)
-        if all_settled and status in ('completed', 'partial'):
+        batch_rows = [r for r in all_items if r.get('taskId') == ident and r.get('kind') in ('video', 'planning')]
+        all_non_retryable = bool(batch_rows) and all(r.get('settled') and r['status'] in NON_RETRYABLE_TERMINAL for r in batch_rows)
+        if not defer_cleanup and all_non_retryable and status in ('completed', 'partial'):
             try:
                 self.app.archive.cleanup_batch_intermediates(ident)
             except Exception:
@@ -184,24 +207,65 @@ class JobQueue:
         return self.claim(head['kind'], local=local)
 
     def claim(self,kind='video',local=None):
-        with self.app.transaction():
-            data=self.data();head=self.head(data)
-            if not head or head['kind']!=kind or head['status']!='queued':return None
-            if kind in ('video','planning') and bool(local) != (self.app.workbench_host == 'local'):return None
-            if kind=='video' and self.app.task(head['taskId']).get('planningRequired'):
-                self.app.planning.verify(self.app.task(head['taskId']))
-            if head.get('answer') and 'answerQuestion' not in head:
-                head['answerQuestion']=self.previous_answer_question(head)
-            head.update(status='assigned',settled=False,lease='run_'+secrets.token_urlsafe(24),generation=head.get('generation',0)+1,assigned=time.time(),updated=time.time(),message='正在派发整批策划子 Agent' if kind=='planning' else '正在交给 Agent 制作' if kind=='video' else '正在启动首帧更新')
-            head.pop('platformAgentId',None);head.pop('workerId',None)
-            head.pop('started',None)
-            head.pop('localExecution',None)
-            if local:
-                head['localExecution']=local
-                head['message']='独立制作已领取队首'
-            self.save(data);self.sync_task(head['taskId'])
-            if kind in ('video','planning') and not local:self.write_dispatch(head)
-            return dict(head)
+        for _ in range(3):
+            pre_head = self.head()
+            if not pre_head or pre_head['kind'] != kind or pre_head['status'] != 'queued':
+                return None
+            if kind in ('video', 'planning') and bool(local) != (self.app.workbench_host == 'local'):
+                return None
+            verified_key = None
+            verify_error = None
+            if kind == 'video':
+                verified_key = (pre_head['id'], pre_head.get('generation', 0))
+                try:
+                    pre_task = self.app.task(pre_head['taskId'])
+                    if pre_task.get('planningRequired'):
+                        self.app.planning.verify(pre_task, target_index=pre_head['index'])
+                except (OSError, ValueError) as exc:
+                    verify_error = exc
+
+            with self.app.transaction():
+                data = self.data()
+                head = self.head(data)
+                if not head or head['kind'] != kind or head['status'] != 'queued':
+                    return None
+                if kind in ('video', 'planning') and bool(local) != (self.app.workbench_host == 'local'):
+                    return None
+                if kind == 'video':
+                    if (head['id'], head.get('generation', 0)) != verified_key:
+                        continue
+                    if verify_error is not None:
+                        reason = self.app.redact(str(verify_error))[:1000]
+                        head.update(
+                            status='failed',
+                            settled=True,
+                            message=f'领取前校验失败：{reason}',
+                            updated=time.time(),
+                        )
+                        self.save(data)
+                        try:
+                            self.sync_task(head['taskId'])
+                            self.app.event(
+                                head['taskId'],
+                                f"第 {head['index'] + 1} 条 · {head.get('personName', '')}：领取前校验失败，已标记失败并释放队列：{reason}",
+                                'error',
+                            )
+                        except (OSError, ValueError):
+                            pass
+                        return None
+                if head.get('answer') and 'answerQuestion' not in head:
+                    head['answerQuestion'] = self.previous_answer_question(head)
+                head.update(status='assigned',settled=False,lease='run_'+secrets.token_urlsafe(24),generation=head.get('generation',0)+1,assigned=time.time(),updated=time.time(),message='正在派发整批策划子 Agent' if kind=='planning' else '正在交给 Agent 制作' if kind=='video' else '正在启动首帧更新')
+                head.pop('platformAgentId',None);head.pop('workerId',None)
+                head.pop('started',None)
+                head.pop('localExecution',None)
+                if local:
+                    head['localExecution']=local
+                    head['message']='独立制作已领取队首'
+                self.save(data);self.sync_task(head['taskId'])
+                if kind in ('video','planning') and not local:self.write_dispatch(head)
+                return dict(head)
+        return None
 
     def previous_answer_question(self,row):
         if row.get('question'):
@@ -238,17 +302,12 @@ class JobQueue:
                 row['timeoutMinutes']=self.app.models.production_timeout()
                 row['deadline']=row['started']+row['timeoutMinutes']*60
             self.mark_expired(row,now)
-            self.save(data);self.sync_task(row['taskId'])
-            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
-                try:
-                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
-                    if res.get('finalized') and res.get('releasedBytes'):
-                        mb = res['releasedBytes'] / (1024 * 1024)
-                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
-                except Exception as exc:
-                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
-                self.sync_task(row['taskId'])
-            return row
+            should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            task_id, item_index = row['taskId'], row['index']
+            self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
+        if should_finalize:
+            self._finalize_after_tx(task_id, item_index)
+        return row
 
     def mark_expired(self,row,now):
         if row['status'] not in ('assigned','running') or row.get('settled') or now<row.get('deadline',float('inf')):
@@ -333,17 +392,12 @@ class JobQueue:
                 row.setdefault('answerQuestion',row.get('question'))
                 row.update(status='queued',message='补充已保存，继续当前序号',answerPending=False,question=None)
                 row.pop('deadline',None);row.pop('timeoutMinutes',None)
-            self.save(data);self.sync_task(row['taskId'])
-            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
-                try:
-                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
-                    if res.get('finalized') and res.get('releasedBytes'):
-                        mb = res['releasedBytes'] / (1024 * 1024)
-                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
-                except Exception as exc:
-                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
-                self.sync_task(row['taskId'])
-            return row
+            should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            task_id, item_index = row['taskId'], row['index']
+            self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
+        if should_finalize:
+            self._finalize_after_tx(task_id, item_index)
+        return row
 
     def action(self,ident,action,answer=None):
         with self.app.transaction():
@@ -355,6 +409,10 @@ class JobQueue:
                 if row['kind']=='cover':self.cover_state(row,row['status'],row['message'])
             elif action in ('retry','answer'):
                 self.app.archive.ensure_available(row['taskId'])
+                if row['taskId'] != 'reference' and row.get('kind') in ('video', 'planning'):
+                    task_doc = self.app.task(row['taskId'])
+                    if task_doc.get('intermediatesCleaned'):
+                        raise ValueError('本批共享中间材料已清理，无法继续重试，请新建批次制作')
                 if action == 'retry' and row['status'] == 'billing_hold' and row.get('settled'):
                     # Resume this batch's held MiniMax rows in their original FIFO order.
                     for held in data['items']:
@@ -392,17 +450,12 @@ class JobQueue:
                     return current
                 row.update(recoveryRequested=True,recoveryDispatched=False,recoveryRequestedAt=time.time(),recoveryState='pending',updated=time.time())
             else:raise ValueError('不支持这个队列操作')
-            self.save(data);self.sync_task(row['taskId'])
-            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
-                try:
-                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
-                    if res.get('finalized') and res.get('releasedBytes'):
-                        mb = res['releasedBytes'] / (1024 * 1024)
-                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
-                except Exception as exc:
-                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
-                self.sync_task(row['taskId'])
-            return row
+            should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            task_id, item_index = row['taskId'], row['index']
+            self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
+        if should_finalize:
+            self._finalize_after_tx(task_id, item_index)
+        return row
 
     def recover(self,ident,lease,evidence,local=None):
         with self.app.transaction():
@@ -436,17 +489,12 @@ class JobQueue:
                 status='queued';message='本地服务重启，按原序号恢复检查点'
             row.update(status=status,settled=True,recoveryRequested=False,recoveryState='responded',message=message,recoveryEvidence=str(evidence)[:1000],updated=time.time())
             row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':local['id'] if local else row.get('platformAgentId'),'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':status,'ended':time.time(),'recovered':True})
-            self.save(data);self.sync_task(row['taskId'])
-            if row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled'):
-                try:
-                    res = self.app.archive.finalize_video(row['taskId'], row['index'])
-                    if res.get('finalized') and res.get('releasedBytes'):
-                        mb = res['releasedBytes'] / (1024 * 1024)
-                        self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
-                except Exception as exc:
-                    self.app.event(row['taskId'], f"第 {row['index'] + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
-                self.sync_task(row['taskId'])
-            return row
+            should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            task_id, item_index = row['taskId'], row['index']
+            self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
+        if should_finalize:
+            self._finalize_after_tx(task_id, item_index)
+        return row
 
     def task_action(self,task_id,action,answer=None):
         rows=[x for x in self.data()['items'] if x['taskId']==task_id and x['kind'] in ('video','planning')]
