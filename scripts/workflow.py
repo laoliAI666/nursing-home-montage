@@ -751,15 +751,20 @@ def evaluate_dialect_alignment(text, recognized, dialect):
     return passed, report
 
 
-def _nasal_skeleton(syllable):
+def _fuzzy_phonetic_skeleton(syllable):
+    """Normalize Mandarin front/back nasals (in/ing, en/eng, an/ang) and retroflex initials (zh/z, ch/c, sh/s)."""
     s = str(syllable or '').lower()
+    for prefix, repl in (('zh', 'z'), ('ch', 'c'), ('sh', 's')):
+        if s.startswith(prefix):
+            s = repl + s[2:]
+            break
     for suffix in ('ing', 'eng', 'ang'):
         if s.endswith(suffix):
             return s[:-1]
     return s
 
 
-def _is_fuzzy_nasal_diff(diff_item, normalized_text):
+def _is_fuzzy_phonetic_diff(diff_item, normalized_text):
     if diff_item.get('op') != 'replace':
         return False
     exp_list = diff_item.get('expected') or []
@@ -771,9 +776,22 @@ def _is_fuzzy_nasal_diff(diff_item, normalized_text):
     if start < 0 or end > len(normalized_text) or (end - start) != len(exp_list):
         return False
     disputed = normalized_text[start:end]
+    # Strictly forbid fuzzy phonetic tolerance on any numeral character (e.g. 十/四).
     if any(ch in _NUMERAL_CHARS for ch in disputed):
         return False
-    return all(ep == ap or _nasal_skeleton(ep) == _nasal_skeleton(ap) for ep, ap in zip(exp_list, act_list))
+    return all(ep == ap or _fuzzy_phonetic_skeleton(ep) == _fuzzy_phonetic_skeleton(ap) for ep, ap in zip(exp_list, act_list))
+
+
+def _split_hard_and_fuzzy_diffs(diff_list, normalized_text, expected_len):
+    if not diff_list or len(normalized_text) != expected_len:
+        return list(diff_list or []), []
+    hard, fuzzy = [], []
+    for d in diff_list:
+        if _is_fuzzy_phonetic_diff(d, normalized_text):
+            fuzzy.append(d)
+        else:
+            hard.append(d)
+    return hard, fuzzy
 
 
 def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
@@ -828,11 +846,19 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
         if not result['passed']:raise SpeechAlignmentError('Speech content or numeric timing needs review; see '+str(cached))
         return result
 
-    if diff and retry_prompt and retry_prompt!=prompt:
-        first_diff=diff
-        rows,recognized,diff=recognize(retry_prompt)
-    keyword_retry=None
     normalized=clean(text)
+    def _rank(d_list):
+        h_d, _ = _split_hard_and_fuzzy_diffs(d_list, normalized, len(expected))
+        return (len(h_d), len(d_list))
+
+    if diff and retry_prompt and retry_prompt!=prompt:
+        r_rows,r_rec,r_diff=recognize(retry_prompt)
+        if _rank(r_diff) <= _rank(diff):
+            first_diff=diff
+            rows,recognized,diff=r_rows,r_rec,r_diff
+        else:
+            first_diff=r_diff
+    keyword_retry=None
     if (diff and len(diff)<=4 and len(normalized)==len(expected)
             and all(d['op']=='replace' and 1<=len(d['expected'])==len(d['recognized'])<=2 for d in diff)):
         # Recheck neighboring words on the same audio. Require an exact full
@@ -849,14 +875,16 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
         if hints:
             hotwords='，'.join(dict.fromkeys(hints))
             keyword_retry={'priorDifferences':diff,'hotwords':hotwords}
-            rows,recognized,diff=recognize('',hotwords)
-    fuzzy_nasal=[]
-    hard_diff=diff
-    if diff and len(normalized)==len(expected) and all(_is_fuzzy_nasal_diff(d, normalized) for d in diff):
-        fuzzy_nasal=list(diff)
-        hard_diff=[]
+            k_rows,k_rec,k_diff=recognize('',hotwords)
+            if _rank(k_diff) <= _rank(diff):
+                rows,recognized,diff=k_rows,k_rec,k_diff
+    hard_diff, fuzzy_tolerated = _split_hard_and_fuzzy_diffs(diff, normalized, len(expected))
+    if hard_diff:
+        fuzzy_tolerated = []
     result={'sha256':sha(audio),'textSha256':digest(text),'expected':text,'recognized':recognized,'differences':hard_diff,'passed':bool(expected) and not hard_diff,'method':'local faster-whisper medium word alignment with simplified Chinese and numeral normalization','humanListeningPerformed':False,'segments':rows}
-    if fuzzy_nasal:result['fuzzyNasalTolerated']=fuzzy_nasal
+    if fuzzy_tolerated:
+        result['fuzzyPhoneticTolerated']=fuzzy_tolerated
+        result['fuzzyNasalTolerated']=fuzzy_tolerated
     if first_diff is not None:result['properNameRetry']={'firstDifferences':first_diff,'prompt':retry_prompt}
     if keyword_retry is not None:result['keywordRetry']=keyword_retry
     if not hard_diff:

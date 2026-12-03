@@ -195,15 +195,19 @@ def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean
     return mapped
 
 
-def _nasal_skeleton(syllable):
+def _fuzzy_phonetic_skeleton(syllable):
     s = str(syllable or '').lower()
+    for prefix, repl in (('zh', 'z'), ('ch', 'c'), ('sh', 's')):
+        if s.startswith(prefix):
+            s = repl + s[2:]
+            break
     for suffix in ('ing', 'eng', 'ang'):
         if s.endswith(suffix):
             return s[:-1]
     return s
 
 
-def _fuzzy_nasal_equal(actual, expected, phonemes):
+def _fuzzy_phonetic_equal(actual, expected, phonemes):
     if len(actual) != len(expected):
         return False
     act_ph = phonemes(actual)
@@ -214,7 +218,7 @@ def _fuzzy_nasal_equal(actual, expected, phonemes):
     for ch, ap, ep in zip(expected, act_ph, exp_ph):
         if ap == ep:
             continue
-        if ch in numerals or _nasal_skeleton(ap) != _nasal_skeleton(ep):
+        if ch in numerals or _fuzzy_phonetic_skeleton(ap) != _fuzzy_phonetic_skeleton(ep):
             return False
     return True
 
@@ -240,7 +244,7 @@ def character_map(data, text, clean, phonemes):
     actual=''.join(c['c'] for c in chars);expected=clean(text)
     if len(actual)==len(expected) and phonemes(actual)==phonemes(expected):
         return chars
-    if _fuzzy_nasal_equal(actual, expected, phonemes):
+    if _fuzzy_phonetic_equal(actual, expected, phonemes):
         for idx, ch in enumerate(expected):
             chars[idx]['c'] = ch
         return chars
