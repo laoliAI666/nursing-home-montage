@@ -1000,10 +1000,16 @@ class Editor:
         if not sentences:
             return
         locked_last = False
-        # Bound Mandarin closing hook stays verbatim (stripped of parentheses) as the CTA subtitle.
+        # Bound Mandarin closing hook stays verbatim as the CTA subtitle only when the final
+        # sentence is a standalone CTA hook; if the model merged body content + hook into one
+        # sentence, do NOT truncate its subtitleText with the short hook alone.
         if bound_hook and sentences[-1].get('kind') == 'cta':
-            sentences[-1]['subtitleText'] = strip_parenthetical(bound_hook).strip()
-            locked_last = True
+            clean_hook = strip_parenthetical(bound_hook).strip()
+            n_spk = len(re.sub(r'[^\u4e00-\u9fff0-9a-zA-Z]', '', strip_parenthetical(sentences[-1].get('text', ''))))
+            n_hook = len(re.sub(r'[^\u4e00-\u9fff0-9a-zA-Z]', '', clean_hook))
+            if clean_hook and (n_spk < 10 or n_hook >= n_spk * 0.78):
+                sentences[-1]['subtitleText'] = clean_hook
+                locked_last = True
         for s in sentences:
             if isinstance(s.get('subtitleText'), str):
                 s['subtitleText'] = strip_parenthetical(s['subtitleText']).strip()

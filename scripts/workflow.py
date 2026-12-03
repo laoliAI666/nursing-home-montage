@@ -269,10 +269,16 @@ def validate_plan(job):
         if 'subtitleText' in s and s['subtitleText'] is not None:
             if not isinstance(s['subtitleText'],str) or not clean(s['subtitleText']):raise ValueError('Subtitle text cannot be empty')
             dialect_code=str(cfg.get('voice',{}).get('dialect') or '').strip().lower()
-            if dialect_code and not (i==len(plan['sentences'])-1 and kind=='cta' and plan.get('closingHookSelection')):
-                from voice_dialects import mandarin_subtitle_issue
-                sub_err=mandarin_subtitle_issue(s['subtitleText'],s['text'],dialect_code)
-                if sub_err:raise ValueError(f'sentences[{i}].subtitleText 不合格：{sub_err}')
+            if dialect_code:
+                is_locked_cta=i==len(plan['sentences'])-1 and kind=='cta' and bool(plan.get('closingHookSelection'))
+                if is_locked_cta:
+                    n_spk=len(clean(s['text']));n_sub=len(clean(s['subtitleText']))
+                    if n_spk>=10 and n_sub<n_spk*0.72:
+                        raise ValueError(f'sentences[{i}].subtitleText 不合格：标准普通话字幕字数（{n_sub} 字）明显少于原口播（{n_spk} 字），存在漏句导致字幕断档风险；请补全整句普通话字幕。')
+                else:
+                    from voice_dialects import mandarin_subtitle_issue
+                    sub_err=mandarin_subtitle_issue(s['subtitleText'],s['text'],dialect_code)
+                    if sub_err:raise ValueError(f'sentences[{i}].subtitleText 不合格：{sub_err}')
         expected_caption_clean=clean(s['subtitleText']) if s.get('subtitleText') else clean(s['text'])
         if s.get('captions') and ''.join(clean(c['text']) for c in s['captions'])!=expected_caption_clean:raise ValueError('Captions must cover the complete original sentence')
         for c in s.get('captions',[]):
@@ -745,6 +751,31 @@ def evaluate_dialect_alignment(text, recognized, dialect):
     return passed, report
 
 
+def _nasal_skeleton(syllable):
+    s = str(syllable or '').lower()
+    for suffix in ('ing', 'eng', 'ang'):
+        if s.endswith(suffix):
+            return s[:-1]
+    return s
+
+
+def _is_fuzzy_nasal_diff(diff_item, normalized_text):
+    if diff_item.get('op') != 'replace':
+        return False
+    exp_list = diff_item.get('expected') or []
+    act_list = diff_item.get('recognized') or []
+    if not exp_list or len(exp_list) != len(act_list):
+        return False
+    rng = diff_item.get('expectedRange') or [0, 0]
+    start, end = int(rng[0]), int(rng[1])
+    if start < 0 or end > len(normalized_text) or (end - start) != len(exp_list):
+        return False
+    disputed = normalized_text[start:end]
+    if any(ch in _NUMERAL_CHARS for ch in disputed):
+        return False
+    return all(ep == ap or _nasal_skeleton(ep) == _nasal_skeleton(ap) for ep, ap in zip(exp_list, act_list))
+
+
 def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
     from faster_whisper import WhisperModel
     import difflib
@@ -819,10 +850,16 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
             hotwords='，'.join(dict.fromkeys(hints))
             keyword_retry={'priorDifferences':diff,'hotwords':hotwords}
             rows,recognized,diff=recognize('',hotwords)
-    result={'sha256':sha(audio),'textSha256':digest(text),'expected':text,'recognized':recognized,'differences':diff,'passed':bool(expected) and not diff,'method':'local faster-whisper medium word alignment with simplified Chinese and numeral normalization','humanListeningPerformed':False,'segments':rows}
+    fuzzy_nasal=[]
+    hard_diff=diff
+    if diff and len(normalized)==len(expected) and all(_is_fuzzy_nasal_diff(d, normalized) for d in diff):
+        fuzzy_nasal=list(diff)
+        hard_diff=[]
+    result={'sha256':sha(audio),'textSha256':digest(text),'expected':text,'recognized':recognized,'differences':hard_diff,'passed':bool(expected) and not hard_diff,'method':'local faster-whisper medium word alignment with simplified Chinese and numeral normalization','humanListeningPerformed':False,'segments':rows}
+    if fuzzy_nasal:result['fuzzyNasalTolerated']=fuzzy_nasal
     if first_diff is not None:result['properNameRetry']={'firstDifferences':first_diff,'prompt':retry_prompt}
     if keyword_retry is not None:result['keywordRetry']=keyword_retry
-    if not diff:
+    if not hard_diff:
         from alignment import character_map
         try:
             character_map(result,text,clean,phonemes);result['numericMapping']={'passed':True,'method':'joined numeric tokens with measured group intervals'}
