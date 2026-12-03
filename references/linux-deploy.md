@@ -232,9 +232,9 @@ sqlite3 /srv/montage-project/.montage/workbench/workbench.db \
   ".backup '/var/backups/montage/workbench-$(date +%F).db'"
 ```
 
-6. **在线自动升级、GitHub Actions 持续部署与自动回滚**：
-   - **GitHub Actions 自动推送部署（推荐用于国内云服务器）**：仓库内置 `.github/workflows/deploy.yml` 与 `scripts/deploy/remote-deploy.py`。在 GitHub 仓库 `Settings → Secrets and variables → Actions` 配置 `DEPLOY_HOST`（公网 IP）、`DEPLOY_USER`（默认 `montage`）、`DEPLOY_SSH_KEY`（`setup-linux.sh` 生成的私钥）后，每次推送 `main`、发布 Release 或在 GitHub 网页手动点击 `Run workflow` 时，云端 runner 会先跑语法/导入预检，再直接通过 `scp` 推送纯运行包到服务器（彻底绕开国内直连 GitHub 慢的问题），远程先查 `/api/internal/blockers` 确保无活跃付费任务，再原子替换并写入 `pending_boot.json` 接入 `boot_guard.py` 崩溃回滚，最后校验 `/healthz` 就绪。若不想每次推 `main` 自动发布，可在仓库 Variables 中设置 `AUTO_DEPLOY_ON_PUSH=false` 改为仅在发布 Release 或手动触发时部署。
-   - **Web 界面在线一键升级**：工作台亦支持从官方 GitHub 正式 Release 在线升级，替换前自动校验 `SHA256SUMS`（支持可选 `SHA256SUMS.sig` Ed25519 公钥验签）、全量 `py_compile` 语法检查与核心模块只读导入预检；
+6. **在线自动升级、测试环境 GitHub Actions 持续部署与自动回滚**：
+   - **测试环境 GitHub Actions 自动推送部署（仅限开发/测试服务器，禁止用于正式生产环境）**：仓库内置 `.github/workflows/deploy.yml` 与 `scripts/deploy/remote-deploy.py`，仅用于开发测试机快速验证。在 GitHub 仓库 `Settings → Secrets and variables → Actions` 配置 `DEPLOY_HOST`、`DEPLOY_USER`（默认 `montage`）、`DEPLOY_SSH_KEY` 后，推送 `main`、发布 Release 或手动点击 `Run workflow` 会先跑语法/导入预检，再通过 `scp` 推送纯运行包到测试机，经 `/api/internal/blockers` 拦截活跃任务后原子替换并接入 `boot_guard.py` 自动回滚。不需要时可设 `AUTO_DEPLOY_ON_PUSH=false` 暂停自动推，或直接删除 `DEPLOY_HOST`/`DEPLOY_SSH_KEY` 彻底停用（流水线将自动降级为仅做语法预检）。
+   - **正式生产环境升级（唯一允许方式：Web 界面在线一键升级）**：正式上线后的生产服务器**严禁配置 CI 自动推送覆盖**，统一由管理员在工作台界面通过内置更新器从官方 GitHub 正式 Release 检查并触发升级，替换前自动校验 `SHA256SUMS`（支持可选 `SHA256SUMS.sig` Ed25519 公钥验签）、全量 `py_compile` 语法检查与核心模块只读导入预检；
    - 在 `boot_guard.py` + `systemd` 托管下，若升级后新版连续 2 次启动失败未能写入健康标记，守护进程自动从 `.montage/updates/backups/` 原子回滚并重新拉起旧版。
    - 如个别云服务器需要网络代理或镜像前缀，可在 `systemd` 服务 `[Service]` 中按需添加：
      - `Environment=HTTPS_PROXY=http://127.0.0.1:7890`

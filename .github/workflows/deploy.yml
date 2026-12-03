@@ -1,3 +1,6 @@
+# NOTE: Remote SSH auto-deploy in this workflow is STRICTLY for development / staging
+# test servers ONLY. Formal production servers MUST NOT use CI push-overwrites and
+# should upgrade exclusively via the workbench's built-in GitHub Release updater.
 name: Verify & Deploy Linux Workbench
 
 on:
