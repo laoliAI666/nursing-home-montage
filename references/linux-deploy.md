@@ -50,8 +50,8 @@ sudo apt-get install -y --no-install-recommends \
   libpango-1.0-0 libcairo2 libexpat1 libfontconfig1 libdbus-1-3 \
   libasound2t64 || sudo apt-get install -y libasound2
 
-# 安装 Node.js 20 LTS（用于封面与画面渲染）
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# 安装 Node.js 22 LTS（HyperFrames >= 0.9.44 要求 Node >= 22）
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
 
 # 安装 uv 并软链至 /usr/local/bin/uv（避免 systemd 找不到 ~/.local/bin/uv）

@@ -122,9 +122,9 @@ apt-get install -y --no-install-recommends \
   libpango-1.0-0 libcairo2 libexpat1 libfontconfig1 libdbus-1-3 \
   "$ASOUND_PKG"
 
-echo "==> [2/8] 检查 Node.js 20 LTS..."
-if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt 20 ]]; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+echo "==> [2/8] 检查 Node.js 22 LTS..."
+if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt 22 ]]; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y nodejs
 fi
 
@@ -171,7 +171,8 @@ if [[ "$MEM_GB" -lt 12 && "$SWAP_KB" -lt 3500000 ]]; then
   fi
 fi
 
-echo "==> [5/8] 预装 Python 3.11、HyperFrames@${HYPERFRAMES_VERSION} 与共享虚拟环境..."
+echo "==> [5/8] 预装 Python 3.11、HyperFrames@${HYPERFRAMES_VERSION}、无头 Chromium 与共享虚拟环境..."
+cd "$PROJECT_DIR"
 SKILL_DIR="$PROJECT_DIR/.agents/skills/nursing-home-montage"
 sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
   UV_CACHE_DIR="$PROJECT_DIR/.montage/workbench/uv-cache" \
@@ -179,6 +180,8 @@ sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
 
 sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
   npx --yes "hyperframes@${HYPERFRAMES_VERSION}" --version >/dev/null
+sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
+  npx --yes "hyperframes@${HYPERFRAMES_VERSION}" browser ensure
 
 if [[ -d "$SKILL_DIR" ]]; then
   sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
