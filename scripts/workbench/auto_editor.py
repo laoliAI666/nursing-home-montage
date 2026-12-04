@@ -1508,6 +1508,8 @@ class Editor:
             r'黑屏|全黑|裂图|破图|空白画面|错人|换人|脸部严重变形|严重裁切|严重遮挡|'
             r'角标.*错|标签.*错|室内.*户外|户外.*室内|场景.*不符|指鹿为马|图文严重不符'
         )
+        _BENIGN_WARNING_RE = re.compile(r'无明显|未见明显|无异常|无硬缺陷|无错配|无冲突|清晰可读|合规|正常过渡')
+        _ACTIONABLE_WARNING_RE = re.compile(r'建议|提醒|注意|偏弱|略|模糊|裁切|遮挡|突兀|重叠|闪切|不符|错位|异常|变形')
 
         def inspect(visuals):
             ids = [ident for ident, _ in visuals]
@@ -1519,8 +1521,9 @@ class Editor:
                 + '错挂具体场所角标（如室内大厅或餐桌却挂“户外休闲广场”角标，category="wrong_scene_label"）、'
                 + '数字人错人或严重畸变（wrong_person）、字幕/标题被严重裁切或遮挡导致不可读（severe_occlusion）。\n'
                 + '2) 【不得误杀】合法背景垫镜（口播讲服务/区位/医疗/费用，画面放院区大堂/走廊/公区通用空镜，角标为抽象主题词如“医养配套/交通区位/院内生活”或无角标）完全合规，'
-                + '单帧自然眨眼或同场景静态过渡也不算硬缺陷，如有建议仅写入 warnings 且 ok 保持 true。\n'
-                + '返回 JSON {"ok":true,"seen":["F1"],"blocking":[{"frame":"F1","time":1.2,"category":"wrong_scene_label","reason":"具体原因"}],"warnings":[],"note":"具体可见观察"}。',
+                + '单帧自然眨眼或同场景静态过渡也不算硬缺陷。\n'
+                + '3) 【warnings 降噪】warnings 仅填写确实需要人工留意的轻微瑕疵或优化建议；完全正常、合规无异常的帧不要写入 warnings，留空数组 [] 即可。\n'
+                + '返回 JSON {"ok":true,"seen":["F1"],"blocking":[],"warnings":[],"note":"具体可见观察"}。',
                 {'frames': ids, 'seconds': sec_map, 'context': context},
                 visuals,
             )
@@ -1559,7 +1562,10 @@ class Editor:
                     findings.append(f"【待核查硬缺陷】{prefix + '：' if prefix else ''}{b['reason']}")
                 for w in raw_warnings:
                     if isinstance(w, str) and w.strip():
-                        findings.append(w.strip()[:500])
+                        w_clean = w.strip()[:500]
+                        if _BENIGN_WARNING_RE.search(w_clean) and not _ACTIONABLE_WARNING_RE.search(w_clean):
+                            continue
+                        findings.append(w_clean)
                 if result.get('ok') is False and not parsed_blocking and not raw_warnings and note:
                     findings.append(note[:600])
                 if parsed_blocking or result.get('ok') is False:
