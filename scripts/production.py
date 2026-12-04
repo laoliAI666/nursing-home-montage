@@ -284,12 +284,37 @@ def verify(job):
     black=run(['ffmpeg','-hide_banner','-i',video,'-vf',f'crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect=d=0.06:pix_th=0.1:pic_th=0.98','-an','-f','null','-']).stderr
     events=[s for s in black.splitlines() if 'black_start:' in s]
     if events:raise RuntimeError('Black frames in actual footage: '+str(events))
+    # Also inspect a background-only strip avoiding digital-human overlay rectangles so an avatar cannot mask black footage.
+    bg_crop = None
+    bg_events = []
+    avatars_list = read(job/'avatars.json') if (job/'avatars.json').is_file() else []
+    if avatars_list:
+        min_av_y = min(int(a.get('y', py + ph)) for a in avatars_list)
+        max_av_x = max(int(a.get('x', 0) + a.get('width', 0)) for a in avatars_list)
+        min_av_x = min(int(a.get('x', pw)) for a in avatars_list)
+        # Prefer clean horizontal band above avatar (below header/chapter area)
+        band_top = max(int(py) + 40, 460)
+        band_bot = min(int(py + ph) - 20, min_av_y - 16)
+        if band_bot - band_top >= 180:
+            bg_crop = [int(pw * 0.72) // 2 * 2, int(band_bot - band_top) // 2 * 2, int(px + pw * 0.14) // 2 * 2, int(band_top) // 2 * 2]
+        elif min_av_x - int(px) >= 240:
+            bg_crop = [int((min_av_x - int(px)) * 0.8) // 2 * 2, int(min(ph * 0.6, 520)) // 2 * 2, int(px + 24) // 2 * 2, int(py + 80) // 2 * 2]
+        elif int(px + pw) - max_av_x >= 240:
+            bg_crop = [int((int(px + pw) - max_av_x) * 0.8) // 2 * 2, int(min(ph * 0.6, 520)) // 2 * 2, int(max_av_x + 20) // 2 * 2, int(py + 80) // 2 * 2]
+        if bg_crop and bg_crop[0] >= 120 and bg_crop[1] >= 120:
+            bg_black = run(['ffmpeg','-hide_banner','-i',video,'-vf',f'crop={bg_crop[0]}:{bg_crop[1]}:{bg_crop[2]}:{bg_crop[3]},blackdetect=d=0.06:pix_th=0.1:pic_th=0.98','-an','-f','null','-']).stderr
+            bg_events = [s for s in bg_black.splitlines() if 'black_start:' in s]
+            if bg_events:
+                raise RuntimeError('Black frames in background footage (avatar-clear region): ' + str(bg_events))
     qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
     frames=[]
     for i,t in enumerate(sorted(set(max(0,min(total-1/30,x)) for x in times))):
         out=qc/f'frame-{i:02}-{t:.3f}s.jpg';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1','-q:v','5',out]);frames.append(str(out))
-    report={'video':str(video),'sha256':sha(video),'duration':float(m['format']['duration']),'frames':round(total*30),'width':1080,'height':1920,'fps':30,'audio':lev,'tailAfterAudio':tail,'fullDecode':True,'centralFootageBlackEvents':events,'renderedReviewFrames':frames,'visualReviewPending':True,'humanListeningPerformed':False}
-    report['footageBlackCheckCrop']=crop;report['template']=settings(job).get('template',{}).get('id','fullscreen-orange')
+    report={'video':str(video),'sha256':sha(video),'duration':float(m['format']['duration']),'frames':round(total*30),'width':1080,'height':1920,'fps':30,'audio':lev,'tailAfterAudio':tail,'fullDecode':True,'centralFootageBlackEvents':events,'backgroundFootageBlackEvents':bg_events,'renderedReviewFrames':frames,'visualReviewPending':True,'humanListeningPerformed':False}
+    report['footageBlackCheckCrop']=crop
+    if bg_crop:
+        report['backgroundBlackCheckCrop']=bg_crop
+    report['template']=settings(job).get('template',{}).get('id','fullscreen-orange')
     report['reviewCoverage']={'shots':len(read(job/'shot-list.json')),'captions':len(read(job/'captions.json')),'allSampleFramesRequired':True}
     report['reviewStatus']={'speechContent':'independent-ASR','listening':'not-recorded','visualLipSync':'not-recorded','providerAudioAlignment':'separate-from-visual-lip-sync'}
     music=read(job/'bgm-timeline.json');report['music']={'enabled':music.get('enabled',False),'audio':music.get('audio'),'sourceFrozen':bool(settings(job).get('music',{}).get('resource'))}

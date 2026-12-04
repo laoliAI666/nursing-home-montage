@@ -111,12 +111,28 @@ class MaterialPreparation:
             }
         ready = self._asset_ready(asset, entry)
         status = "running" if is_analyzing else ("blocked" if entry.get("blocked") else ("ready" if ready else "pending"))
+        from media_normalize import classify_media_semantics
+        sem = (
+            classify_media_semantics(
+                str(entry.get("description") or ""),
+                asset.get("name", ""),
+                scene_type=entry.get("sceneType"),
+                generic_safe=entry.get("genericSafe"),
+            )
+            if asset["kind"] in MEDIA_KINDS and ready
+            else {"sceneType": entry.get("sceneType") or "", "genericSafe": bool(entry.get("genericSafe"))}
+        )
         return {
             "status": status,
             "description": str(entry.get("description") or ""),
             "motion": bool(entry.get("motion")) if asset["kind"] == "video" else False,
             "width": entry.get("width"),
             "height": entry.get("height"),
+            "rotation": int(entry.get("rotation") or 0),
+            "lowRes": bool(entry.get("lowRes")),
+            "needsTranscode": bool(entry.get("needsTranscode")),
+            "sceneType": sem["sceneType"],
+            "genericSafe": sem["genericSafe"],
             "duration": entry.get("duration"),
             "textLength": int(entry.get("textLength") or 0),
             "textPreview": str(entry.get("textPreview") or ""),
@@ -196,6 +212,26 @@ class MaterialPreparation:
                 block_reason = "这家机构有尚未整理的素材，请先完成素材整理再开始制作。"
 
         motion_warning = status == "ready" and len(enabled_videos) > 0 and motion_videos == 0
+        low_res_count = sum(
+            1 for a in enabled_media
+            if isinstance(items.get(a["sha256"]), dict) and items[a["sha256"]].get("lowRes")
+        )
+        coverage_gaps = []
+        if status == "ready" and enabled_media:
+            from media_normalize import compute_coverage_gaps
+            text_corpus = [value.get("description") or ""]
+            for a in enabled_text:
+                entry = items.get(a["sha256"])
+                if isinstance(entry, dict) and entry.get("textPreview"):
+                    text_corpus.append(entry["textPreview"])
+                elif isinstance(entry, dict) and entry.get("fullText"):
+                    text_corpus.append(entry["fullText"])
+            media_entries = []
+            for a in enabled_media:
+                entry = items.get(a["sha256"])
+                if isinstance(entry, dict) and entry.get("description"):
+                    media_entries.append({**entry, "name": a.get("name", "")})
+            coverage_gaps = compute_coverage_gaps(text_corpus, media_entries)
 
         return {
             "institutionId": ident,
@@ -215,6 +251,8 @@ class MaterialPreparation:
             "textCount": len(enabled_text),
             "motionVideoCount": motion_videos,
             "motionWarning": motion_warning,
+            "lowResCount": low_res_count,
+            "coverageGaps": coverage_gaps,
             "editedCount": edited_count,
             "currentName": data.get("currentName", "") if running else "",
             "currentStage": data.get("currentStage", "") if running else "",
@@ -351,19 +389,28 @@ class MaterialPreparation:
             ext = path.suffix.lower()
             if ext in (".txt", ".md", ".docx", ".pdf"):
                 return {"kind": "text", "text": workflow.extract_text(path)}
+            from media_normalize import probe_media_details
             meta = workflow.probe(path)
-            stream = next((x for x in meta.get("streams", []) if x.get("codec_type") == "video"), None)
-            if not stream:
-                raise RuntimeError("未检测到有效画面流：" + asset["name"])
-            return {
-                "kind": "image" if ext in (".jpg", ".jpeg", ".png", ".webp", ".heic") else "video",
-                "width": int(stream.get("width") or 0),
-                "height": int(stream.get("height") or 0),
-                "duration": round(float(meta.get("format", {}).get("duration", 0) or 0), 2),
-            }
+            return probe_media_details(path, meta)
 
-        analyzer_version = "inventory-v2-" + workflow.sha(Path(workflow.__file__))
-        details, _, _ = cache.material(stored, analyze, analyzer_version)
+        analyzer_version = "inventory-v3-" + workflow.sha(Path(workflow.__file__))
+        details, _, content_hash = cache.material(stored, analyze, analyzer_version)
+        if details.get("needsTranscode"):
+            from media_normalize import ensure_compatible_media
+            norm_cache = self.app.pc.directory() / "cache" / "normalized-media"
+            try:
+                working, converted = ensure_compatible_media(
+                    stored,
+                    content_hash,
+                    norm_cache,
+                    rotation=int(details.get("rotation") or 0),
+                    expected_w=int(details.get("width") or 0),
+                    expected_h=int(details.get("height") or 0),
+                )
+                if converted:
+                    details = {**details, "normalizedPath": str(working)}
+            except Exception as exc:
+                raise RuntimeError(f"素材兼容转码失败（{asset['name']}）：{exc}") from exc
         return stored, details
 
     def _extract_local_only(self, ident, pending, data):
@@ -405,6 +452,9 @@ class MaterialPreparation:
                     "kind": asset["kind"],
                     "width": details.get("width"),
                     "height": details.get("height"),
+                    "rotation": int(details.get("rotation") or 0),
+                    "lowRes": bool(details.get("lowRes")),
+                    "needsTranscode": bool(details.get("needsTranscode")),
                     "duration": details.get("duration"),
                 }
 
@@ -484,22 +534,26 @@ class MaterialPreparation:
                     visuals = []
                     for code, asset in candidates.items():
                         stored, details = probed[asset["id"]]
+                        frame_src = Path(details["normalizedPath"]) if details.get("normalizedPath") and Path(details["normalizedPath"]).is_file() else stored
                         duration = float(details.get("duration") or 0)
                         times = (round(0.2 * duration, 3), round(0.65 * duration, 3)) if asset["kind"] == "video" else (None,)
                         for idx, sec in enumerate(times, 1):
-                            raw = read_frame(stored, sec, timeout=45)
+                            raw = read_frame(frame_src, sec, timeout=45)
                             visuals.extend([{"type": "text", "text": f"{code} 图 {idx}"}, image_part(raw)])
                     instruction = (
                         "按素材短编号观察实拍画面。每个编号返回一条客观、简洁的可见内容描述（40–100 字，说明场景、设施或人物活动），"
-                        "视频对照两个时点判断镜头或主体是否有明显移动（motion: true/false）。"
+                        "视频对照两个时点判断镜头或主体是否有明显移动（motion: true/false）；"
+                        "同时标注场景类别 sceneType（exterior/lobby/corridor/lounge/room/dining/garden/activity/medical/bathroom/detail/other 之一）"
+                        "及 genericSafe（true 表示适合作为院区环境/大堂/走廊/公区通用背景空镜，卫生间、门牌、展柜或局部特写填 false）。"
                         "不凭图片推断护理水平、价格或人员身份。"
-                        'JSON {"media":[{"id":"M1","description":"可见细节","motion":true}]}。'
+                        'JSON {"media":[{"id":"M1","description":"可见细节","motion":true,"sceneType":"lobby","genericSafe":true}]}。'
                     )
                     payload = {"media": {code: candidates[code]["kind"] for code in candidates}}
                     response = client.ask(instruction, payload, visuals, max_tokens=2400)
                     rows = response.get("media") if isinstance(response, dict) else None
                     if not isinstance(rows, list):
                         return set()
+                    from media_normalize import classify_media_semantics
                     seen = set()
                     now = time.time()
                     for row in rows:
@@ -512,14 +566,25 @@ class MaterialPreparation:
                         asset = candidates[code]
                         _, details = probed[asset["id"]]
                         sha = asset["sha256"]
+                        sem = classify_media_semantics(
+                            desc.strip(),
+                            asset.get("name", ""),
+                            scene_type=row.get("sceneType"),
+                            generic_safe=row.get("genericSafe") if isinstance(row.get("genericSafe"), bool) else None,
+                        )
                         items[sha] = {
                             "sha256": sha,
                             "kind": asset["kind"],
                             "width": details.get("width"),
                             "height": details.get("height"),
+                            "rotation": int(details.get("rotation") or 0),
+                            "lowRes": bool(details.get("lowRes")),
+                            "needsTranscode": bool(details.get("needsTranscode")),
                             "duration": details.get("duration"),
                             "description": desc.strip()[:MAX_DESCRIPTION_LEN],
                             "motion": asset["kind"] == "video" and row.get("motion") is True,
+                            "sceneType": sem["sceneType"],
+                            "genericSafe": sem["genericSafe"],
                             "blocked": None,
                             "source": "ai",
                             "analyzedAt": now,
@@ -608,12 +673,16 @@ class MaterialPreparation:
                 except Exception:
                     pass
             now = time.time()
+            from media_normalize import classify_media_semantics
+            sem = classify_media_semantics(text, asset.get("name", ""))
             data["items"][sha] = {
                 **prev,
                 "sha256": sha,
                 "kind": asset["kind"],
                 "description": text,
                 "motion": bool(motion) if asset["kind"] == "video" else False,
+                "sceneType": sem["sceneType"],
+                "genericSafe": sem["genericSafe"],
                 "blocked": None,
                 "source": "manual",
                 "analyzedAt": prev.get("analyzedAt") or now,
@@ -627,22 +696,31 @@ class MaterialPreparation:
             return self.app.library.public(value, True)
 
     def cached_media_map(self, ident):
-        """Return sha256 -> {description, motion} map for task execution reuse."""
+        """Return sha256 -> {description, motion, sceneType, genericSafe, lowRes} map for task execution reuse."""
         if not ident:
             return {}
         try:
             data = self._load(ident)
         except Exception:
             return {}
+        from media_normalize import classify_media_semantics
         result = {}
         for sha, entry in (data.get("items") or {}).items():
             if not isinstance(entry, dict):
                 continue
             desc = str(entry.get("description") or "").strip()
             if desc and entry.get("kind") in MEDIA_KINDS:
+                sem = classify_media_semantics(
+                    desc,
+                    scene_type=entry.get("sceneType"),
+                    generic_safe=entry.get("genericSafe") if isinstance(entry.get("genericSafe"), bool) else None,
+                )
                 result[sha] = {
                     "description": desc[:MAX_DESCRIPTION_LEN],
                     "motion": entry.get("kind") == "video" and entry.get("motion") is True,
+                    "sceneType": sem["sceneType"],
+                    "genericSafe": sem["genericSafe"],
+                    "lowRes": bool(entry.get("lowRes")),
                 }
         return result
 

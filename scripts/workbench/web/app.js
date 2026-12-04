@@ -1342,7 +1342,7 @@ async function scan(folder) {const result = await api('/api/scan',{folder});scan
 async function pickFolder(button) {
   await busy(button, async () => {try {const r=await api('/api/pick-folder',{});if(!r.cancelled)await scan(r.folder);}catch(err){notify(err.message,true);}});
 }
-const allowedFile = /\.(mp4|mov|m4v|mkv|avi|webm|jpg|jpeg|png|webp|heic|txt|md|docx|pdf|wav|mp3|m4a|aac|flac|ogg)$/i;
+const allowedFile = /\.(mp4|mov|m4v|mkv|avi|webm|jpg|jpeg|png|webp|heic|heif|txt|md|docx|pdf|wav|mp3|m4a|aac|flac|ogg)$/i;
 async function importFolder(files) {
   const filtered = [...files].filter(f=>allowedFile.test(f.name)&&!(f.webkitRelativePath||f.name).split('/').some(p=>p.startsWith('.')));
   if(!filtered.length){notify('没有可导入的视频、照片、文字或声音文件',true);return;}

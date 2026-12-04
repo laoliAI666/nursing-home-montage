@@ -91,14 +91,15 @@ def inventory(source,job):
     def analyze(p):
         ext=p.suffix.lower()
         if ext in ('.txt','.md','.docx','.pdf'):return {'kind':'text','text':extract_text(p)}
-        m=probe(p);v=next((x for x in m['streams'] if x['codec_type']=='video'),None)
-        if not v:raise RuntimeError('No video stream: '+str(p))
-        return {'kind':'image' if ext in ('.jpg','.jpeg','.png','.webp','.heic') else 'video','width':v['width'],'height':v['height'],'duration':float(m['format'].get('duration',0))}
-    analyzer_version='inventory-v2-'+sha(Path(__file__))
+        from media_normalize import probe_media_details
+        m=probe(p)
+        details=probe_media_details(p,m)
+        return details
+    analyzer_version='inventory-v3-'+sha(Path(__file__))
     for p in sorted(source.rglob('*')):
         if not p.is_file() or any(x.startswith('.') for x in p.relative_to(source).parts):continue
         if re.search(r'access.?key|secret|credential|凭据|密钥',p.name,re.I):continue
-        if p.suffix.lower() not in ('.txt','.md','.docx','.pdf','.mp4','.mov','.m4v','.mkv','.avi','.webm','.jpg','.jpeg','.png','.webp','.heic'):continue
+        if p.suffix.lower() not in ('.txt','.md','.docx','.pdf','.mp4','.mov','.m4v','.mkv','.avi','.webm','.jpg','.jpeg','.png','.webp','.heic','.heif'):continue
         try:details,hit,content_hash=cache.material(p,analyze,analyzer_version)
         except RuntimeError as e:blocked.append(str(e));continue
         rows.append({'path':str(p.relative_to(source)),'sha256':content_hash,'bytes':p.stat().st_size,**details});hits+=int(hit)

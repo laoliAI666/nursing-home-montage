@@ -602,9 +602,14 @@ class Pipeline:
                 temporary.replace(final)
             finally:
                 temporary.unlink(missing_ok=True)
-        self.save_notices(job, 'final', findings + ([f'成片画面复核未完整结束。{unavailable}'] if unavailable else []))
+        self.save_notices(job, 'final', findings + ([f'成片画面复核经重试仍不可用，已兜底产出成片，建议人工抽查确认。{unavailable}'] if unavailable else []))
         self.write(job / 'verification.json', {**report, 'visualReviewPending': False,
-                   'visualReview': {'status': 'incomplete', 'videoSha256': report['sha256']}})
+                   'visualReview': {
+                       'status': 'unavailable_fallback',
+                       'needsManualCheck': True,
+                       'unavailableReason': str(unavailable or '')[:400],
+                       'videoSha256': report['sha256'],
+                   }})
 
     def visual_advice(self, ident, lease, kind, findings, *, unavailable):
         row = self.row(ident, lease)
@@ -650,7 +655,7 @@ class Pipeline:
                            for f in errors])
         return True
 
-    def review(self, ident, lease, kind, note, frames=None, *, findings=None):
+    def review(self, ident, lease, kind, note, frames=None, *, findings=None, blocking=None, repair_attempted=False):
         row=self.row(ident,lease);job=Path(row['job'])
         if not isinstance(note,str) or not note.strip(): raise ValueError('请记录实际查看后的具体观察')
         if not isinstance(frames or [],list): raise ValueError('检查帧格式错误')
@@ -664,7 +669,8 @@ class Pipeline:
             if not frames or any(not Path(p).resolve().is_relative_to((job/'qc-layout').resolve()) for p in frames):
                 raise ValueError('请提供当前工程 qc-layout 的实际排版检查帧')
             self.write(job/'layout-review.json',{'composition':fingerprint(job/'index.html'),
-                       'frames':[{'file':str(Path(p).resolve()),'sha256':fingerprint(p)} for p in frames],'note':note})
+                       'frames':[{'file':str(Path(p).resolve()),'sha256':fingerprint(p)} for p in frames],
+                       'note':note, 'blockingIssues': list(blocking or []), 'repairAttempted': bool(repair_attempted)})
             if findings is not None: self.save_notices(job, kind, findings)
             return {'recorded':True}
         if kind not in REVIEW_ACTIONS: raise ValueError('未知审核类型')
@@ -676,6 +682,25 @@ class Pipeline:
         if kind!='content':extra+=['--frames',*(frames or [])]
         code,result=self.invoke(row,lease,REVIEW_ACTIONS[kind],extra)
         if code: raise ValueError(str(result))
+        if kind == 'final':
+            vdoc = self.read(job / 'verification.json', {})
+            vr = dict(vdoc.get('visualReview') or {})
+            if blocking:
+                vr.update({
+                    'status': 'flagged',
+                    'needsManualCheck': True,
+                    'blockingIssues': list(blocking),
+                    'repairAttempted': bool(repair_attempted),
+                })
+            else:
+                vr.update({
+                    'status': 'passed',
+                    'needsManualCheck': False,
+                    'blockingIssues': [],
+                    'repairAttempted': bool(repair_attempted),
+                })
+            vdoc['visualReview'] = vr
+            self.write(job / 'verification.json', vdoc)
         if kind=='contrast' and result.get('renderAcceptedWithVisualContrastReview'):
             journal_path=job/'pipeline.json'
             journal=self.read(journal_path,{})

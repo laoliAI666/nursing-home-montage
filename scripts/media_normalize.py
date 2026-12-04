@@ -1,0 +1,355 @@
+"""Media normalization (P1-2) and scene-semantics/label guardrails (P1-1)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import uuid
+
+
+IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
+HEIF_EXTS = frozenset({".heic", ".heif"})
+VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"})
+TEXT_EXTS = frozenset({".txt", ".md", ".docx", ".pdf"})
+ALL_MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS | TEXT_EXTS
+LOW_RES_SHORT_EDGE = 720
+
+
+def _run_cmd(args: list[str], *, timeout: int = 180) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(x) for x in args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def ffprobe_json(path: Path) -> dict:
+    res = _run_cmd(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+        timeout=45,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError(f"无法读取媒体信息：{path.name}（{(res.stderr or '').strip()[:240]}）")
+    return json.loads(res.stdout)
+
+
+def extract_rotation(stream: dict) -> int:
+    """Return normalized clockwise display rotation in {0, 90, 180, 270}."""
+    if not isinstance(stream, dict):
+        return 0
+    raw = None
+    tags = stream.get("tags")
+    if isinstance(tags, dict):
+        for key in ("rotate", "ROTATE"):
+            if tags.get(key) is not None:
+                raw = tags.get(key)
+                break
+    if raw is None:
+        for side in stream.get("side_data_list") or []:
+            if not isinstance(side, dict):
+                continue
+            if side.get("rotation") is not None:
+                raw = side.get("rotation")
+                break
+            stype = str(side.get("side_data_type") or "").lower()
+            if "display matrix" in stype and side.get("rotation") is not None:
+                raw = side.get("rotation")
+                break
+    if raw is None:
+        return 0
+    try:
+        angle = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return 0
+    # Normalize to 0/90/180/270
+    norm = (-angle if angle < 0 else angle) % 360
+    if norm not in (0, 90, 180, 270):
+        norm = int(round(norm / 90.0) * 90) % 360
+    return norm
+
+
+def probe_media_details(path: Path, meta: dict | None = None) -> dict:
+    """Return true display dimensions (accounting for displaymatrix rotation) and lowRes flag."""
+    path = Path(path)
+    ext = path.suffix.lower()
+    if meta is None:
+        meta = ffprobe_json(path)
+    stream = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), None)
+    if not stream:
+        raise RuntimeError(f"未检测到有效画面流：{path.name}")
+    raw_w = int(stream.get("width") or 0)
+    raw_h = int(stream.get("height") or 0)
+    rotation = extract_rotation(stream)
+    if rotation in (90, 270):
+        disp_w, disp_h = raw_h, raw_w
+    else:
+        disp_w, disp_h = raw_w, raw_h
+    short_edge = min(disp_w, disp_h) if disp_w > 0 and disp_h > 0 else 0
+    low_res = bool(short_edge and short_edge < LOW_RES_SHORT_EDGE)
+    kind = "image" if ext in IMAGE_EXTS else "video"
+    duration = 0.0 if kind == "image" else round(float((meta.get("format") or {}).get("duration", 0) or 0), 2)
+    return {
+        "kind": kind,
+        "width": disp_w,
+        "height": disp_h,
+        "rawWidth": raw_w,
+        "rawHeight": raw_h,
+        "rotation": rotation,
+        "shortEdge": short_edge,
+        "lowRes": low_res,
+        "duration": duration,
+        "needsTranscode": bool((ext in HEIF_EXTS) or (kind == "video" and rotation != 0)),
+    }
+
+
+def _convert_heif_to_jpg(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.jpg")
+    try:
+        # 1) Try ffmpeg first (works on Linux/macOS builds with libheif/hevc)
+        res = _run_cmd(
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(src), "-frames:v", "1", "-q:v", "2", str(tmp)],
+            timeout=60,
+        )
+        if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            tmp.unlink(missing_ok=True)
+            # 2) Fallback to macOS sips
+            if shutil.which("sips"):
+                res2 = _run_cmd(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", str(src), "--out", str(tmp)], timeout=60)
+                if res2.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+                    tmp.unlink(missing_ok=True)
+            # 3) Fallback to pillow / pillow-heif
+            if not tmp.is_file():
+                try:
+                    try:
+                        import pillow_heif  # type: ignore
+                        pillow_heif.register_heif_opener()
+                    except ImportError:
+                        pass
+                    from PIL import Image, ImageOps  # type: ignore
+                    with Image.open(src) as img:
+                        img = ImageOps.exif_transpose(img).convert("RGB")
+                        img.save(tmp, format="JPEG", quality=92)
+                except Exception as exc:
+                    raise RuntimeError(f"无法将 HEIC/HEIF 照片转换为兼容 JPG：{src.name}（{exc}）") from exc
+        if not tmp.is_file() or tmp.stat().st_size == 0:
+            raise RuntimeError(f"HEIC/HEIF 转换输出为空：{src.name}")
+        # Verify converted JPG is readable by ffprobe
+        probe_media_details(tmp)
+        os.replace(tmp, dst)
+        return dst
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _normalize_rotated_video(src: Path, dst: Path, expected_w: int = 0, expected_h: int = 0) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.mp4")
+    try:
+        meta = ffprobe_json(src)
+        has_audio = any(s.get("codec_type") == "audio" for s in meta.get("streams", []))
+        cmd = [
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-i", str(src),
+            "-map", "0:v:0",
+        ]
+        if has_audio:
+            cmd += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k"]
+        else:
+            cmd += ["-an"]
+        # ffmpeg autorotates pixels by default; clear rotation metadata so downstream players/Chromium match pixels.
+        cmd += [
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-metadata:s:v:0", "rotate=0",
+            "-movflags", "+faststart",
+            str(tmp),
+        ]
+        res = _run_cmd(cmd, timeout=300)
+        if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            raise RuntimeError(f"旋转视频校正失败：{src.name}（{(res.stderr or '').strip()[:300]}）")
+        out_info = probe_media_details(tmp)
+        if out_info["rotation"] != 0:
+            raise RuntimeError(f"旋转视频校正后仍残留旋转元数据：{src.name}")
+        if expected_w > 0 and expected_h > 0:
+            # Verify orientation matches expected portrait/landscape aspect
+            if (expected_w > expected_h) != (out_info["width"] > out_info["height"]):
+                raise RuntimeError(
+                    f"旋转视频校正后方向异常：{src.name} 预期 {expected_w}x{expected_h}，实得 {out_info['width']}x{out_info['height']}"
+                )
+        os.replace(tmp, dst)
+        return dst
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def ensure_compatible_media(
+    source_path: Path,
+    content_sha: str,
+    cache_root: Path,
+    *,
+    rotation: int | None = None,
+    expected_w: int = 0,
+    expected_h: int = 0,
+) -> tuple[Path, bool]:
+    """Return a Chromium/Linux-compatible working copy (preserving original untouched).
+
+    Returns (working_path, converted_flag).
+    """
+    src = Path(source_path)
+    ext = src.suffix.lower()
+    if ext in HEIF_EXTS:
+        dst = Path(cache_root) / f"{content_sha[:24]}.jpg"
+        if dst.is_file() and dst.stat().st_size > 0:
+            return dst, True
+        return _convert_heif_to_jpg(src, dst), True
+    if ext in VIDEO_EXTS:
+        rot = rotation
+        exp_w, exp_h = expected_w, expected_h
+        if rot is None:
+            info = probe_media_details(src)
+            rot = info["rotation"]
+            exp_w, exp_h = info["width"], info["height"]
+        if rot % 360 != 0:
+            dst = Path(cache_root) / f"{content_sha[:24]}-rot{rot}.mp4"
+            if dst.is_file() and dst.stat().st_size > 0:
+                return dst, True
+            return _normalize_rotated_video(src, dst, exp_w, exp_h), True
+    return src, False
+
+
+# ---- P1-1: Scene semantic classification, safe generic B-roll pool & label guardrails ----
+
+VALID_SCENE_TYPES = (
+    "exterior", "lobby", "corridor", "lounge", "room",
+    "dining", "garden", "activity", "medical", "bathroom", "detail", "other",
+)
+
+_UNSAFE_GENERIC_RE = re.compile(
+    r"卫生间|洗手间|厕所|马桶|浴室|淋浴|洗漱台|垃圾桶|储物间|杂物间|消防栓|配电箱|"
+    r"门牌特写|科室牌|海报特写|价格表|二维码|药品|针剂|病床|医疗器械特写|展柜特写|床单特写"
+)
+
+_SCENE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("bathroom", re.compile(r"卫生间|洗手间|厕所|浴室|淋浴|马桶|洗漱|适老化扶手.*浴|如厕")),
+    ("medical", re.compile(r"康复|理疗|医务室|诊室|护士站|护理站|评估室|体检|理疗床|康复器械|诊疗|医疗")),
+    ("dining", re.compile(r"餐厅|食堂|用餐|就餐|餐桌|美食|营养餐|膳食|点餐|厨房|菜品")),
+    ("room", re.compile(r"居室|卧室|房间|单人间|双人间|套房|床位|床头|衣柜|居家空间|样板间|阳台房")),
+    ("garden", re.compile(r"户外|花园|庭院|草坪|步道|凉亭|绿化|广场|露台|屋顶花园|树荫|公园|室外")),
+    ("activity", re.compile(r"活动室|书画|棋牌|麻将|台球|乒乓|影音|电影|手工|唱歌|舞蹈|瑜伽|健身|阅览|图书|多感官|娱乐")),
+    ("lobby", re.compile(r"大厅|前厅|大堂|接待|前台|入口大厅|中庭")),
+    ("corridor", re.compile(r"走廊|过道|通道|电梯厅|连廊|楼梯")),
+    ("lounge", re.compile(r"公共休闲|休息区|会客厅|茶吧|阳光房|咖啡吧|公共区域|公区|客厅")),
+    ("exterior", re.compile(r"外立面|门头|外观|大楼|建筑|院区全景|大门|航拍|楼宇|园区入口")),
+    ("detail", re.compile(r"特写|展柜|相框|荣誉墙|奖牌|标牌|门牌|海报|宣传栏|证书")),
+)
+
+GENERIC_SAFE_SCENE_TYPES = frozenset({"exterior", "lobby", "corridor", "lounge"})
+
+
+def classify_media_semantics(
+    description: str,
+    name: str = "",
+    *,
+    scene_type: str | None = None,
+    generic_safe: bool | None = None,
+) -> dict:
+    """Classify a media item's scene type and whether it is safe as neutral context B-roll."""
+    text = f"{description or ''} {name or ''}".strip()
+    inferred_scene = "other"
+    for stype, pat in _SCENE_PATTERNS:
+        if pat.search(text):
+            inferred_scene = stype
+            break
+    final_scene = scene_type if isinstance(scene_type, str) and scene_type in VALID_SCENE_TYPES else inferred_scene
+    hard_unsafe = bool(_UNSAFE_GENERIC_RE.search(text)) or final_scene in ("bathroom", "detail")
+    if hard_unsafe:
+        final_safe = False
+    elif isinstance(generic_safe, bool):
+        final_safe = generic_safe
+    else:
+        final_safe = final_scene in GENERIC_SAFE_SCENE_TYPES
+    return {"sceneType": final_scene, "genericSafe": final_safe}
+
+
+_SPECIFIC_PLACE_LABEL_RE = re.compile(
+    r"广场|花园|庭院|公园|步道|露台|屋顶|阳台|室外|户外|"
+    r"餐厅|食堂|厨房|用餐区|就餐区|"
+    r"居室|房间|卧室|单人间|双人间|套房|样板间|客厅|"
+    r"活动室|活动区|书画室|棋牌室|影音室|阅览室|图书室|健身房|多功能厅|娱乐室|手工室|休闲区|茶吧|"
+    r"康复室|康复中心|康复训练室|训练室|理疗室|医务室|诊室|护理站|护士站|评估室|体检室|多感官室|"
+    r"大厅|大堂|前厅|走廊|浴室|卫生间|洗手间"
+)
+
+
+def is_specific_place_label(label: str) -> bool:
+    text = str(label or "").strip()
+    return bool(text and _SPECIFIC_PLACE_LABEL_RE.search(text))
+
+
+def safe_context_label(label: str, sentence_text: str = "") -> str:
+    """Downgrade a specific physical-place chapter label to a non-spatial topic label (or empty)
+    when a sentence has no direct visual match."""
+    text = str(label or "").strip()
+    if not text or not is_specific_place_label(text):
+        return text
+    combined = f"{text} {sentence_text or ''}"
+    if re.search(r"医|康|理疗|护|诊|药|失智|认知", combined):
+        return "医养配套"
+    if re.search(r"餐|食|膳|饭|营养", combined):
+        return "膳食服务"
+    if re.search(r"交|地铁|公交|车程|地址|位置|区位", combined):
+        return "交通区位"
+    if re.search(r"费|价|钱|月|元|床位", combined):
+        return "入住说明"
+    if re.search(r"活动|书画|棋牌|影音|娱乐|社交|课程|广场|花园|庭院|户外", combined):
+        return "院内生活"
+    if re.search(r"居室|房间|卧室|单人间|双人间|套房|适老", combined):
+        return "居住配套"
+    return "院区实景"
+
+
+_COVERAGE_BUCKETS: tuple[tuple[str, str, re.Pattern], ...] = (
+    ("garden", "户外花园/庭院", re.compile(r"花园|庭院|户外|广场|草坪|步道|露台|屋顶花园|绿化")),
+    ("dining", "营养餐厅/膳食", re.compile(r"餐厅|食堂|膳食|营养餐|三餐|就餐|用餐")),
+    ("room", "居室/居住空间", re.compile(r"居室|房间|单人间|双人间|套房|卧室|床位|适老化房")),
+    ("activity", "文娱/活动空间", re.compile(r"活动室|书画|棋牌|影音|阅览|手工|健身|多功能厅|社工活动")),
+    ("medical", "康复/医务配套", re.compile(r"康复|理疗|医务室|护士站|护理站|体检|评估室|中医理疗")),
+    ("lobby", "公区/接待大厅", re.compile(r"大厅|大堂|前厅|公区|公共区域|接待|公共休闲")),
+)
+
+
+def compute_coverage_gaps(texts: list[str], media_entries: list[dict]) -> list[dict]:
+    """Compare institution text mentions against visual media sceneTypes to surface non-blocking material gaps."""
+    corpus = "\n".join(str(t or "") for t in texts if t)
+    if not corpus.strip() or not media_entries:
+        return []
+    covered_scenes = set()
+    for item in media_entries:
+        if not isinstance(item, dict):
+            continue
+        sem = classify_media_semantics(
+            item.get("description", ""),
+            item.get("name", ""),
+            scene_type=item.get("sceneType"),
+            generic_safe=item.get("genericSafe"),
+        )
+        covered_scenes.add(sem["sceneType"])
+    gaps = []
+    for scene_type, label, pat in _COVERAGE_BUCKETS:
+        if pat.search(corpus) and scene_type not in covered_scenes:
+            # 'lounge' or 'exterior' can partially cover 'lobby'
+            if scene_type == "lobby" and covered_scenes & {"lounge", "exterior", "corridor"}:
+                continue
+            gaps.append({
+                "sceneType": scene_type,
+                "label": label,
+                "hint": f"文档提及「{label}」，但实拍素材暂未覆盖；建议补充 1–2 段实拍，若暂缺将自动使用院区环境空镜安全呈现。",
+            })
+    return gaps

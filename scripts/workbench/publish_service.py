@@ -129,11 +129,15 @@ class PublishService:
         cfg = self.app.pc.load()
         stored = ((cfg.get("settings") or {}).get("publish") or {})
         merged = dict(DEFAULT_PUBLISH_SETTINGS)
+        if getattr(self.app, "deploy_mode", "local") == "server":
+            merged["channel"] = "cloud"
         if isinstance(stored, dict):
             for k in DEFAULT_PUBLISH_SETTINGS:
                 if k in stored and stored[k] is not None:
                     merged[k] = stored[k]
-        merged["channel"] = merged["channel"] if merged["channel"] in ("local", "cloud") else "local"
+        merged["channel"] = merged["channel"] if merged["channel"] in ("local", "cloud") else (
+            "cloud" if getattr(self.app, "deploy_mode", "local") == "server" else "local"
+        )
         merged["visibility"] = merged["visibility"] if merged["visibility"] in ("private", "public") else "private"
         merged["client_id"] = str(merged.get("client_id") or "").strip()
         merged["auto_fallback_local"] = bool(merged.get("auto_fallback_local"))
@@ -204,6 +208,9 @@ class PublishService:
                 if not 1 <= conc <= 4:
                     raise ValueError("并发路数必须在 1–4 之间。")
                 current["concurrency"] = conc
+
+            if getattr(self.app, "deploy_mode", "local") == "server" and current["channel"] == "local" and not current["client_id"]:
+                raise ValueError("Linux 服务器部署模式下使用 local 通道必须配置 ClientID；推荐直接切换为 cloud（云发布）通道。")
 
             cfg = self.app.pc.load()
             cfg.setdefault("settings", {})["publish"] = current
@@ -368,11 +375,16 @@ class PublishService:
             raw_copy = copy_path.read_text(encoding="utf-8") if copy_path.is_file() else ""
             title = str(prod.get("title") or archive_manifest.get("title") or "养老院探访")
             person_id, person_name = self._resolve_person_for_product(task, archive_manifest, prod, index)
+            from product_archive import sha as file_sha
+            hashes = prod.get("sha256") or {}
+            video_sha = str(hashes.get("final.mp4") or "").strip() or file_sha(video_path)
+            cover_sha = str(hashes.get("cover.png") or "").strip() or file_sha(cover_path)
             return {
                 "productKey": product_key(task_id, index, ver),
                 "taskId": task_id,
                 "index": index,
                 "version": ver,
+                "revision": int(prod.get("revision") or 1),
                 "title": title,
                 "institutionId": archive_manifest.get("institutionId") or "",
                 "institutionName": archive_manifest.get("institutionName") or "",
@@ -380,8 +392,10 @@ class PublishService:
                 "personName": person_name,
                 "videoPath": str(video_path),
                 "coverPath": str(cover_path),
+                "videoSha256": video_sha,
+                "coverSha256": cover_sha,
                 "copy": parse_publication_text(raw_copy, fallback_title=title),
-                "coverUrl": f"/media/archive/{task_id}/{index}/{ver}/cover",
+                "coverUrl": f"/media/archive/{task_id}/{index}/{ver}/cover?v={cover_sha[:12]}",
             }
 
         if not task:
@@ -424,11 +438,15 @@ class PublishService:
         parsed_copy = parse_publication_text(raw_copy, fallback_title=title)
         title = parsed_copy["title"] or title
         person_id, person_name = self._resolve_person_for_product(task, None, None, index)
+        from product_archive import sha as file_sha
+        video_sha = file_sha(video_path)
+        cover_sha = file_sha(cover_path)
         return {
             "productKey": product_key(task_id, index, ver),
             "taskId": task_id,
             "index": index,
             "version": ver,
+            "revision": 1,
             "title": title,
             "institutionId": task.get("institutionId") or "",
             "institutionName": task.get("institutionName") or "",
@@ -436,6 +454,8 @@ class PublishService:
             "personName": person_name,
             "videoPath": str(video_path),
             "coverPath": str(cover_path),
+            "videoSha256": video_sha,
+            "coverSha256": cover_sha,
             "copy": parsed_copy,
             "coverUrl": f"/media/video/{task_id}/{index}/cover?version={ver}",
         }
@@ -494,6 +514,7 @@ class PublishService:
                 existing = existing_map.get(pkey)
                 already_published = bool(existing and existing.get("status") == "published")
                 in_progress = bool(existing and existing.get("status") in ACTIVE_ITEM_STATUSES)
+                needs_verify = bool(existing and existing.get("status") == "needs_verification")
 
                 reason = ""
                 if not person:
@@ -506,6 +527,8 @@ class PublishService:
                     reason = "账号登录已过期，请先到蚁小二扫码续期"
                 elif in_progress:
                     reason = "该平台已有发布任务进行中"
+                elif needs_verify:
+                    reason = "该平台有待核实的历史发布，请先在「发布任务」核实结果，避免重复发帖"
 
                 platform_rows.append({
                     "platform": pkey,
@@ -569,32 +592,44 @@ class PublishService:
         total = len(items)
         published = sum(1 for i in items if i.get("status") == "published")
         failed = sum(1 for i in items if i.get("status") == "failed")
+        needs_verification = sum(1 for i in items if i.get("status") == "needs_verification")
         active = sum(1 for i in items if i.get("status") in ACTIVE_ITEM_STATUSES)
         if active:
             status = "running" if any(i.get("status") != "queued" for i in items) else "queued"
         elif total and published == total:
             status = "published"
+        elif needs_verification:
+            status = "needs_verification"
         elif published and failed:
             status = "partial"
         elif failed:
             status = "failed"
         else:
             status = "published"
-        return {"total": total, "published": published, "failed": failed, "active": active, "status": status}
+        return {
+            "total": total,
+            "published": published,
+            "failed": failed,
+            "needsVerification": needs_verification,
+            "active": active,
+            "status": status,
+        }
 
     def _recover_batches(self) -> None:
         for batch in self.batches():
             changed = False
             for item in batch.get("items") or []:
                 st = item.get("status")
-                if st in ("checking", "uploading", "validating", "submitting"):
+                if st in ("checking", "uploading", "validating"):
                     item["status"] = "failed"
-                    item["message"] = "工作台已重启，该条发布中断，请点击重试。"
+                    item["step"] = "发布失败"
+                    item["message"] = "工作台已重启，该条发布在提交前中断，可安全点击重试。"
                     item["updated"] = time.time()
                     changed = True
-                elif st == "polling" and not item.get("taskSetId"):
-                    item["status"] = "failed"
-                    item["message"] = "工作台已重启且未记录远端任务编号，请核实后重试。"
+                elif st == "submitting" or (st == "polling" and not item.get("taskSetId")):
+                    item["status"] = "needs_verification"
+                    item["step"] = "状态不明 · 待核实"
+                    item["message"] = "提交发布时工作台重启或未收到任务回执，无法确认是否已发帖。请先登录蚁小二后台核实，再选择登记单号或确认未发出后强制重发。"
                     item["updated"] = time.time()
                     changed = True
             if changed:
@@ -666,6 +701,8 @@ class PublishService:
                 existing = ((existing_statuses.get(prod["productKey"]) or {}).get("platforms") or {}).get(pkey)
                 if existing and existing.get("status") in ACTIVE_ITEM_STATUSES:
                     raise ValueError(f"「{prod['title']}」在{PLATFORM_KEY_TO_CN[pkey]}已有发布任务进行中，请勿重复提交。")
+                if existing and existing.get("status") == "needs_verification":
+                    raise ValueError(f"「{prod['title']}」在{PLATFORM_KEY_TO_CN[pkey]}存在状态不明待核实的发布记录，请先在发布任务中核实，避免重复发帖。")
 
                 override_account_id = str((entry.get("accountIds") or {}).get(pkey) or "").strip()
                 binding = bindings.get(pkey)
@@ -691,11 +728,14 @@ class PublishService:
                     "taskId": prod["taskId"],
                     "index": prod["index"],
                     "version": prod["version"],
+                    "revision": int(prod.get("revision") or 1),
                     "institutionName": prod["institutionName"],
                     "personId": prod["personId"],
                     "personName": prod["personName"],
                     "videoPath": prod["videoPath"],
                     "coverPath": prod["coverPath"],
+                    "videoSha256": prod.get("videoSha256") or "",
+                    "coverSha256": prod.get("coverSha256") or "",
                     "coverUrl": prod["coverUrl"],
                     "title": title,
                     "description": description,
@@ -753,6 +793,8 @@ class PublishService:
                 raise ValueError("该条正在发布中，无需重复重试。")
             if item.get("status") == "published":
                 raise ValueError("该条已发布成功，无需重试。")
+            if item.get("status") == "needs_verification":
+                raise ValueError("该条发布状态不明，禁止一键盲目重试。请先核实蚁小二后台，再选择「标记已提交/填单号」或「确认未发出·强制重发」。")
             now = time.time()
             item.update(
                 status="queued",
@@ -765,6 +807,94 @@ class PublishService:
                 updated=now,
             )
             item.setdefault("events", []).append({"time": now, "kind": "info", "message": "手动发起重试"})
+            item["events"] = item["events"][-40:]
+            self._save_batch(batch)
+        self.tick()
+        return self.public_batch(batch)
+
+    def confirm_submitted(
+        self,
+        batch_id: str,
+        item_id: str,
+        *,
+        task_set_id: str = "",
+        publish_url: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Resolve a needs_verification item after operator verifies Yixiaoer backend."""
+        task_set_id = str(task_set_id or "").strip()
+        publish_url = str(publish_url or "").strip()
+        note = str(note or "").strip()[:300]
+        if len(task_set_id) > 120 or any(c in task_set_id for c in "\r\n"):
+            raise ValueError("远端任务单号格式不正确。")
+        if publish_url and not re.match(r"^https?://", publish_url, re.I):
+            raise ValueError("作品链接需以 http:// 或 https:// 开头。")
+        should_tick = False
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
+            if not item:
+                raise ValueError("发布子项不存在。")
+            if item.get("status") not in ("needs_verification", "failed"):
+                raise ValueError("仅待核实或失败状态的发布项可执行人工核实登记。")
+            now = time.time()
+            if task_set_id:
+                item.update(
+                    status="polling",
+                    step="等待平台确认",
+                    message=f"已登记远端单号（{task_set_id}），正在查询平台最终结果…",
+                    taskSetId=task_set_id,
+                    pollStartedAt=now,
+                    nextPollAt=now,
+                    updated=now,
+                )
+                msg = f"人工核实补录 taskSetId={task_set_id}" + (f"（{note}）" if note else "")
+                item.setdefault("events", []).append({"time": now, "kind": "info", "message": msg})
+                should_tick = True
+            else:
+                item.update(
+                    status="published",
+                    step="已发布（人工核实）",
+                    message=note or "运营已在蚁小二后台核实确认已提交/发布。",
+                    publishUrl=publish_url or item.get("publishUrl") or "",
+                    publishedAt=now,
+                    updated=now,
+                )
+                msg = "运营已核实并标记为已提交/已发布" + (f"（{note}）" if note else "")
+                item.setdefault("events", []).append({"time": now, "kind": "info", "message": msg})
+            item["events"] = item["events"][-40:]
+            self._save_batch(batch)
+        if should_tick:
+            self.tick()
+        return self.public_batch(batch)
+
+    def force_retry_item(self, batch_id: str, item_id: str, *, confirmed: bool = False) -> dict[str, Any]:
+        """Allow explicit force-resend from needs_verification only after operator confirms nothing was posted."""
+        if not confirmed:
+            raise ValueError("强制重发前必须显式确认已在蚁小二后台核实未发帖。")
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
+            if not item:
+                raise ValueError("发布子项不存在。")
+            if item.get("status") != "needs_verification":
+                raise ValueError("仅状态不明·待核实的发布项需要强制重发。")
+            now = time.time()
+            item.update(
+                status="queued",
+                step="排队中",
+                message="运营已核实未发帖，已重新加入发布队列",
+                taskSetId="",
+                remoteStatus=None,
+                nextPollAt=0.0,
+                pollStartedAt=0.0,
+                updated=now,
+            )
+            item.setdefault("events", []).append({"time": now, "kind": "warning", "message": "运营已核实后台未发出，确认强制重发"})
             item["events"] = item["events"][-40:]
             self._save_batch(batch)
         self.tick()
@@ -862,16 +992,22 @@ class PublishService:
 
     def _get_or_upload_video(self, batch_id: str, item: dict[str, Any], provider) -> dict[str, Any]:
         pkey = item["productKey"]
-        with self._upload_lock(f"{batch_id}:{pkey}"):
+        vpath = Path(item["videoPath"])
+        vsha = str(item.get("videoSha256") or "").strip()
+        if not vsha and vpath.is_file():
+            from product_archive import sha as file_sha
+            vsha = file_sha(vpath)
+        cache_key = f"{pkey}:{vsha}" if vsha else pkey
+        with self._upload_lock(f"{batch_id}:{cache_key}"):
             batch = self.read(self._batch_path(batch_id), {})
-            cached = (batch.get("uploadedVideos") or {}).get(pkey)
+            cached = (batch.get("uploadedVideos") or {}).get(cache_key)
             if isinstance(cached, dict) and cached.get("key"):
                 return cached
-            uploaded = provider.upload_file(Path(item["videoPath"]), platform_key=item["platform"], usage="video")
+            uploaded = provider.upload_file(vpath, platform_key=item["platform"], usage="video")
             with self.app.transaction():
                 b = self.read(self._batch_path(batch_id), None)
                 if b:
-                    b.setdefault("uploadedVideos", {})[pkey] = uploaded
+                    b.setdefault("uploadedVideos", {})[cache_key] = uploaded
                     self._save_batch(b)
             return uploaded
 
@@ -948,10 +1084,35 @@ class PublishService:
                     message="预演通过，正在向平台提交发布任务…",
                     event="参数校验与预演通过，正式提交发布",
                 )
-                submitted = provider.submit_publish(item["platform"], payload)
+                submitting_uncertain = True
+                try:
+                    submitted = provider.submit_publish(item["platform"], payload)
+                except PublishError as exc:
+                    if exc.code in ("YIXIAOER_TIMEOUT", "YIXIAOER_NETWORK_ERR") or "超时" in str(exc):
+                        msg = self.app.redact(str(exc))[:500]
+                        self._update_item(
+                            batch_id,
+                            item_id,
+                            status="needs_verification",
+                            step="状态不明 · 待核实",
+                            message=f"提交发布超时或连接中断，无法确认是否已发帖，禁止自动重试。请先核实蚁小二后台。（{msg}）",
+                            event=f"提交阶段异常，已转入待核实防重复发帖：{msg}",
+                            event_kind="warning",
+                        )
+                        return
+                    raise
                 task_set_id = str(submitted.get("taskSetId") or "").strip()
                 if not task_set_id:
-                    raise PublishError("提交成功但未返回 taskSetId，请在蚁小二发布记录中核实，避免重复发布。")
+                    self._update_item(
+                        batch_id,
+                        item_id,
+                        status="needs_verification",
+                        step="状态不明 · 待核实",
+                        message="提交已返回但缺少 taskSetId，为避免重复发帖已转入待核实。请在蚁小二发布记录中核实后登记单号或确认重发。",
+                        event="提交未返回 taskSetId，已转入待核实防重复发帖",
+                        event_kind="warning",
+                    )
+                    return
 
                 now = time.time()
                 self._update_item(

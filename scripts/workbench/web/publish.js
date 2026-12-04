@@ -19,6 +19,7 @@ const PUBLISH_STATUS_TEXT = {
   polling: '等待平台确认',
   published: '已发布',
   failed: '发布失败',
+  needs_verification: '状态不明 · 待核实',
   partial: '部分已发布',
   running: '发布中',
 };
@@ -62,7 +63,7 @@ function productPublishInfo(taskId, index, version = 'original') {
 
 function publishChipClass(status) {
   if (status === 'published') return 'is-published';
-  if (status === 'failed') return 'is-failed';
+  if (status === 'failed' || status === 'needs_verification') return 'is-failed';
   if (PUBLISH_ACTIVE_STATUSES.includes(status) || status === 'publishing' || status === 'running' || status === 'partial') return 'is-active';
   return '';
 }
@@ -773,6 +774,7 @@ async function openPublishDialog(itemsToPublish, opener) {
 function publishItemRowHtml(batch, item) {
   const active = PUBLISH_ACTIVE_STATUSES.includes(item.status);
   const failed = item.status === 'failed';
+  const needsVerify = item.status === 'needs_verification';
   const published = item.status === 'published';
   const statusCls = publishChipClass(item.status);
   const stepText = item.step || PUBLISH_STATUS_TEXT[item.status] || item.status;
@@ -797,12 +799,13 @@ function publishItemRowHtml(batch, item) {
         <span class="publish-chip ${statusCls}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
         <small>${dateText(item.publishedAt || item.updated)}</small>
       </div>
-      <p class="publish-item-msg ${failed ? 'is-error' : ''}">${E(item.message || '')}</p>
+      <p class="publish-item-msg ${(failed || needsVerify) ? 'is-error' : ''}">${E(item.message || '')}</p>
     </div>
     <div class="publish-item-actions">
       ${item.publishUrl ? `<a class="text-button" href="${E(item.publishUrl)}" target="_blank" rel="noopener">查看作品 ${icon('arrow-up-right')}</a>` : ''}
       ${item.taskSetId && !published ? `<button type="button" class="secondary" data-action="publish-refresh-item" data-batch="${E(batch.id)}" data-item="${E(item.id)}">${icon('retry')} 刷新状态</button>` : ''}
       ${failed ? `<button type="button" class="primary" data-action="publish-retry-item" data-batch="${E(batch.id)}" data-item="${E(item.id)}">${icon('retry')} 重试</button>` : ''}
+      ${needsVerify ? `<button type="button" class="secondary" data-action="publish-confirm-submitted" data-batch="${E(batch.id)}" data-item="${E(item.id)}">标记已提交 / 填单号</button><button type="button" class="primary" data-action="publish-force-retry" data-batch="${E(batch.id)}" data-item="${E(item.id)}">确认未发出 · 强制重发</button>` : ''}
     </div>
     ${eventsHtml}
   </div>`;
@@ -815,7 +818,7 @@ function publishBatchesHtml() {
     const s = b.summary?.status;
     if (publishFilter === 'active') return (b.summary?.active || 0) > 0;
     if (publishFilter === 'published') return s === 'published' || s === 'partial';
-    if (publishFilter === 'failed') return (b.summary?.failed || 0) > 0;
+    if (publishFilter === 'failed') return (b.summary?.failed || 0) > 0 || (b.summary?.needsVerification || 0) > 0;
     return true;
   });
 
@@ -844,7 +847,7 @@ function publishBatchesHtml() {
           <span class="publish-chip">${visLabel}</span>
         </div>
         <div class="publish-batch-meta">
-          <span>已发布 ${s.published} / ${s.total}${s.failed ? ` · 失败 ${s.failed}` : ''}${s.active ? ` · 进行中 ${s.active}` : ''}</span>
+          <span>已发布 ${s.published} / ${s.total}${s.needsVerification ? ` · 待核实 ${s.needsVerification}` : ''}${s.failed ? ` · 失败 ${s.failed}` : ''}${s.active ? ` · 进行中 ${s.active}` : ''}</span>
           ${canDelete ? `<button type="button" class="text-button" data-action="publish-delete-batch" data-batch="${E(b.id)}">删除记录</button>` : ''}
         </div>
       </div>
@@ -994,6 +997,35 @@ document.addEventListener('click', async e => {
         await refresh(false);
         renderPublishPage();
         notify('已重新加入发布队列');
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-confirm-submitted') {
+    const taskSetId = window.prompt('若蚁小二后台已生成任务单号，请输入 taskSetId（留空则直接标记为已核实发出）：', '');
+    if (taskSetId === null) return;
+    await busy(btn, async () => {
+      try {
+        await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/confirm-submitted`, { taskSetId: taskSetId.trim() });
+        await refresh(false);
+        renderPublishPage();
+        notify(taskSetId.trim() ? '已补录任务单号并开始查询平台状态' : '已标记为人工核实已提交');
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-force-retry') {
+    if (!window.confirm('请先确认已在蚁小二后台核实该视频并未发出，否则强制重发可能导致同一平台重复发帖。确认继续重发？')) return;
+    await busy(btn, async () => {
+      try {
+        await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/force-retry`, { confirmed: true });
+        await refresh(false);
+        renderPublishPage();
+        notify('已确认强制重新加入发布队列');
       } catch (err) {
         notify(err.message, true);
       }

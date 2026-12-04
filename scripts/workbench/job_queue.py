@@ -145,7 +145,7 @@ class JobQueue:
                     cleaned_tasks[tid] = bool(self.app.task(tid).get('intermediatesCleaned'))
                 except (OSError, ValueError):
                     cleaned_tasks[tid] = False
-        fields=('id','taskId','index','kind','sequence','personName','number','title','status','phase','message','created','updated','deadline','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
+        fields=('id','taskId','index','kind','sequence','personName','number','title','status','phase','message','created','updated','deadline','elapsedSeconds','archiveState','archiveError','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
         return {'items':[{k:x.get(k) for k in fields}|{'position':positions.get(x['id']),'answerSaved':bool(x.get('answer')),'intermediatesCleaned':cleaned_tasks.get(x.get('taskId'),False)} for x in data['items']],
                 'headId':head['id'] if head else None,'waiting':sum(x['status']=='queued' and x['id'] in positions for x in pending),'paused':bool(head and head['status'] in BLOCKED),
                 'busy':bool(head and (head['status'] in ('assigned','running','stopping') or not head.get('settled'))),
@@ -154,15 +154,41 @@ class JobQueue:
     def for_task(self,ident):
         return [x for x in self.data()['items'] if x.get('taskId')==ident and x['kind']=='video']
 
-    def _finalize_after_tx(self, task_id, item_index):
+    def _accumulate_elapsed(self, row, now=None, *, cap_seconds=300.0):
+        now = float(now if now is not None else time.time())
+        last_at = row.get('lastActiveAt')
+        if last_at is None:
+            last_at = row.get('seen') or row.get('started')
+        if last_at is not None:
+            delta = max(0.0, min(now - float(last_at), float(cap_seconds)))
+            row['elapsedSeconds'] = round(float(row.get('elapsedSeconds') or 0.0) + delta, 2)
+        row['lastActiveAt'] = now
+
+    def _finalize_after_tx(self, task_id, item_index, row_id=None):
+        archive_ok = False
+        archive_err = ''
         try:
             res = self.app.archive.finalize_video(task_id, item_index)
+            archive_ok = bool(res.get('finalized'))
             if res.get('finalized') and res.get('releasedBytes'):
                 mb = res['releasedBytes'] / (1024 * 1024)
                 self.app.event(task_id, f"第 {item_index + 1} 条成品已自动入库并清理中间文件（释放 {mb:.1f} MB）。")
+            elif not archive_ok:
+                archive_err = str(res.get('reason') or '归档未完成')
         except Exception as exc:
-            self.app.event(task_id, f"第 {item_index + 1} 条成品已保存，中间文件清理暂未完成：{self.app.redact(str(exc))}", 'warning')
+            archive_err = self.app.redact(str(exc))[:400]
+            self.app.event(task_id, f"第 {item_index + 1} 条成品归档未完成（已保留中间工程等待自动重试）：{archive_err}", 'error')
         with self.app.transaction():
+            data = self.data()
+            changed = False
+            for r in data['items']:
+                if r.get('kind') == 'video' and r.get('taskId') == task_id and r.get('index') == item_index and (row_id is None or r.get('id') == row_id):
+                    r['archiveState'] = 'archived' if archive_ok else 'archive_failed'
+                    r['archiveError'] = '' if archive_ok else archive_err
+                    r['updated'] = time.time()
+                    changed = True
+            if changed:
+                self.save(data)
             self.sync_task(task_id)
 
     def sync_task(self,ident,*,defer_cleanup=False):
@@ -297,16 +323,23 @@ class JobQueue:
             if row.get('workerId') and row['workerId']!=worker_id:raise ValueError('已有其他子 Agent 领取这条视频')
             if not isinstance(worker_id,str) or not worker_id.strip():raise ValueError('必须提供独立子 Agent 持有者标识')
             now=time.time()
-            row.update(status='running',workerId=worker_id,started=row.get('started',now),seen=now,updated=now,message='Agent 已接手这一条视频')
-            if row['kind'] in ('video','planning') and 'deadline' not in row:
-                row['timeoutMinutes']=self.app.models.production_timeout()
-                row['deadline']=row['started']+row['timeoutMinutes']*60
+            row.update(status='running',workerId=worker_id,started=row.get('started',now),seen=now,lastActiveAt=now,updated=now,message='Agent 已接手这一条视频')
+            if row['kind'] in ('video','planning'):
+                if 'timeoutMinutes' not in row:
+                    row['timeoutMinutes']=self.app.models.production_timeout()
+                if 'deadline' not in row:
+                    elapsed = float(row.get('elapsedSeconds') or 0.0)
+                    remaining = max(0.0, float(row['timeoutMinutes']) * 60.0 - elapsed)
+                    row['deadline'] = now + remaining
             self.mark_expired(row,now)
             should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            if should_finalize:
+                row['archiveState'] = 'pending_archive'
+                row['archiveError'] = ''
             task_id, item_index = row['taskId'], row['index']
             self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
         if should_finalize:
-            self._finalize_after_tx(task_id, item_index)
+            self._finalize_after_tx(task_id, item_index, row_id=ident)
         return row
 
     def mark_expired(self,row,now):
@@ -355,7 +388,9 @@ class JobQueue:
                 else:self.app.verify_job(Path(row['job']))
                 self.reject_stopped_report(data,row)
                 phase=6
-            row.update(status=status,phase=phase,message=self.app.redact(message)[:1000],question=question,seen=time.time(),updated=time.time())
+            now = time.time()
+            self._accumulate_elapsed(row, now)
+            row.update(status=status,phase=phase,message=self.app.redact(message)[:1000],question=question,seen=now,updated=now)
             if row.get('recoveryRequested'):
                 row.update(recoveryRequested=False,recoveryDispatched=False,recoveryState='responded',recoveryCompletedAt=time.time(),recoveryResult='已收到本执行者的新进度回传；当前执行锁保持不变')
             self.save(data);self.sync_task(row['taskId'])
@@ -376,7 +411,10 @@ class JobQueue:
                 if row.get('platformAgentId') and row['platformAgentId']!=agent_id:raise ValueError('结束回执与已绑定的原生执行者不一致')
                 if any((x.get('platformAgentId')==agent_id and x['id']!=ident) or any(a.get('agentId')==agent_id for a in x.get('attempts',[])) for x in data['items']):raise ValueError('每次制作或恢复必须使用全新子 Agent，不能复用旧上下文')
                 row['platformAgentId']=agent_id
-            self.mark_expired(row,time.time())
+            now = time.time()
+            self._accumulate_elapsed(row, now)
+            row.pop('lastActiveAt', None)
+            self.mark_expired(row,now)
             if row['status']=='stopping':
                 self.finish_stop(row,settling=True)
                 self.app.event(row['taskId'],row['message'])
@@ -386,17 +424,21 @@ class JobQueue:
                     if row['kind']=='planning':self.app.planning.verify(self.app.task(row['taskId']))
                     else:self.app.verify_job(Path(row['job']))
                 except (OSError,ValueError):row.update(status='failed',message='交付文件在结束确认前发生变化，请重新核验；队列已暂停')
-            row.update(settled=True,updated=time.time())
-            row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':agent_id,'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':row['status'],'assigned':row.get('assigned'),'started':row.get('started'),'ended':time.time()})
+            row.update(settled=True,updated=now)
+            row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':agent_id,'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':row['status'],'assigned':row.get('assigned'),'started':row.get('started'),'ended':now})
             if row.get('answerPending') and row['status']=='needs_input':
                 row.setdefault('answerQuestion',row.get('question'))
                 row.update(status='queued',message='补充已保存，继续当前序号',answerPending=False,question=None)
                 row.pop('deadline',None);row.pop('timeoutMinutes',None)
+                row.pop('elapsedSeconds',None);row.pop('lastActiveAt',None)
             should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            if should_finalize:
+                row['archiveState'] = 'pending_archive'
+                row['archiveError'] = ''
             task_id, item_index = row['taskId'], row['index']
             self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
         if should_finalize:
-            self._finalize_after_tx(task_id, item_index)
+            self._finalize_after_tx(task_id, item_index, row_id=ident)
         return row
 
     def action(self,ident,action,answer=None):
@@ -418,7 +460,7 @@ class JobQueue:
                     for held in data['items']:
                         if held['taskId'] == row['taskId'] and held['status'] == 'billing_hold' and held.get('settled'):
                             held.update(status='queued', billingRetry=True, message='已请求继续 MiniMax 配音，等待制作', updated=time.time())
-                            for field in ('deadline','timeoutMinutes','stopReason'):
+                            for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt'):
                                 held.pop(field,None)
                     self.save(data)
                     self.sync_task(row['taskId'])
@@ -435,7 +477,7 @@ class JobQueue:
                 elif not row.get('settled'):raise ValueError('子 Agent 尚未结束，请先等待或请求检查旧执行者')
                 if row.get('settled'):
                     row.update(status='queued',message='按原序号继续当前作业',question=None)
-                    for field in ('deadline','timeoutMinutes','stopReason'):
+                    for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt'):
                         row.pop(field,None)
                     if row['kind']=='cover':self.cover_state(row,'queued',row['message'])
                 row['updated']=time.time()
@@ -464,7 +506,17 @@ class JobQueue:
             if not evidence:raise ValueError('必须先确认旧子 Agent 已结束，并记录检查结果')
             if row.get('localExecution')!=local:raise ValueError('恢复请求与本条执行方式不符')
             if self.app.channel.has_active(ident):raise ValueError('本地执行步骤仍在运行，不能回收')
-            self.mark_expired(row,time.time())
+            now = time.time()
+            # Settle only active runtime before downtime; do NOT charge offline downtime against the timeout budget.
+            active_end = float(row.get('seen') or row.get('updated') or row.get('started') or now)
+            if row.get('lastActiveAt') is not None:
+                self._accumulate_elapsed(row, max(float(row['lastActiveAt']), active_end))
+            elif row.get('started') is not None and not row.get('elapsedSeconds'):
+                row['elapsedSeconds'] = round(max(0.0, active_end - float(row['started'])), 2)
+            row.pop('lastActiveAt', None)
+            timeout_limit = float(row.get('timeoutMinutes') or self.app.models.production_timeout()) * 60.0
+            if row['status'] in ('assigned', 'running') and float(row.get('elapsedSeconds') or 0.0) >= timeout_limit:
+                row.update(status='stopping', stopReason='timeout', message=f"单条累计活跃制作达到 {int(round(timeout_limit / 60))} 分钟时限，正在停止；已有文件保留", updated=now)
             cancelled=row['status'] in ('stopping','cancelled','timed_out')
             status='cancelled' if cancelled else 'interrupted'
             message='已取消，原生执行者已确认退出' if cancelled else '旧执行者已确认停止，可以从当前序号继续'
@@ -483,17 +535,23 @@ class JobQueue:
                 row.update(answerPending=False,question=None)
                 if status=='queued':
                     row.pop('deadline',None);row.pop('timeoutMinutes',None)
+                    row.pop('elapsedSeconds',None);row.pop('lastActiveAt',None)
             if local and row['status']=='failed':
                 status='failed';message=row['message']
             if local and status=='interrupted' and row['status'] in ('assigned','running'):
-                status='queued';message='本地服务重启，按原序号恢复检查点'
-            row.update(status=status,settled=True,recoveryRequested=False,recoveryState='responded',message=message,recoveryEvidence=str(evidence)[:1000],updated=time.time())
-            row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':local['id'] if local else row.get('platformAgentId'),'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':status,'ended':time.time(),'recovered':True})
+                status='queued';message='本地服务重启，按原序号恢复检查点（保留剩余执行时限）'
+                # Clear stale wall-clock deadline so next accept() computes deadline from remaining active budget.
+                row.pop('deadline', None)
+            row.update(status=status,settled=True,recoveryRequested=False,recoveryState='responded',message=message,recoveryEvidence=str(evidence)[:1000],updated=now)
+            row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':local['id'] if local else row.get('platformAgentId'),'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':status,'ended':now,'recovered':True})
             should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
+            if should_finalize:
+                row['archiveState'] = 'pending_archive'
+                row['archiveError'] = ''
             task_id, item_index = row['taskId'], row['index']
             self.save(data);self.sync_task(task_id, defer_cleanup=should_finalize)
         if should_finalize:
-            self._finalize_after_tx(task_id, item_index)
+            self._finalize_after_tx(task_id, item_index, row_id=ident)
         return row
 
     def task_action(self,task_id,action,answer=None):

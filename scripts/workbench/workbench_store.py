@@ -805,10 +805,13 @@ class WorkbenchStore:
             published_n = sum(1 for v in vals if v["status"] == "published")
             active_n = sum(1 for v in vals if v["status"] in ACTIVE_PUBLISH_STATUSES)
             failed_n = sum(1 for v in vals if v["status"] == "failed")
+            verify_n = sum(1 for v in vals if v["status"] == "needs_verification")
             if active_n:
                 overall = "publishing"
             elif published_n and published_n == len(vals):
                 overall = "published"
+            elif verify_n:
+                overall = "needs_verification"
             elif published_n:
                 overall = "partial"
             elif failed_n:
@@ -820,6 +823,7 @@ class WorkbenchStore:
                 "publishedCount": published_n,
                 "activeCount": active_n,
                 "failedCount": failed_n,
+                "needsVerificationCount": verify_n,
                 "totalPlatforms": len(vals),
                 "platforms": plat_map,
             }

@@ -96,9 +96,19 @@ def source_evidence(sources):
 
 
 def frame(path, second=None, *, timeout=45):
+    src = Path(path)
+    if src.suffix.lower() in ('.heic', '.heif'):
+        try:
+            import hashlib
+            from media_normalize import ensure_compatible_media
+            import project_config as pc
+            sha_hex = hashlib.sha256(src.read_bytes()).hexdigest()
+            src, _ = ensure_compatible_media(src, sha_hex, pc.directory() / 'cache' / 'normalized-media')
+        except Exception:
+            pass
     seek = ['-ss', str(second)] if second is not None else []
     result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', *seek, '-protocol_whitelist', 'file,pipe',
-                             '-i', str(path), '-frames:v', '1',
+                             '-i', str(src), '-frames:v', '1',
                              '-vf', 'scale=768:768:force_original_aspect_ratio=decrease',
                              '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '4', 'pipe:1'],
                             capture_output=True, timeout=timeout)
@@ -150,20 +160,35 @@ class Editor:
                 visuals.extend(frames[ident])
             try:
                 response = self.ask(
-                    '按素材短编号观察实图。每个编号返回一条可见内容，视频对照两个时点描述可见运动。'
-                    '不凭图片推断护理水平或身份。JSON {"media":[{"id":"M1","description":"可见细节","motion":true}]}。',
+                    '按素材短编号观察实图。每个编号返回一条可见内容，视频对照两个时点描述可见运动；'
+                    '同时标注 sceneType（exterior/lobby/corridor/lounge/room/dining/garden/activity/medical/bathroom/detail/other）'
+                    '和 genericSafe（true 表示适合做通用院区背景空镜，卫生间/门牌/展柜/局部特写填 false）。'
+                    '不凭图片推断护理水平或身份。JSON {"media":[{"id":"M1","description":"可见细节","motion":true,"sceneType":"lobby","genericSafe":true}]}。',
                     {'media': {i: candidates[i]['kind'] for i in ids}}, visuals)
             except ModelResponseError:
                 return
             items = response.get('media')
             if not isinstance(items,list):return
+            from media_normalize import classify_media_semantics
             observed = set()
             for item in items:
                 if not isinstance(item,dict):continue
                 ident,note = item.get('id'),item.get('description')
                 if not isinstance(ident,str) or ident not in ids or ident in observed or not isinstance(note,str) or not note.strip():continue
                 row = candidates[ident]
-                stored[row['sha256']] = {'description':note.strip()[:700], 'motion':row['kind']=='video' and item.get('motion') is True}
+                sem = classify_media_semantics(
+                    note.strip(),
+                    row.get('path', ''),
+                    scene_type=item.get('sceneType'),
+                    generic_safe=item.get('genericSafe') if isinstance(item.get('genericSafe'), bool) else None,
+                )
+                stored[row['sha256']] = {
+                    'description': note.strip()[:700],
+                    'motion': row['kind'] == 'video' and item.get('motion') is True,
+                    'sceneType': sem['sceneType'],
+                    'genericSafe': sem['genericSafe'],
+                    'lowRes': bool(row.get('lowRes')),
+                }
                 observed.add(ident)
             if observed:self.write(cache,stored)
 
@@ -172,8 +197,21 @@ class Editor:
             if missing:observe(missing)
             for ident in missing:
                 if candidates[ident]['sha256'] not in stored:observe([ident])
-        result = [{k:x[k] for k in ('path','kind','duration','width','height')} | stored[x['sha256']]
-                  for x in visual if x['sha256'] in stored]
+        from media_normalize import classify_media_semantics
+        result = []
+        for x in visual:
+            if x['sha256'] not in stored:
+                continue
+            st_row = dict(stored[x['sha256']])
+            if 'sceneType' not in st_row or 'genericSafe' not in st_row:
+                sem = classify_media_semantics(st_row.get('description', ''), x.get('path', ''))
+                st_row.setdefault('sceneType', sem['sceneType'])
+                st_row.setdefault('genericSafe', sem['genericSafe'])
+            merged = {k: x[k] for k in ('path', 'kind', 'duration', 'width', 'height')} | st_row
+            merged['lowRes'] = bool(x.get('lowRes') or st_row.get('lowRes'))
+            result.append(merged)
+        # Prioritize HD assets before low-resolution (<720p) assets while preserving relative order
+        result.sort(key=lambda item: (1 if item.get('lowRes') else 0))
         if result and not any(x['kind'] == 'video' and x['motion'] for x in result):
             videos = [x for x in result if x['kind'] == 'video']
             fallback_pool = videos if videos else result
@@ -1181,6 +1219,9 @@ class Editor:
             '用 segments 对象相同的数字键，禁止合并、拆分或改写台词。每条记录含 label、factIds、shots'
             + ('、subtitleText' if need_mandarin_subs else '') + '；'
             'label 为该小节的简短章节标签（2 至 10 个常用汉字，不含换行、括号或特殊符号）；'
+            '【角标防错配硬规则】只有当该小节至少有一个 match="direct" 的对应实拍镜头时，label 才允许写具体物理场所名（如“居住空间”“营养餐厅”“户外花园”）；'
+            '若该小节所有镜头均为 match="context"（无直拍画面，用院区通用空镜作背景），label 禁止写具体场所名，必须改用非空间主题词（如“医养配套”“交通区位”“照护服务”“院内生活”“入住说明”）或留空字符串 ""！'
+            '选镜时优先选 lowRes 为 false 的高清素材；无直拍素材作 context 背景时优先选 genericSafe 为 true 的院区环境/大堂/走廊/公区空镜，严禁拿卫生间、特写或无关科室镜头垫背景。'
             + sub_rule +
             'factIds 根据实际台词匹配，核心事实优先用 f 编号，其他可用 e 编号。每个事实小节需有来源。'
             '首尾只选有运动的真实视频。画面直接呈现台词事实时在 match 填 direct，否则填 context 并在 description 说明仅作背景。'
@@ -1451,7 +1492,7 @@ class Editor:
             raise PlanError('复核发现必须修正的问题：' + str(response.get('note', ''))[:850])
         return approved(response)
 
-    def review_frames(self, job, paths, instructions, context=None, *, findings=None):
+    def review_frames(self, job, paths, instructions, context=None, *, findings=None, blocking=None):
         job = job.resolve()
         known = sorted(set(Path(p).resolve() for p in paths))
         if not known or any(not p.is_relative_to(job) or not p.is_file() for p in known):
@@ -1463,22 +1504,66 @@ class Editor:
             if match:
                 times[f'F{index}'] = float(match[1])
 
+        _HARD_NOTE_RE = re.compile(
+            r'黑屏|全黑|裂图|破图|空白画面|错人|换人|脸部严重变形|严重裁切|严重遮挡|'
+            r'角标.*错|标签.*错|室内.*户外|户外.*室内|场景.*不符|指鹿为马|图文严重不符'
+        )
+
         def inspect(visuals):
             ids = [ident for ident, _ in visuals]
-            result = self.ask(instructions + '查看每张图，发现可见的显著问题时拒绝。'
-                              '返回 JSON 对象，ok 为布尔值，seen 为 frames 中实际看过的短编号数组，'
-                              'note 为具体可见观察，若提供了秒数请写清对应时间。',
-                              {'frames': ids, 'seconds': {ident: times[ident] for ident in ids if ident in times},
-                               'context': context}, visuals)
+            sec_map = {ident: times[ident] for ident in ids if ident in times}
+            result = self.ask(
+                instructions
+                + '查看每张图，区分硬缺陷（blocking）与一般提醒（warnings）：\n'
+                + '1) 仅当出现【硬缺陷】时才记入 blocking 并将 ok 设为 false：黑屏/破图（black_frame/broken_image）、'
+                + '错挂具体场所角标（如室内大厅或餐桌却挂“户外休闲广场”角标，category="wrong_scene_label"）、'
+                + '数字人错人或严重畸变（wrong_person）、字幕/标题被严重裁切或遮挡导致不可读（severe_occlusion）。\n'
+                + '2) 【不得误杀】合法背景垫镜（口播讲服务/区位/医疗/费用，画面放院区大堂/走廊/公区通用空镜，角标为抽象主题词如“医养配套/交通区位/院内生活”或无角标）完全合规，'
+                + '单帧自然眨眼或同场景静态过渡也不算硬缺陷，如有建议仅写入 warnings 且 ok 保持 true。\n'
+                + '返回 JSON {"ok":true,"seen":["F1"],"blocking":[{"frame":"F1","time":1.2,"category":"wrong_scene_label","reason":"具体原因"}],"warnings":[],"note":"具体可见观察"}。',
+                {'frames': ids, 'seconds': sec_map, 'context': context},
+                visuals,
+            )
             seen = result.get('seen')
             if not isinstance(seen, list) or any(not isinstance(x, str) for x in seen) or set(seen) != set(ids):
                 return None
-            if findings is not None and result.get('ok') is False:
-                note = result.get('note')
-                if isinstance(note, str) and note.strip():
-                    note = note.strip()[:600]
-                    findings.append(note)
-                    return note
+            note = str(result.get('note') or '').strip()
+            raw_blocking = result.get('blocking') if isinstance(result.get('blocking'), list) else []
+            raw_warnings = result.get('warnings') if isinstance(result.get('warnings'), list) else []
+            parsed_blocking = []
+            for item in raw_blocking:
+                if isinstance(item, dict) and str(item.get('reason') or '').strip():
+                    fid = str(item.get('frame') or '').strip()
+                    tval = item.get('time')
+                    if not isinstance(tval, (int, float)) and fid in sec_map:
+                        tval = sec_map[fid]
+                    parsed_blocking.append({
+                        'frame': fid,
+                        'time': float(tval) if isinstance(tval, (int, float)) else None,
+                        'category': str(item.get('category') or 'other').strip()[:40],
+                        'reason': str(item.get('reason') or '').strip()[:300],
+                    })
+                elif isinstance(item, str) and item.strip():
+                    parsed_blocking.append({'frame': '', 'time': None, 'category': 'other', 'reason': item.strip()[:300]})
+            # Backward-compatibility if model returned ok=False without structured blocking array
+            if not parsed_blocking and result.get('ok') is False and note:
+                if _HARD_NOTE_RE.search(note):
+                    parsed_blocking.append({'frame': ids[0] if len(ids) == 1 else '', 'time': sec_map.get(ids[0]) if len(ids) == 1 else None, 'category': 'other', 'reason': note[:300]})
+                else:
+                    raw_warnings.append(note[:400])
+            if blocking is not None and parsed_blocking:
+                blocking.extend(parsed_blocking)
+            if findings is not None:
+                for b in parsed_blocking:
+                    prefix = f"{b['frame']}（{b['time']:.1f}s）" if b.get('frame') and b.get('time') is not None else (b.get('frame') or '')
+                    findings.append(f"【待核查硬缺陷】{prefix + '：' if prefix else ''}{b['reason']}")
+                for w in raw_warnings:
+                    if isinstance(w, str) and w.strip():
+                        findings.append(w.strip()[:500])
+                if result.get('ok') is False and not parsed_blocking and not raw_warnings and note:
+                    findings.append(note[:600])
+                if parsed_blocking or result.get('ok') is False:
+                    return note[:600] or '已完成检查并记录提醒'
             return approved(result)
 
         for group in chunks(list(enumerate(known, 1)), 6):

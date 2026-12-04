@@ -31,7 +31,7 @@ if os.environ.get('MONTAGE_WORKBENCH_HOST') == 'workbuddy':
     from runtime_compat import install
     install()
 PHASES = ["素材整理", "文案与分镜", "配音与数字人", "画面与封面", "渲染与检查", "打包交付"]
-MEDIA = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".txt", ".md", ".docx", ".pdf"}
+MEDIA = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".txt", ".md", ".docx", ".pdf"}
 
 
 _BAK_PROTECTED_NAMES = frozenset({"queue.json", "project.json"})
@@ -946,7 +946,7 @@ class App:
             if re.search(r"secret|credential|access.?key|凭据|密钥", f.name, re.I):
                 continue
             ext = f.suffix.lower()
-            kind = "text" if ext in {".txt", ".md", ".docx", ".pdf"} else "image" if ext in {".jpg", ".jpeg", ".png", ".webp", ".heic"} else "video"
+            kind = "text" if ext in {".txt", ".md", ".docx", ".pdf"} else "image" if ext in {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"} else "video"
             rows.append({"name": str(f.relative_to(p)), "kind": kind, "bytes": f.stat().st_size})
             if len(rows) > 5000:
                 raise ValueError("素材超过 5000 个，请选择具体机构文件夹")
@@ -2136,11 +2136,40 @@ class Handler(BaseHTTPRequestHandler):
                     ip=ip,
                 )
                 return self.reply(201, {"batch": batch, "publish": self.app.publish.public_state()})
-            match = re.fullmatch(r"/api/publish/items/([a-f0-9]{12})/([a-f0-9]{12})/(retry|refresh)", url.path)
+            match = re.fullmatch(r"/api/publish/items/([a-f0-9]{12})/([a-f0-9]{12})/(retry|refresh|confirm-submitted|force-retry)", url.path)
             if match:
                 self.require_perm(actor, "publish.update")
                 bid, iid, act = match.groups()
-                batch = self.app.publish.retry_item(bid, iid) if act == "retry" else self.app.publish.refresh_item(bid, iid)
+                if act == "retry":
+                    batch = self.app.publish.retry_item(bid, iid)
+                elif act == "refresh":
+                    batch = self.app.publish.refresh_item(bid, iid)
+                elif act == "confirm-submitted":
+                    batch = self.app.publish.confirm_submitted(
+                        bid,
+                        iid,
+                        task_set_id=str(v.get("taskSetId") or ""),
+                        publish_url=str(v.get("publishUrl") or ""),
+                        note=str(v.get("note") or ""),
+                    )
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.confirm_submitted",
+                        resource_type="publish_item",
+                        resource_id=f"{bid}:{iid}",
+                        summary=f"人工核实登记发布结果（单号：{v.get('taskSetId') or '已确认发出'}）",
+                        ip=ip,
+                    )
+                else:
+                    batch = self.app.publish.force_retry_item(bid, iid, confirmed=bool(v.get("confirmed")))
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.force_retry",
+                        resource_type="publish_item",
+                        resource_id=f"{bid}:{iid}",
+                        summary="运营核实后台未发出，确认强制重发",
+                        ip=ip,
+                    )
                 return self.reply(200, {"batch": batch, "publish": self.app.publish.public_state()})
             match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/delete", url.path)
             if match:
@@ -2422,7 +2451,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.file(folder / 'exports' / (key + '.png'), download=True)
             version = query.get('version',[None])[0]
             if parts[3] != 'reference':
-                ver_key = version or 'original'
+                ver_key = version
+                if not ver_key:
+                    arch_m = read(self.app.archive.root / parts[3] / 'manifest.json', {}) or {}
+                    ver_key = (arch_m.get('currentVersions') or {}).get(str(int(parts[4])), 'original')
                 try:
                     if parts[5] == 'package':
                         product = self.app.archive.workspace_media(parts[3], int(parts[4]), ver_key)
@@ -2441,8 +2473,16 @@ class Handler(BaseHTTPRequestHandler):
         if parts[2] == "library" and len(parts) == 6:
             ident, aid, kind = parts[3:]
             asset, path = self.app.library.asset(ident, aid)
+            view_path = path
+            if path.suffix.lower() in (".heic", ".heif"):
+                try:
+                    from media_normalize import ensure_compatible_media
+                    norm_cache = self.app.pc.directory() / "cache" / "normalized-media"
+                    view_path, _ = ensure_compatible_media(path, asset.get("sha256") or aid, norm_cache)
+                except Exception:
+                    view_path = path
             if kind == "file":
-                return self.file(path)
+                return self.file(view_path)
             if kind == "thumb" and asset["kind"] in ("image", "video"):
                 thumb = self.app.library.path(ident).parent / "thumbnails" / (aid + ".jpg")
                 if not thumb.is_file():
@@ -2450,7 +2490,7 @@ class Handler(BaseHTTPRequestHandler):
                     cmd = ["ffmpeg", "-v", "error", "-y"]
                     if asset["kind"] == "video":
                         cmd += ["-ss", "0.3"]
-                    cmd += ["-i", str(path), "-frames:v", "1", "-vf", "scale=640:420:force_original_aspect_ratio=decrease", str(thumb)]
+                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=640:420:force_original_aspect_ratio=decrease", str(thumb)]
                     run_command(cmd, capture_output=True, timeout=30)
                 return self.file(thumb)
             raise ValueError("不支持这种素材预览")
@@ -2486,12 +2526,14 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 <= index < t["count"] or product_deletion(t, index):
                 raise ValueError("作品不存在")
             try:
+                arch_m = read(self.app.archive.root / t['id'] / 'manifest.json', {}) or {}
+                cur_ver = (arch_m.get('currentVersions') or {}).get(str(index), 'original')
                 if parts[5] == "package":
-                    product = self.app.archive.workspace_media(t['id'], index, 'original')
+                    product = self.app.archive.workspace_media(t['id'], index, cur_ver)
                     if product is not None:
                         return self.package_file(*product)
                 if parts[5] in ("video", "cover", "package"):
-                    return self.file(self.app.archive.media(t['id'], index, 'original', parts[5]), download=parts[5] in ('cover', 'package'))
+                    return self.file(self.app.archive.media(t['id'], index, cur_ver, parts[5]), download=parts[5] in ('cover', 'package'))
             except ValueError:
                 pass
             from workspace import video_job
@@ -2527,6 +2569,16 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+    def _media_cache_control(self, download: bool) -> str:
+        if download:
+            return "no-store"
+        parsed = urlsplit(self.path)
+        if parsed.path.startswith("/media/archive/"):
+            v = (parse_qs(parsed.query).get("v") or [""])[0].strip()
+            if re.fullmatch(r"[0-9a-fA-F]{8,64}|\d{8,16}", v):
+                return "private, max-age=86400"
+        return "no-store"
+
     def _try_accel_redirect(self, path: Path, download: bool) -> bool:
         """Delegate verified media file streaming to Nginx via X-Accel-Redirect when configured."""
         prefix = str(getattr(self.server, "media_accel_prefix", "") or "").strip()
@@ -2543,7 +2595,7 @@ class Handler(BaseHTTPRequestHandler):
         accel_uri = prefix.rstrip("/") + "/" + "/".join(quote(part, safe="") for part in rel.parts)
         self.send_response(200)
         self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", self._media_cache_control(download))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Accel-Redirect", accel_uri)
         if download:
@@ -2574,7 +2626,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(206 if ranged else 200)
         self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
         self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", self._media_cache_control(download))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Accept-Ranges", "bytes")
         if ranged:
@@ -2664,12 +2716,21 @@ def pump_once(app, coordinator, last_errors=None):
                 last_errors[name] = error
         return True
 
+    def _reconcile_archives_throttled():
+        now = time.monotonic()
+        last = getattr(app.archive, '_last_reconcile_mono', 0.0)
+        if now - last < 30.0:
+            return
+        app.archive._last_reconcile_mono = now
+        app.archive.reconcile_pending_archives()
+
     steps = (
         ('expire_head', app.queue.expire_head, False),
         ('process_inbox', app.queue.process_inbox, False),
         ('reconcile', app.queue.reconcile, False),
         ('launch_local', app.queue.launch_local, True),
         ('archive', app.archive.tick, False),
+        ('archive_reconcile', _reconcile_archives_throttled, False),
         ('voice_training', app.voice_training.tick, False),
         ('publish', app.publish.tick, False),
         ('coordinator', coordinator.tick, True),

@@ -103,6 +103,11 @@ def process_alive(pid):
     return pid_alive_safe(pid)
 
 
+MAX_EXECUTE_ITERATIONS = 160
+MAX_SAME_STATE_STALLS = 6
+MAX_CLOUD_PENDING_SECONDS = 2400
+
+
 class Production:
     def __init__(self, app, row, read, write):
         self.app, self.row, self.read, self.write = app, row, read, write
@@ -187,11 +192,47 @@ class Production:
                 allow_soft_budget=soft_fallback,
             )
         step_retries = {}
+        iterations = 0
+        last_sig = None
+        same_state_count = 0
+        cloud_wait_started = None
         while True:
+            iterations += 1
+            if iterations > MAX_EXECUTE_ITERATIONS:
+                raise ValueError(f'制作状态机超过最大步数上限（{MAX_EXECUTE_ITERATIONS} 步），已触发防死循环熔断，请检查断点日志后重试。')
             result = self.pipe.advance(self.item, self.lease)
             state = result['state']
             if state == 'completed':
                 return
+            journal_steps = tuple(self.read(self.job / 'pipeline.json', {}).get('steps', []))
+            detail_obj = result.get('result') if isinstance(result.get('result'), dict) else {}
+            remote_tid = str(detail_obj.get('taskId') or detail_obj.get('task_id') or detail_obj.get('remoteTaskId') or '')
+            if state == 'pending':
+                now_mono = time.monotonic()
+                if cloud_wait_started is None:
+                    cloud_wait_started = now_mono
+                waited = now_mono - cloud_wait_started
+                if waited > MAX_CLOUD_PENDING_SECONDS:
+                    tid_hint = f'（远端任务号：{remote_tid}）' if remote_tid else ''
+                    raise ValueError(f"{result.get('step') or '云端'} 等待超过 {int(MAX_CLOUD_PENDING_SECONDS // 60)} 分钟未完成{tid_hint}，已停止等待并保留断点。")
+                if remote_tid:
+                    # Normal cloud provider polling with valid remote task receipt does not count as a stall.
+                    same_state_count = 0
+                    last_sig = ('pending', result.get('step'), journal_steps, remote_tid)
+                else:
+                    sig = ('pending', result.get('step'), journal_steps, '')
+                    same_state_count = (same_state_count + 1) if sig == last_sig else 1
+                    last_sig = sig
+                    if same_state_count > MAX_SAME_STATE_STALLS:
+                        raise ValueError(f"{result.get('step') or '云端'} 连续 {same_state_count} 轮无进展且缺少远端回执，已熔断。")
+            else:
+                cloud_wait_started = None
+                sig = (state, result.get('step'), result.get('gate'), journal_steps)
+                if state != 'failed':
+                    same_state_count = (same_state_count + 1) if sig == last_sig else 1
+                    last_sig = sig
+                    if same_state_count > MAX_SAME_STATE_STALLS:
+                        raise ValueError(f"制作状态机在 {state}/{result.get('step') or result.get('gate') or '-'} 连续 {same_state_count} 轮无进展，已触发同态熔断。")
             if state == 'needs_review':
                 self.review(result['gate'], answer)
             elif state == 'revise_duration':
@@ -872,6 +913,133 @@ class Production:
         self.draft_with_feedback(task, self.row['index'], context, facts, evidence, validate)
         self.write(marker, {'validated': fingerprint(plan_path)})
 
+    def _auto_repair_visual_blocking(self, gate_name, blocking_issues):
+        """Attempt up to 1 deterministic visual repair (downgrade mismatched place labels / swap broken shots)
+        and rewind downstream build-to-render steps so the video still finishes cleanly."""
+        repair_path = self.job / 'visual-repair.json'
+        state = self.read(repair_path, {})
+        if int(state.get('attempts') or 0) >= 1:
+            return False
+        plan_path = self.job / 'plan.json'
+        if not plan_path.is_file():
+            return False
+        plan = self.read(plan_path, {})
+        sentences = plan.get('sentences') or []
+        shots_list = self.read(self.job / 'shot-list.json', [])
+        inv_files = self.read(self.job / 'inventory.json', {}).get('files') or []
+        media_rev = self.read(self.job / 'independent-media-review.json', {})
+        from media_normalize import classify_media_semantics, is_specific_place_label, safe_context_label
+
+        # Find affected sentence indices from blocking timestamps or shot metadata.
+        affected_indices = set()
+        for issue in blocking_issues:
+            t = issue.get('time')
+            if isinstance(t, (int, float)) and shots_list:
+                matched = next(
+                    (sh for sh in shots_list if float(sh.get('start', 0)) - 0.15 <= t <= float(sh.get('end', 0)) + 0.15),
+                    None,
+                )
+                if matched and isinstance(matched.get('sentenceIndex'), int):
+                    affected_indices.add(matched['sentenceIndex'])
+        has_label_issue = any(
+            (b.get('category') == 'wrong_scene_label') or re.search(r'角标|标签|场景|户外|室内|不符', str(b.get('reason') or ''))
+            for b in blocking_issues
+        )
+        has_media_issue = any(
+            b.get('category') in ('black_frame', 'broken_image', 'severe_occlusion')
+            or re.search(r'黑屏|破图|裂图|空白|变形', str(b.get('reason') or ''))
+            for b in blocking_issues
+        )
+        if has_label_issue and not affected_indices:
+            for idx, sent in enumerate(sentences):
+                if is_specific_place_label(sent.get('label', '')):
+                    affected_indices.add(idx)
+        if not affected_indices:
+            return False
+
+        # Build safe generic HD video/image replacement pool.
+        visual_candidates = []
+        for row in inv_files:
+            if row.get('kind') not in ('video', 'image'):
+                continue
+            rev = media_rev.get(row.get('sha256', ''), {}) if isinstance(media_rev, dict) else {}
+            sem = classify_media_semantics(
+                rev.get('description', ''),
+                row.get('path', ''),
+                scene_type=rev.get('sceneType'),
+                generic_safe=rev.get('genericSafe') if isinstance(rev.get('genericSafe'), bool) else None,
+            )
+            visual_candidates.append({
+                'path': row['path'],
+                'kind': row['kind'],
+                'duration': float(row.get('duration') or 0),
+                'genericSafe': sem['genericSafe'],
+                'lowRes': bool(row.get('lowRes') or rev.get('lowRes')),
+            })
+        visual_candidates.sort(key=lambda r: (0 if r['genericSafe'] else 1, 1 if r['lowRes'] else 0, 0 if r['kind'] == 'video' else 1, -r['duration']))
+
+        changed = False
+        repaired_notes = []
+        for idx in sorted(affected_indices):
+            if not (0 <= idx < len(sentences)):
+                continue
+            sent = sentences[idx]
+            cur_label = str(sent.get('label') or '').strip()
+            if has_label_issue and is_specific_place_label(cur_label):
+                new_label = safe_context_label(cur_label, sent.get('text', ''))
+                if new_label != cur_label:
+                    sent['label'] = new_label
+                    changed = True
+                    repaired_notes.append(f'第 {idx + 1} 句角标「{cur_label}」调整为「{new_label or "无"}」')
+            if (has_media_issue or has_label_issue) and 0 < idx < len(sentences) - 1 and visual_candidates:
+                cur_paths = {sh.get('path') for sh in (sent.get('shots') or []) if isinstance(sh, dict)}
+                replacement = next((c for c in visual_candidates if c['path'] not in cur_paths and c['genericSafe']), None)
+                if replacement is None and has_media_issue:
+                    replacement = next((c for c in visual_candidates if c['path'] not in cur_paths), None)
+                if replacement is not None:
+                    sent['shots'] = [{
+                        'path': replacement['path'],
+                        'sourceStart': 0,
+                        'weight': 1,
+                        'match': 'context',
+                        'description': '视觉复核自动返修替换为院区安全通用背景镜头',
+                    }]
+                    changed = True
+                    repaired_notes.append(f'第 {idx + 1} 句已自动替换安全背景镜头')
+
+        if not changed:
+            return False
+
+        orig_plan_text = plan_path.read_text(encoding='utf-8')
+        self.write(plan_path, plan)
+        try:
+            self.invoke('validate-plan')
+        except Exception:
+            plan_path.write_text(orig_plan_text, encoding='utf-8')
+            return False
+
+        # Rewind build-onward steps in pipeline journal so build/cover/check/render/verify/review re-run cleanly once.
+        journal_path = self.job / 'pipeline.json'
+        journal = self.read(journal_path, {})
+        keep_before = {'content-review', 'voice'}
+        journal['steps'] = [s for s in journal.get('steps', []) if s in keep_before]
+        journal['plan'] = fingerprint(plan_path)
+        journal.pop('waiting', None)
+        self.write(journal_path, journal)
+        for stale in ('layout-review.json', 'verification.json', 'check.json'):
+            (self.job / stale).unlink(missing_ok=True)
+        self.write(repair_path, {
+            'attempts': int(state.get('attempts') or 0) + 1,
+            'gate': gate_name,
+            'issues': blocking_issues,
+            'actions': repaired_notes,
+            'at': time.time(),
+        })
+        summary = '；'.join(repaired_notes)[:300]
+        self.progress(f'视觉复核发现硬缺陷，已自动返修（1/1）并重渲染：{summary}')
+        self.app.event(self.row['taskId'], f"第 {self.row['index'] + 1} 条视觉复核自动返修（1/1）：{summary}", 'warning')
+        return True
+
     def review(self, gate, answer):
         name = gate.removesuffix('-review')
         self.progress('正在审核' + {'content': '文案和分镜', 'provider': '数字人原片',
@@ -903,17 +1071,44 @@ class Production:
         elif name == 'layout':
             layout_dir = self.job / 'qc-layout'
             frames = sorted([*layout_dir.glob('frame-*.jpg'), *layout_dir.glob('frame-*.png')])
-            instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面是否与内容协调。' + dialect_vision_note
+            instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面与角标是否协调无明显错配。' + dialect_vision_note
         else:
             frames = self.read(self.job / 'verification.json')['renderedReviewFrames']
-            instructions = '核查所有实际成片帧，包括封面首帧、正文次帧、切镜与字幕差异。发现黑屏、错人、裁切或遮挡应拒绝。' + dialect_vision_note
+            instructions = '核查所有实际成片帧，包括封面首帧、正文次帧、切镜、角标与字幕。发现黑屏、破图、错人、错挂具体场所角标或严重裁切遮挡应记为 blocking。' + dialect_vision_note
         review_ctx = {**answer, 'voiceDialect': runtime_dialect} if (runtime_dialect and isinstance(answer, dict)) else answer
         findings = []
-        try:
-            evidence, note = self.editor.review_frames(self.job, frames, instructions, review_ctx, findings=findings)
-        except (OSError, ValueError) as exc:
-            self.checkpoint()
+        blocking = []
+        last_exc = None
+        evidence = note = None
+        for attempt in range(3):
+            findings.clear()
+            blocking.clear()
+            try:
+                evidence, note = self.editor.review_frames(self.job, frames, instructions, review_ctx, findings=findings, blocking=blocking)
+                last_exc = None
+                break
+            except (OSError, ValueError, ModelResponseError) as exc:
+                last_exc = exc
+                self.checkpoint()
+                if attempt < 2:
+                    wait_s = min(3 * (attempt + 1), self.time_budget(10))
+                    self.progress(f'视觉复核服务临时不可用，正在重试（{attempt + 1}/2）')
+                    time.sleep(wait_s)
+        if last_exc is not None:
+            # Exhausted retries: fall back so the video still finishes, with explicit manual-check flagging (never silent pass).
             self.pipe.visual_advice(self.item, self.lease, name, findings,
-                                    unavailable=self.app.redact(str(exc))[:600])
-        else:
-            self.pipe.review(self.item, self.lease, name, note, evidence, findings=findings)
+                                    unavailable=self.app.redact(str(last_exc))[:600])
+            return
+        repaired_before = int(self.read(self.job / 'visual-repair.json', {}).get('attempts') or 0) > 0
+        if blocking and name in ('layout', 'final') and not repaired_before:
+            if self._auto_repair_visual_blocking(name, blocking):
+                return
+            repaired_before = False
+        if blocking:
+            summary = '；'.join(b.get('reason', '') for b in blocking[:3])[:300]
+            self.app.event(
+                self.row['taskId'],
+                f"第 {self.row['index'] + 1} 条{name}视觉复核检测到待核查缺陷，已兜底产出并标记待人工复核：{summary}",
+                'warning',
+            )
+        self.pipe.review(self.item, self.lease, name, note, evidence, findings=findings, blocking=blocking, repair_attempted=repaired_before)

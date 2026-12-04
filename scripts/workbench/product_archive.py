@@ -58,10 +58,20 @@ class ProductArchive:
                     row['duration'] = p['duration']
                 if p.get('reviewNotices'):
                     row['reviewNotices'] = p['reviewNotices']
+                if p.get('needsManualCheck'):
+                    row['needsManualCheck'] = True
+                if p.get('visualReviewStatus'):
+                    row['visualReviewStatus'] = p['visualReviewStatus']
+                if p.get('revision'):
+                    row['revision'] = p['revision']
+                hashes = p.get('sha256') or {}
                 bust = int(p.get('coverUpdatedAt') or item.get('updated') or 0)
-                q = f"?v={bust}" if bust else ""
-                row['video'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/video{q}"
-                row['cover'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/cover{q}"
+                v_tag = (hashes.get('final.mp4') or '')[:12] or (str(bust) if bust else '')
+                c_tag = (hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
+                vq = f"?v={v_tag}" if v_tag else ""
+                cq = f"?v={c_tag}" if c_tag else ""
+                row['video'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/video{vq}"
+                row['cover'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/cover{cq}"
                 row['package'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/package"
                 versions.append(row)
             for index in sorted({p['index'] for p in versions}):
@@ -220,8 +230,9 @@ class ProductArchive:
                         cover_input_data = _json.loads(m.group(1))
                     except ValueError:
                         cover_input_data = None
-            # Capture lightweight planning/production metrics before purging intermediates (internal JSONL only, not shown in UI).
+            # Capture lightweight planning/production metrics and minimal audit trace before purging intermediates.
             video_metrics = self._collect_video_metrics(task_snapshot, index, job, verify_doc)
+            audit_trace = self._collect_audit_trace(task_snapshot, index, job, verify_doc, notices)
             prepared = {
                 'publication': publication,
                 'verify_doc': verify_doc,
@@ -229,6 +240,7 @@ class ProductArchive:
                 'hashes': hashes,
                 'cover_input_data': cover_input_data if isinstance(cover_input_data, dict) else None,
                 'video_metrics': video_metrics,
+                'audit_trace': audit_trace,
             }
 
         # Phase 3: commit manifest/task metadata and purge intermediate job directory under lock.
@@ -243,6 +255,9 @@ class ProductArchive:
                 cover_input_dst = self.root / ident / str(index) / 'cover-input.json'
                 if prepared['cover_input_data'] is not None:
                     self.write(cover_input_dst, prepared['cover_input_data'])
+                audit_trace_dst = self.root / ident / str(index) / 'audit-trace.json'
+                if prepared.get('audit_trace'):
+                    self.write(audit_trace_dst, prepared['audit_trace'])
                 publication = prepared['publication']
                 if publication:
                     self.write(self.root / ident / str(index) / 'publication.json', publication)
@@ -251,16 +266,21 @@ class ProductArchive:
                 p_info = vp[index] if 0 <= index < len(vp) and isinstance(vp[index], dict) else {}
                 p_id = p_info.get('person') or task.get('person') or ''
                 p_name = p_info.get('personName') or task.get('personName') or ''
+                vr = (prepared['verify_doc'].get('visualReview') or {}) if isinstance(prepared['verify_doc'], dict) else {}
                 entry = {
                     'index': index,
                     'version': 'original',
+                    'revision': 1,
                     'label': '成品',
                     'title': publication.get('title') or task['title'],
                     'personId': p_id,
                     'personName': p_name,
                     'duration': prepared['verify_doc'].get('duration'),
                     'reviewNotices': prepared['notices'],
+                    'visualReviewStatus': vr.get('status') or 'passed',
+                    'needsManualCheck': bool(vr.get('needsManualCheck')),
                     'hasCoverInput': cover_input_dst.is_file(),
+                    'hasAuditTrace': audit_trace_dst.is_file(),
                     'sha256': prepared['hashes'],
                     'finalizedAt': time.time(),
                 }
@@ -379,6 +399,98 @@ class ProductArchive:
         except Exception:
             return {}
 
+    def _collect_audit_trace(self, task: dict, index: int, job: Path, verify_doc: dict, notices: list) -> dict:
+        """Build a compact provenance & audit manifest persisted alongside the archived product before purging 工程/."""
+        try:
+            build_inputs = self.read(job / 'build-inputs.json', {}) if (job / 'build-inputs.json').is_file() else {}
+            runtime = self.read(job / 'runtime.json', {}) if (job / 'runtime.json').is_file() else {}
+            voice = self.read(job / 'voice.json', {}) if (job / 'voice.json').is_file() else {}
+            shots_raw = self.read(job / 'shot-list.json', []) if (job / 'shot-list.json').is_file() else []
+            tempo_info = voice.get('tempoAdjustment') if isinstance(voice.get('tempoAdjustment'), dict) else {}
+            tempo_rate = tempo_info.get('rate')
+            if tempo_rate is None and isinstance(voice.get('tempoRate'), (int, float)):
+                tempo_rate = voice['tempoRate']
+            shots_compact = [
+                {
+                    'id': sh.get('id'),
+                    'start': round(float(sh.get('start', 0)), 3),
+                    'end': round(float(sh.get('end', 0)), 3),
+                    'asset': sh.get('asset'),
+                    'match': sh.get('match'),
+                    'isFallback': bool(sh.get('isFallback')),
+                    'sentenceIndex': sh.get('sentenceIndex'),
+                }
+                for sh in (shots_raw if isinstance(shots_raw, list) else [])[:120]
+                if isinstance(sh, dict)
+            ]
+            rt_settings = runtime.get('settings') or {}
+            return {
+                'schemaVersion': 1,
+                'taskId': task.get('id'),
+                'index': int(index),
+                'revision': 1,
+                'recordedAt': time.time(),
+                'institutionId': task.get('institutionId') or '',
+                'institutionRevision': task.get('institutionRevision'),
+                'engineVersion': runtime.get('engineVersion') or runtime.get('version') or '',
+                'templateId': (rt_settings.get('template') or {}).get('id') or verify_doc.get('template') or '',
+                'coverTemplateId': (rt_settings.get('cover') or {}).get('template') or '',
+                'fingerprints': {
+                    'planSha256': build_inputs.get('planSha256') or '',
+                    'voiceSha256': build_inputs.get('voiceSha256') or '',
+                    'sourceCount': len(build_inputs.get('sourceHashes') or {}),
+                    'videoSha256': verify_doc.get('sha256') or '',
+                    'coverSha256': (verify_doc.get('cover') or {}).get('pngSha256') or '',
+                },
+                'tempoRate': float(tempo_rate) if isinstance(tempo_rate, (int, float)) else 1.0,
+                'verification': {
+                    'duration': verify_doc.get('duration'),
+                    'width': verify_doc.get('width'),
+                    'height': verify_doc.get('height'),
+                    'fps': verify_doc.get('fps'),
+                    'audio': verify_doc.get('audio'),
+                    'centralFootageBlackEvents': verify_doc.get('centralFootageBlackEvents') or [],
+                    'backgroundFootageBlackEvents': verify_doc.get('backgroundFootageBlackEvents') or [],
+                    'visualReview': verify_doc.get('visualReview') or {},
+                },
+                'reviewNotices': list(notices or []),
+                'shots': shots_compact,
+            }
+        except Exception:
+            return {}
+
+    def reconcile_pending_archives(self) -> dict:
+        """Retry any completed video rows whose archival previously failed or was interrupted."""
+        reconciled = 0
+        failed = 0
+        try:
+            items = list(self.app.queue.data().get('items', []))
+        except Exception:
+            return {'reconciled': 0, 'failed': 0}
+        candidates = []
+        for row in items:
+            if row.get('kind') != 'video' or row.get('status') != 'completed' or not row.get('settled'):
+                continue
+            astate = row.get('archiveState')
+            if astate == 'archived':
+                continue
+            tid, idx = row.get('taskId'), row.get('index')
+            if not tid or idx is None:
+                continue
+            # Also skip if manifest already records this product and job dir is already cleaned
+            manifest = self.read(self.root / tid / 'manifest.json', {}) or {}
+            has_prod = any(p.get('index') == idx for p in manifest.get('products', []))
+            if has_prod and astate is None:
+                continue
+            candidates.append((tid, idx, row.get('id')))
+        for tid, idx, rid in candidates:
+            try:
+                self.app.queue._finalize_after_tx(tid, idx, row_id=rid)
+                reconciled += 1
+            except Exception:
+                failed += 1
+        return {'reconciled': reconciled, 'failed': failed}
+
     def cleanup_batch_intermediates(self, ident: str, *, force: bool = False) -> dict:
         """Remove batch-level temporary directories (batch-planning, task source snapshot) once all rows reach non-retryable terminal states."""
         from workspace import owned_batch, video_job
@@ -453,53 +565,149 @@ class ProductArchive:
                     self.app.store.sync_task(ident)
             return {'cleaned': True, 'releasedBytes': released}
 
+    def _has_active_publish_for_version(self, ident: str, index: int, version: str) -> bool:
+        pub = getattr(self.app, 'publish', None)
+        if not pub:
+            return False
+        try:
+            from publish_service import ACTIVE_ITEM_STATUSES
+            for batch in pub.batches():
+                for item in batch.get('items') or []:
+                    if (item.get('taskId') == ident and int(item.get('index', -1)) == int(index)
+                            and (item.get('version') or 'original') == version
+                            and item.get('status') in ACTIVE_ITEM_STATUSES):
+                        return True
+        except Exception:
+            return False
+        return False
+
     def update_cover_in_place(self, ident: str, index: int, new_video: Path, new_cover: Path, new_cover_input: dict | None = None, new_plan: dict | None = None) -> dict:
-        """Atomically overwrite a finished product's final.mp4 & cover.png in-place (no multi-version bloat)."""
+        """Atomically stage new cover deliverables into a fresh revision directory, switch manifest.currentVersions,
+        and remove the superseded directory once no active publish job references it."""
         from workspace import delivery_folder, owned_batch, video_job
         index = int(index)
         now_ts = time.time()
+
+        def _replace_file(src: Path, dst: Path):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f'.{dst.name}.{uuid.uuid4().hex[:8]}.tmp')
+            try:
+                shutil.copy2(src, tmp)
+                os.replace(tmp, dst)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        # Phase 1: snapshot metadata under lock and pick a new version directory name.
         with self.app.transaction():
             manifest_path = self.root / ident / 'manifest.json'
             manifest = self.read(manifest_path, {}) or {}
             task = self.read(self.app.task_path(ident), {}) or {}
-
-            def _replace_file(src: Path, dst: Path):
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dst.with_name(f'.{dst.name}.{uuid.uuid4().hex[:8]}.tmp')
-                try:
-                    shutil.copy2(src, tmp)
-                    os.replace(tmp, dst)
-                finally:
-                    tmp.unlink(missing_ok=True)
-
             products = manifest.get('products') or []
-            prod = next((p for p in products if int(p.get('index', -1)) == index), None)
-            if prod is not None:
-                ver = prod.get('version') or 'original'
-                target = None
-                if manifest.get('workspace'):
+            cur_ver = (manifest.get('currentVersions') or {}).get(str(index))
+            prod = (
+                next((p for p in products if int(p.get('index', -1)) == index and p.get('version') == cur_ver), None)
+                if cur_ver else None
+            ) or next((p for p in products if int(p.get('index', -1)) == index), None)
+            use_manifest = prod is not None
+            if use_manifest:
+                old_ver = prod.get('version') or 'original'
+                new_ver = uuid.uuid4().hex[:12]
+                ws_mode = bool(manifest.get('workspace'))
+                if ws_mode:
                     owned_batch(self.app, manifest)
-                    target = delivery_folder(manifest, index, ver)
-                if target is None or not target.is_dir():
-                    target = self.root / ident / str(index) / ver
-                _replace_file(new_video, target / 'final.mp4')
-                _replace_file(new_cover, target / 'cover.png')
-                if not manifest.get('workspace'):
+                    old_dir = delivery_folder(manifest, index, old_ver)
+                    new_dir = delivery_folder(manifest, index, new_ver)
+                else:
+                    old_dir = self.root / ident / str(index) / old_ver
+                    new_dir = self.root / ident / str(index) / new_ver
+                if old_dir is None or not old_dir.is_dir():
+                    old_dir = self.root / ident / str(index) / old_ver
+                if new_dir is None:
+                    new_dir = self.root / ident / str(index) / new_ver
+            elif not task:
+                raise ValueError('成品不存在，无法更新封面')
+
+        # Phase 2: stage full new revision directory & verify hashes BEFORE flipping pointer.
+        staged_hashes = None
+        if use_manifest:
+            new_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                _replace_file(new_video, new_dir / 'final.mp4')
+                _replace_file(new_cover, new_dir / 'cover.png')
+                old_copy = old_dir / '发布文案.txt'
+                if old_copy.is_file():
+                    _replace_file(old_copy, new_dir / '发布文案.txt')
+                else:
+                    from publish_assets import publication_text
+                    pub_doc = self.read(self.root / ident / str(index) / 'publication.json', {}) or {}
+                    (new_dir / '发布文案.txt').write_text(publication_text(pub_doc), encoding='utf-8')
+                if not ws_mode:
                     plan_for_pkg = new_plan or {'publication': self.read(self.root / ident / str(index) / 'publication.json', {})}
-                    self.app.edits.package(target, target / 'final.mp4', target / 'cover.png', plan_for_pkg, target / '发布包.zip')
+                    self.app.edits.package(new_dir, new_dir / 'final.mp4', new_dir / 'cover.png', plan_for_pkg, new_dir / '发布包.zip')
+                staged_hashes = {
+                    'final.mp4': sha(new_dir / 'final.mp4'),
+                    'cover.png': sha(new_dir / 'cover.png'),
+                    '发布文案.txt': sha(new_dir / '发布文案.txt'),
+                }
+                if (new_dir / '发布包.zip').is_file():
+                    staged_hashes['发布包.zip'] = sha(new_dir / '发布包.zip')
+                if staged_hashes['final.mp4'] != sha(new_video) or staged_hashes['cover.png'] != sha(new_cover):
+                    raise ValueError('新封面成品哈希校验不一致，已保留旧版本')
+            except Exception:
+                self.remove_tree(new_dir)
+                raise
+
+        # Phase 3: atomically commit version pointer & clean superseded directory if safe.
+        cleanup_old_dir = None
+        with self.app.transaction():
+            manifest = self.read(manifest_path, {}) or {}
+            task = self.read(self.app.task_path(ident), {}) or {}
+            if use_manifest:
+                products = manifest.get('products') or []
+                old_prod = next((p for p in products if int(p.get('index', -1)) == index and p.get('version') == old_ver), None)
+                if old_prod is None:
+                    old_prod = next((p for p in products if int(p.get('index', -1)) == index), None)
+                if old_prod is None:
+                    self.remove_tree(new_dir)
+                    raise ValueError('成品已被删除，无法完成封面切换')
                 if isinstance(new_cover_input, dict):
                     self.write(self.root / ident / str(index) / 'cover-input.json', new_cover_input)
-                hashes = dict(prod.get('sha256') or {})
-                hashes['final.mp4'] = sha(target / 'final.mp4')
-                hashes['cover.png'] = sha(target / 'cover.png')
-                if (target / '发布包.zip').is_file():
-                    hashes['发布包.zip'] = sha(target / '发布包.zip')
-                prod['sha256'] = hashes
-                prod['coverUpdatedAt'] = now_ts
-                prod['hasCoverInput'] = (self.root / ident / str(index) / 'cover-input.json').is_file()
+                new_rev = int(old_prod.get('revision') or 1) + 1
+                new_entry = {
+                    **old_prod,
+                    'version': new_ver,
+                    'revision': new_rev,
+                    'sha256': staged_hashes,
+                    'coverUpdatedAt': now_ts,
+                    'hasCoverInput': (self.root / ident / str(index) / 'cover-input.json').is_file(),
+                }
+                keep_old = self._has_active_publish_for_version(ident, index, old_ver)
+                updated_products = [
+                    p for p in products
+                    if not (int(p.get('index', -1)) == index and (p.get('version') == new_ver or (not keep_old and p.get('version') == old_ver)))
+                ]
+                updated_products.append(new_entry)
+                manifest['products'] = sorted(updated_products, key=lambda x: (x['index'], x['version']))
+                manifest.setdefault('currentVersions', {})[str(index)] = new_ver
                 manifest['updated'] = now_ts
                 self.write(manifest_path, manifest)
-            elif task:
+
+                trace_path = self.root / ident / str(index) / 'audit-trace.json'
+                if trace_path.is_file():
+                    trace = self.read(trace_path, {}) or {}
+                    trace['revision'] = new_rev
+                    trace['coverUpdatedAt'] = now_ts
+                    trace.setdefault('fingerprints', {}).update({
+                        'videoSha256': staged_hashes['final.mp4'],
+                        'coverSha256': staged_hashes['cover.png'],
+                    })
+                    self.write(trace_path, trace)
+
+                if not keep_old and old_dir != new_dir and old_dir.is_dir() and not self._is_protected_path(old_dir):
+                    # In workspace mode, old_ver == 'original' is the parent '交付产物' folder that holds '封面版本_<new_ver>';
+                    # only unlink its root files rather than rmtree-ing the parent directory!
+                    cleanup_old_dir = (old_dir, old_ver == 'original' and bool(manifest.get('workspace')))
+            else:
                 job = video_job(task, index)
                 df = delivery_folder(task, index, 'original')
                 if df is not None and df.is_dir():
@@ -528,14 +736,23 @@ class ProductArchive:
                 if isinstance(new_cover_input, dict):
                     self.write(self.root / ident / str(index) / 'cover-input.json', new_cover_input)
                 self.app.update(ident, updated=now_ts)
-            else:
-                raise ValueError('成品不存在，无法更新封面')
 
             if hasattr(self.app, 'store'):
                 self.app.store.sync_archive(ident)
                 if task:
                     self.app.store.sync_task(ident)
-        return {'updatedAt': now_ts}
+
+        if cleanup_old_dir is not None:
+            old_path, files_only = cleanup_old_dir
+            try:
+                if files_only:
+                    for fname in ('final.mp4', 'cover.png', '发布文案.txt', '发布包.zip', '发布包.json'):
+                        (old_path / fname).unlink(missing_ok=True)
+                else:
+                    self.remove_tree(old_path)
+            except Exception:
+                pass
+        return {'updatedAt': now_ts, **({'version': new_ver} if use_manifest else {})}
 
     def product_detail(self, ident: str, index: int, version: str | None = None) -> dict:
         """Read-only metadata + copy text for modal video playback (supports archive, legacy task, and reference)."""
@@ -588,13 +805,18 @@ class ProductArchive:
                 pub_info = pub_map.get(f'{ident}:{index}:{ver}') or next(
                     (v for k, v in pub_map.items() if k.startswith(f'{ident}:{index}:')), None
                 )
+            hashes = prod.get('sha256') or {}
             bust = int(prod.get('coverUpdatedAt') or manifest.get('updated') or 0)
-            q = f'?v={bust}' if bust else ''
+            v_tag = (hashes.get('final.mp4') or '')[:12] or (str(bust) if bust else '')
+            c_tag = (hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
+            vq = f'?v={v_tag}' if v_tag else ''
+            cq = f'?v={c_tag}' if c_tag else ''
             return {
                 'key': f'{ident}:{index}:{ver}',
                 'taskId': ident,
                 'index': index,
                 'version': ver,
+                'revision': prod.get('revision') or 1,
                 'source': 'archive',
                 'title': prod.get('title') or manifest.get('title') or task.get('title') or '成品视频',
                 'institutionId': manifest.get('institutionId') or task.get('institutionId') or '',
@@ -602,11 +824,13 @@ class ProductArchive:
                 'personId': prod.get('personId') or '',
                 'personName': prod.get('personName') or manifest.get('personName') or task.get('personName') or '',
                 'duration': prod.get('duration'),
-                'video': f'/media/archive/{ident}/{index}/{ver}/video{q}',
-                'cover': f'/media/archive/{ident}/{index}/{ver}/cover{q}',
+                'video': f'/media/archive/{ident}/{index}/{ver}/video{vq}',
+                'cover': f'/media/archive/{ident}/{index}/{ver}/cover{cq}',
                 'package': f'/media/archive/{ident}/{index}/{ver}/package',
                 'copyText': copy_text,
                 'reviewNotices': prod.get('reviewNotices') or [],
+                'visualReviewStatus': prod.get('visualReviewStatus') or 'passed',
+                'needsManualCheck': bool(prod.get('needsManualCheck')),
                 'pubInfo': pub_info,
                 'updated': manifest.get('updated') or task.get('updated') or 0,
                 'canPublish': True,

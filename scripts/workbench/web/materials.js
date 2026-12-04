@@ -62,11 +62,20 @@ function prepBannerHtml(x) {
     if (visualTotal) parts.push(`${visualTotal} 个实拍已识别（含 ${p.motionVideoCount || 0} 段移动镜头）`);
     if (p.textCount) parts.push(`${p.textCount} 份文档已提取`);
     if (p.editedCount) parts.push(`${p.editedCount} 条已微调`);
+    if (p.lowResCount > 0) parts.push(`${p.lowResCount} 个低清素材已自动降权`);
     if (p.completedAt) parts.push('更新于 ' + dateText(p.completedAt));
     headline = '素材整理已完成，后续制作直接复用';
     detail = parts.join(' · ') || '当前已选素材均已完成整理。';
+    const warnings = [];
     if (p.motionWarning) {
-      extra = '<p class="prep-banner-warning">未检测到移动镜头，片头/片尾可能缺少动态画面；可在下方视频卡片确认或手动微调标记。</p>';
+      warnings.push('未检测到移动镜头，片头/片尾可能缺少动态画面；可在下方视频卡片确认或手动微调标记。');
+    }
+    if (Array.isArray(p.coverageGaps) && p.coverageGaps.length) {
+      const labels = p.coverageGaps.map(g => g.label).filter(Boolean).join('、');
+      warnings.push(`实拍缺口参考：文档提及「${labels}」，当前实拍暂未覆盖；有条件建议补充，暂缺时系统将自动用院区环境空镜安全呈现并避免误挂场所角标。`);
+    }
+    if (warnings.length) {
+      extra = warnings.map(w => `<p class="prep-banner-warning">${E(w)}</p>`).join('');
     }
     actions = `<button type="button" class="secondary" data-action="prep-rerun-all" data-id="${E(x.id)}">${icon('retry')} 重新整理</button>`;
   } else if (p.status === 'failed') {
@@ -107,6 +116,9 @@ function assetAnalysisHtml(x, a) {
     pills += info.motion
       ? '<span class="prep-pill is-motion">移动镜头</span>'
       : '<span class="prep-pill">静态镜头</span>';
+  }
+  if (info.lowRes) {
+    pills += '<span class="prep-pill">低清降权</span>';
   }
   if (info.source === 'manual') {
     pills += '<span class="prep-pill is-manual">已微调</span>';

@@ -339,11 +339,27 @@ def build(job):
         ms=round(t*1000);h,ms=divmod(ms,3600000);m,ms=divmod(ms,60000);s,ms=divmod(ms,1000);return f'{h:02}:{m:02}:{s:02},{ms:03}'
     (job/'subtitles.srt').write_text('\n\n'.join(str(i+1)+'\n'+stamp(c['start'])+' --> '+stamp(c['end'])+'\n'+'\n'.join(c['lines']) for i,c in enumerate(cues))+'\n', encoding='utf-8')
     source_root=Path(read(job/'inventory.json')['source']);shots=[];ledger=[]
+    media_review = read(job/'independent-media-review.json') if (job/'independent-media-review.json').is_file() else {}
+    from media_normalize import classify_media_semantics, ensure_compatible_media, is_specific_place_label, safe_context_label
+    sem_by_path = {}
+    for r in files.values():
+        if r['kind'] not in ('video', 'image'):
+            continue
+        rev = media_review.get(r['sha256'], {}) if isinstance(media_review, dict) else {}
+        sem = classify_media_semantics(
+            rev.get('description', ''),
+            r['path'],
+            scene_type=rev.get('sceneType'),
+            generic_safe=rev.get('genericSafe') if isinstance(rev.get('genericSafe'), bool) else None,
+        )
+        sem_by_path[r['path']] = {**sem, 'lowRes': bool(r.get('lowRes') or rev.get('lowRes'))}
     used_paths={}
     for s in plan['sentences']:
         for sh in s['shots']:
             used_paths[sh['path']]=used_paths.get(sh['path'],0)+1
     visual_files=[r for r in files.values() if r['kind'] in ('video','image')]
+    sentence_shot_spans = {}
+    norm_cache_dir = pc.directory() / 'cache' / 'normalized-media'
     for si,sentence in enumerate(plan['sentences']):
         selected=sentence['shots'];start_frame=round(boundaries[si]*fps);last_frame=round(boundaries[si+1]*fps);count=last_frame-start_frame
         running=start_frame
@@ -351,27 +367,70 @@ def build(job):
         next_first=(plan['sentences'][si+1]['shots'][0]['path']
                     if si+1<len(plan['sentences']) and plan['sentences'][si+1].get('shots') else None)
         avoid={sh['path'] for sh in selected}|({next_first} if next_first else set())
+        direct_scenes = {
+            sem_by_path.get(sh['path'], {}).get('sceneType')
+            for sh in selected
+            if sh.get('match') == 'direct' and sem_by_path.get(sh['path'], {}).get('sceneType') not in (None, 'other')
+        }
         pool_rows=[r for r in visual_files if (not moving_only or r['kind']=='video') and r['path'] not in avoid]
-        pool_rows.sort(key=lambda r:(used_paths.get(r['path'],0),0 if r['kind']=='video' else 1,-float(r.get('duration',0))))
-        fallback_pool=[{'path':r['path'],'sourceStart':0,'weight':1,'description':'同机构实拍补镜'} for r in pool_rows]
+        def _pool_rank(r):
+            info = sem_by_path.get(r['path'], {})
+            same_scene = 0 if (direct_scenes and info.get('sceneType') in direct_scenes) else 1
+            safe_generic = 0 if info.get('genericSafe') else 1
+            low_res = 1 if info.get('lowRes') else 0
+            return (same_scene, safe_generic, low_res, used_paths.get(r['path'], 0), 0 if r['kind'] == 'video' else 1, -float(r.get('duration', 0)))
+        pool_rows.sort(key=_pool_rank)
+        fallback_pool=[
+            {
+                'path': r['path'],
+                'sourceStart': 0,
+                'weight': 1,
+                'match': 'context',
+                'isFallback': True,
+                'description': '同机构环境背景补镜',
+            }
+            for r in pool_rows
+        ]
+        spans = []
         for s,src_start,length in fit_shot_windows(selected,files,count,fps,fallback_pool=fallback_pool):
             used_paths[s['path']]=used_paths.get(s['path'],0)+1
             st=running/fps;running+=length;end=running/fps
             row=files[s['path']];orig=(source_root/s['path']).resolve()
             if sha(orig)!=row['sha256']:raise RuntimeError('Input changed since inventory: '+s['path'])
-            ext=orig.suffix.lower();dest=job/'assets/footage'/(row['sha256'][:12]+ext)
+            working_src = orig
+            normalized = False
+            rot = int(row.get('rotation') or 0)
+            if orig.suffix.lower() in ('.heic', '.heif') or (row['kind'] == 'video' and rot % 360 != 0):
+                working_src, normalized = ensure_compatible_media(
+                    orig,
+                    row['sha256'],
+                    norm_cache_dir,
+                    rotation=rot,
+                    expected_w=int(row.get('width') or 0),
+                    expected_h=int(row.get('height') or 0),
+                )
+            ext=working_src.suffix.lower();dest=job/'assets/footage'/(row['sha256'][:12]+('-norm' if normalized else '')+ext)
             if not dest.is_file() and os.environ.get('MONTAGE_WORKBENCH_DELIVERY'):
                 tasks = project_root()/'.montage/workbench/tasks'
-                if orig.is_relative_to(tasks) and source_root.is_relative_to(tasks):
+                if working_src.is_relative_to(tasks) and source_root.is_relative_to(tasks):
                     from publish_assets import link_or_copy
-                    link_or_copy(orig,dest)
+                    link_or_copy(working_src,dest)
                 else:
                     from shared_cache import SharedCache
-                    SharedCache(project_root()).share_immutable(orig,dest,job,namespace='assets')
+                    SharedCache(project_root()).share_immutable(working_src,dest,job,namespace='assets')
             else:
-                copy_asset(orig,dest)
+                copy_asset(working_src,dest)
+            is_fb = bool(s.get('isFallback'))
+            match_kind = s.get('match') or ('context' if is_fb else None)
             shot={'id':f'shot-{len(shots):02}','asset':str(dest.relative_to(job)),'start':st,'end':end,'duration':end-st,'sourceStart':src_start,'positionY':s.get('positionY',50),'description':s['description'],'sentenceIndex':si}
-            shots.append(shot);ledger.append({'file':shot['asset'],'source':str(orig),'sha256':row['sha256'],'kind':row['kind'],'modified':False})
+            if match_kind:
+                shot['match'] = match_kind
+            if is_fb:
+                shot['isFallback'] = True
+            shots.append(shot)
+            spans.append((st, end - st, match_kind, is_fb))
+            ledger.append({'file':shot['asset'],'source':str(orig),'sha256':row['sha256'],'kind':row['kind'],'modified':normalized})
+        sentence_shot_spans[si] = spans
     write(job/'shot-list.json',shots);write(job/'asset-sources.json',ledger)
     from content_review import shot_audit
     shot_audit(job)
@@ -383,11 +442,40 @@ def build(job):
     # Fresh subsets must include the new institution and narration, not the previous project's glyph set.
     for f in ('OrangeRounded.woff2','OrangeLabel.woff2'):(job/'assets/fonts'/f).unlink(missing_ok=True)
     chapters=[]
+    guard_labels = bool(os.environ.get('MONTAGE_WORKBENCH_DELIVERY')) or any(
+        isinstance(sh, dict) and ('match' in sh or 'isFallback' in sh)
+        for s in plan['sentences'] for sh in (s.get('shots') or [])
+    )
+    def _push_chapter(st, du, lb):
+        if not lb or du <= 0.05:
+            return
+        if chapters and chapters[-1][2] == lb and abs((chapters[-1][0] + chapters[-1][1]) - st) < 0.08:
+            chapters[-1][1] += du
+        else:
+            chapters.append([st, du, lb])
     for i,s in enumerate(plan['sentences']):
         st,du,lb=boundaries[i],boundaries[i+1]-boundaries[i],str(s.get('label') or '').strip()
         if not lb:continue
-        if chapters and chapters[-1][2]==lb:chapters[-1][1]+=du
-        else:chapters.append([st,du,lb])
+        if not guard_labels:
+            if chapters and chapters[-1][2]==lb:chapters[-1][1]+=du
+            else:chapters.append([st,du,lb])
+            continue
+        spans = sentence_shot_spans.get(i) or []
+        has_direct = any(mk == 'direct' and not is_fb for _, _, mk, is_fb in spans)
+        has_explicit_match = any(mk is not None for _, _, mk, _ in spans)
+        if is_specific_place_label(lb):
+            if has_explicit_match and not has_direct:
+                # No direct footage supports this specific place label; downgrade to a safe non-spatial topic label.
+                _push_chapter(st, du, safe_context_label(lb, s.get('text', '')))
+            elif any(is_fb or (mk == 'context') for _, _, mk, is_fb in spans) and has_direct:
+                # Only show specific place label on direct-matched spans; suppress on fallback/context B-roll.
+                for sp_st, sp_du, mk, is_fb in spans:
+                    if not is_fb and mk == 'direct':
+                        _push_chapter(sp_st, sp_du, lb)
+            else:
+                _push_chapter(st, du, lb)
+        else:
+            _push_chapter(st, du, lb)
     timeline={'duration':total,'voiceStart':offset,'voiceDuration':duration,'audio':'assets/voice/narration-master.wav','audioSha256':sha(voice_dir/'narration-master.wav'),'rawAudio':'assets/voice/narration.mp3','rawAudioSha256':sha(raw),'constantGainDB':gain,'speaker':cfg['voice']['speaker'],'speechRate':cfg['voice']['speech_rate'],'outroStart':total,'outroDuration':0,'holdLastCaption':True,'chapters':chapters}
     write(job/'natural-timeline.json',timeline)
     if cfg['music'].get('enabled') and cfg['music'].get('resource'):
