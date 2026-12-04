@@ -4,11 +4,24 @@ import json,re,shutil,zipfile,os
 from workflow import read,write,sha,settings
 from cover import title_text
 
+_INTERNAL_ID_TOPIC_RE=re.compile(r'^[fFeEmM]\d+$')
+
+def is_invalid_topic(topic):
+    if not isinstance(topic,str):return True
+    cleaned=topic.strip().lstrip('#')
+    if not cleaned or re.search(r'\s',cleaned):return True
+    if _INTERNAL_ID_TOPIC_RE.fullmatch(cleaned):return True
+    if cleaned.isdigit():return True
+    if not re.search(r'[\u4e00-\u9fffA-Za-z]',cleaned):return True
+    return False
+
 def validate_publication(value):
     if not isinstance(value,dict) or not all(isinstance(value.get(k),str) and value[k].strip() for k in ('title','description')):raise ValueError('请编写社交媒体发布标题和描述，保存到 plan.publication')
     topics=value.get('topics',[])
     if not isinstance(topics,list) or len(topics)!=5 or any(not isinstance(t,str) or not t.strip().lstrip('#') or re.search(r'\s',t.strip().lstrip('#')) for t in topics):raise ValueError('发布文案需要恰好 5 个不含空格的话题')
     normalized=[t.strip().lstrip('#') for t in topics]
+    bad=[t for t in normalized if is_invalid_topic(t)]
+    if bad:raise ValueError(f'发布话题不能使用内部编号或无效标签（{"、".join(bad)}），请填写 5 个真实中文社媒话题')
     if len(set(normalized))!=5:raise ValueError('五个话题不得重复')
     return {**value,'topics':normalized}
 

@@ -220,12 +220,15 @@ class ProductArchive:
                         cover_input_data = _json.loads(m.group(1))
                     except ValueError:
                         cover_input_data = None
+            # Capture lightweight planning/production metrics before purging intermediates (internal JSONL only, not shown in UI).
+            video_metrics = self._collect_video_metrics(task_snapshot, index, job, verify_doc)
             prepared = {
                 'publication': publication,
                 'verify_doc': verify_doc,
                 'notices': notices,
                 'hashes': hashes,
                 'cover_input_data': cover_input_data if isinstance(cover_input_data, dict) else None,
+                'video_metrics': video_metrics,
             }
 
         # Phase 3: commit manifest/task metadata and purge intermediate job directory under lock.
@@ -310,7 +313,71 @@ class ProductArchive:
             if hasattr(self.app, 'store'):
                 self.app.store.sync_archive(ident)
                 self.app.store.sync_task(ident)
+            if prepared is not None and prepared.get('video_metrics'):
+                from metrics_store import append_metric
+                append_metric(self.app.data, {**prepared['video_metrics'], 'releasedBytes': released})
             return {'finalized': True, 'releasedBytes': released}
+
+    def _collect_video_metrics(self, task: dict, index: int, job: Path, verify_doc: dict) -> dict:
+        try:
+            from metrics_store import summarize_draft_log
+            ident = task.get('id', '')
+            plan_dir = Path(task['job']) / 'batch-planning' if task.get('job') else None
+            draft_name = f'narration-draft-{index + 1:04d}.json'
+            draft_log = None
+            for cand in ([plan_dir / draft_name] if plan_dir else []) + [job / draft_name]:
+                if cand.is_file():
+                    draft_log = self.read(cand, None)
+                    if isinstance(draft_log, dict):
+                        break
+            draft_summary = (
+                draft_log.get('metrics')
+                if isinstance(draft_log, dict) and isinstance(draft_log.get('metrics'), dict)
+                else summarize_draft_log(draft_log)
+            )
+            plan_metrics = (
+                self.read(plan_dir / 'planning-metrics.json', {})
+                if plan_dir and (plan_dir / 'planning-metrics.json').is_file()
+                else {}
+            )
+            dur_rev = self.read(job / 'duration-revision.json', {}) if (job / 'duration-revision.json').is_file() else {}
+            vp = task.get('videoSpecs') or task.get('videoPeople') or []
+            p_info = vp[index] if 0 <= index < len(vp) and isinstance(vp[index], dict) else {}
+            p_id = p_info.get('person') or task.get('person') or ''
+            p_name = p_info.get('personName') or task.get('personName') or ''
+            dialect = (task.get('personVoiceDialects') or {}).get(p_id) or 'mandarin'
+            style_id = ((task.get('narrationRules') or {}).get('styleId')
+                        if isinstance(task.get('narrationRules'), dict) else '') or ''
+            queue_elapsed = None
+            planning_elapsed = plan_metrics.get('planningSeconds')
+            for row in self.app.queue.data().get('items', []):
+                if row.get('taskId') != ident:
+                    continue
+                st = row.get('started')
+                ed = (row.get('attempts') or [{}])[-1].get('ended') or row.get('updated')
+                if row.get('kind') == 'video' and row.get('index') == index and st and ed:
+                    queue_elapsed = round(max(0.0, float(ed) - float(st)), 2)
+                elif row.get('kind') == 'planning' and planning_elapsed is None and st and ed:
+                    planning_elapsed = round(max(0.0, float(ed) - float(st)), 2)
+            record = {
+                'event': 'video_finalized',
+                'taskId': ident,
+                'videoIndex': index,
+                'personId': p_id,
+                'personName': p_name,
+                'dialect': dialect,
+                'styleId': style_id,
+                'videoDurationSeconds': verify_doc.get('duration'),
+                'videoBuildSeconds': queue_elapsed,
+                'planningSeconds': planning_elapsed,
+                'durationRevisionAttempts': int(dur_rev.get('attempt') or 0) if isinstance(dur_rev, dict) else 0,
+                **draft_summary,
+            }
+            if isinstance(dur_rev, dict) and dur_rev.get('secondsBefore') is not None:
+                record['durationRevisionSecondsBefore'] = dur_rev.get('secondsBefore')
+            return record
+        except Exception:
+            return {}
 
     def cleanup_batch_intermediates(self, ident: str, *, force: bool = False) -> dict:
         """Remove batch-level temporary directories (batch-planning, task source snapshot) once all rows reach non-retryable terminal states."""

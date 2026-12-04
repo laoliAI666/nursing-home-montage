@@ -10,8 +10,8 @@ from model_api import ModelResponseError, image_part
 from duration import initial_budget, script_units
 from narration_timing import MINUTE_TARGET
 from narration_prompts import (
-    COMPACT_OUTLINE, COMPLETE_NARRATION_POLICY, NARRATION_REPAIR_SYSTEM, NARRATION_SYSTEM, OUTLINE_RULES,
-    edit_lengths, outline_omission_limit, user_prompt,
+    COMPACT_OUTLINE, COMPLETE_NARRATION_POLICY, CORE_FACT_MAX, NARRATION_REPAIR_SYSTEM, NARRATION_SYSTEM,
+    OUTLINE_RULES, edit_lengths, outline_omission_limit, partition_facts, user_prompt,
 )
 from workflow import spoken_characters, strip_parenthetical
 
@@ -248,35 +248,35 @@ class Editor:
 
     def complete_outline(self, context, evidence):
         body_units = context['durationBudget'].get('sections', {}).get('body')
-        # Leave space for a natural opening, links between facts, and the closing action.
-        outline_units = round(body_units * 0.80) if body_units else None
+        # Reserve <=45% of body budget for the 3-4 core facts so optional facts have room to breathe.
+        core_units = max(65, round(body_units * 0.45)) if body_units else 85
         data = {
             'institutionName': context['institutionName'], 'original': context['sources'],
             'requirements': context['requirements'], 'answer': context['answer'],
-            'durationBudget': context['durationBudget'], 'outlineUnits': outline_units, 'evidence': evidence,
+            'durationBudget': context['durationBudget'], 'coreUnits': core_units, 'outlineUnits': core_units,
+            'evidence': evidence,
         }
-        all_paragraphs = {(row['source'], row['paragraph']) for row in evidence.values()}
         feedback = ''
         for _ in range(3):
             candidate = self.ask(OUTLINE_RULES, {**data, 'feedback': feedback})
             question(candidate)
             try:
-                facts = self.validate_complete_outline(candidate, evidence)
-                covered = {(row['source'], row['paragraph']) for row in facts}
-                source_rows = candidate['facts']
-                if all_paragraphs - covered:
-                    checked = self.ask(
-                        '复核 candidateFacts。逐段扫原文，补回遗漏的核心主题和要点中的关键服务；'
-                        '核对每项实际引用的原句，删掉重复或依据不够的描述。' + OUTLINE_RULES,
-                        {**data, 'candidateFacts': candidate['facts']},
+                facts = self.validate_complete_outline(candidate, evidence, requirements=context.get('requirements', ''))
+                core_facts, optional_facts = partition_facts(facts)
+                core_length = script_units({'sentences': core_facts})
+                if core_units and core_length > core_units:
+                    core_source_rows = [
+                        row for row, parsed in zip(candidate['facts'], facts)
+                        if parsed.get('priority') != 'optional'
+                    ]
+                    compacted_core = self.compact_outline(
+                        core_source_rows, history=evidence, limit=core_units,
+                        requirements=context['requirements'],
                     )
-                    question(checked)
-                    facts = self.validate_complete_outline(checked, evidence)
-                    source_rows = checked['facts']
-                length = script_units({'sentences': facts})
-                if outline_units and length > outline_units:
-                    return self.compact_outline(source_rows, history=evidence, limit=outline_units,
-                                                requirements=context['requirements'])
+                    for row in compacted_core:
+                        row['priority'] = 'core'
+                    merged = [*compacted_core, *optional_facts]
+                    return [{**row, 'id': f'f{i}'} for i, row in enumerate(merged, 1)]
                 return facts
             except PlanError as exc:
                 feedback = str(exc)
@@ -284,7 +284,6 @@ class Editor:
 
     def compact_outline(self, candidates, *, history, limit, requirements):
         evidence = {row['evidenceId']: history[row['evidenceId']] for row in candidates}
-        sources = {(row['source'], row['paragraph']) for row in evidence.values()}
         enriched = [{**row, 'source': history[row['evidenceId']]['source'],
                      'paragraph': history[row['evidenceId']]['paragraph']} for row in candidates]
         data = {'候选要点': enriched, '用户要求': requirements,
@@ -292,22 +291,13 @@ class Editor:
         feedback = ''
         best = None
         last_valid = None
-        for _ in range(4):
+        for _ in range(3):
             compact = self.ask(COMPACT_OUTLINE, {**data, 'feedback': feedback})
             try:
-                facts = self.validate_complete_outline(compact, evidence)
+                facts = self.validate_complete_outline(compact, evidence, requirements=requirements, enforce_tier=False)
+                for row in facts:
+                    row['priority'] = 'core'
                 last_valid = facts
-                used = {(row['source'], row['paragraph']) for row in facts}
-                missing_sources = sources - used
-                if missing_sources:
-                    missing = '、'.join(f'{file}第{paragraph}段' for file, paragraph in sorted(missing_sources))
-                    missing_ids = list(dict.fromkeys(
-                        row['evidenceId'] for row in candidates
-                        if (history[row['evidenceId']]['source'], history[row['evidenceId']]['paragraph']) in missing_sources
-                    ))
-                    raise PlanError(
-                        f'漏了已选核心内容的来源 {missing}（对应编号 {"、".join(missing_ids)}），每个来源段保留一句最重要的信息。'
-                    )
                 length = script_units({'sentences': facts})
                 if best is None or length < best[0]:
                     best = (length, facts)
@@ -318,29 +308,19 @@ class Editor:
                     )[:3]
                     detail = '、'.join(f'{topic}({n}字)' for n, topic in longest)
                     raise PlanError(
-                        f'必讲短语实数 {length} 字，超过提纲预算 {limit} 字；请把最长的 {detail} 改写成极简关键词组。'
+                        f'核心必讲短语实数 {length} 字，超过预算 {limit} 字；请把最长的 {detail} 改写成极简关键词组。'
                     )
                 return facts
             except PlanError as exc:
                 feedback = str(exc)
-        if best is not None and best[0] <= round(limit * 1.35):
+        if best is not None:
             return best[1]
         if last_valid is not None:
-            merged = list(last_valid)
-            used = {(row['source'], row['paragraph']) for row in merged}
-            for src in sorted(sources - used):
-                matches = [row for row in candidates
-                           if (history[row['evidenceId']]['source'], history[row['evidenceId']]['paragraph']) == src]
-                if matches:
-                    shortest = min(matches, key=lambda r: script_units({'sentences': [r]}))
-                    merged.append({'id': f'f{len(merged) + 1}', 'topic': shortest['topic'].strip(),
-                                   'text': shortest['text'].strip(), **history[shortest['evidenceId']]})
-            if script_units({'sentences': merged}) <= round(limit * 1.5):
-                return [{**row, 'id': f'f{i}'} for i, row in enumerate(merged, 1)]
+            return last_valid
         raise PlanError(feedback)
 
     @staticmethod
-    def validate_complete_outline(result, evidence):
+    def validate_complete_outline(result, evidence, *, requirements='', enforce_tier=True):
         facts = result.get('facts')
         if not isinstance(facts, list) or not facts:
             raise PlanError('请返回至少一项有原文依据的必讲要点。')
@@ -351,7 +331,30 @@ class Editor:
             topic, text, key = (row.get(name) for name in ('topic', 'text', 'evidenceId'))
             if not all(isinstance(value, str) and value.strip() for value in (topic, text, key)) or key not in evidence:
                 raise PlanError(f'第 {index} 项需要主题、实际关键信息和有效原文编号。')
-            output.append({'id': f'f{index}', 'topic': topic.strip(), 'text': text.strip(), **evidence[key]})
+            raw_priority = str(row.get('priority') or '').strip().lower()
+            priority = 'optional' if raw_priority == 'optional' else 'core'
+            output.append({'id': f'f{index}', 'topic': topic.strip(), 'text': text.strip(),
+                           'priority': priority, **evidence[key]})
+        if enforce_tier and len(output) > CORE_FACT_MAX:
+            core_indices = [i for i, row in enumerate(output) if row['priority'] != 'optional']
+            if not core_indices:
+                for row in output[:CORE_FACT_MAX]:
+                    row['priority'] = 'core'
+            elif len(core_indices) > CORE_FACT_MAX:
+                req_text = str(requirements or '').strip()
+                def _keep_rank(idx):
+                    row = output[idx]
+                    req_hit = 0
+                    if req_text:
+                        for token in re.findall(r'[\u4e00-\u9fff]{2,}', row['topic'] + ' ' + row['text']):
+                            if token in req_text:
+                                req_hit = 1
+                                break
+                    return (-req_hit, idx)
+                keep = set(sorted(core_indices, key=_keep_rank)[:CORE_FACT_MAX])
+                for idx in core_indices:
+                    if idx not in keep:
+                        output[idx]['priority'] = 'optional'
         return output
 
     @staticmethod
@@ -741,7 +744,7 @@ class Editor:
                 protected.append('全程保持地道广东话（粤语）口语写法，不要改回普通话书面语。')
             req_open_name = True if not style_rules else bool(style_rules['opening'].get('requireInstitutionInOpening', True))
             mention_once = True if not style_rules else bool(style_rules['opening'].get('institutionMentionOnce', True))
-            if 0 in targets and req_open_name and (name := user['机构名称']):
+            if 0 in targets and req_open_name and (name := user.get('机构口播名') or user.get('机构名称') or context.get('institutionName')):
                 spoken_name = strip_parenthetical(name).strip() or name
                 once_note = '，全文只说一次。' if mention_once else '。'
                 protected.append(f'第 1 段须直接说出机构口播名「{spoken_name}」（严禁带括号，也不要把括号内的地名插在机构名中间）{once_note}')
@@ -856,7 +859,7 @@ class Editor:
             'asrPrompt 可给出本稿实际出现的少见专名，供配音识别复核使用，不能换掉任何口播用词。'
             'institution.displayName 和 institution.headline 各最多 12 字，标点也计入。'
             '封面放在 plan.cover，包含 main_title 和三个 labels；发布文案放在 plan.publication，'
-            '包含 title、description 和五个不同的 topics。两个字段都按同一条完整口播撰写。'
+            '包含 title、description 和五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁填写 f1/e1/M1 等内部编号）。两个字段都按同一条完整口播撰写。'
             + (
                 f'结尾最后一句（kind=cta）须以该数字人绑定的固定片尾钩子为蓝本，严格保留人物称呼、数字、引流关键词与原意，并转为地道广东话（粤语）口语（禁括号）：「{bound_hook}」。\n'
                 if adapt_hook else
@@ -955,10 +958,13 @@ class Editor:
                 if not isinstance(plan.get('publication'), dict):
                     raise PlanError('plan.publication 必须填写为对象，以保留用户的发布文案。')
                 plan['publication'][k] = value
-        common_ids = {fact['id'] for fact in facts}
+        self.repair_publication_topics(plan, context, facts)
+        core_facts, _ = partition_facts(facts)
+        all_outline_ids = {fact['id'] for fact in facts}
+        core_ids = {fact['id'] for fact in core_facts}
         cited_ids = {ident for sentence in sentences for ident in sentence.get('factIds', [])}
         omit_unsupported = spoken is None and not (revised or task.get('requirements') or prefs) and (
-            task['count'] == 1 or common_ids.issubset(cited_ids)
+            task['count'] == 1 or core_ids.issubset(cited_ids)
         )
         self.rebind_fact_references(sentences,references,result,editable=not revised and spoken is None,omit_unsupported=omit_unsupported)
         authorization = result.get('topicAuthorization') or ''
@@ -971,25 +977,90 @@ class Editor:
         missing_angles = [k for k, v in angles.items() if not isinstance(v, str) or not v.strip()]
         if missing_angles:
             raise PlanError('请补齐顶层策划角度字段 ' + '、'.join(missing_angles) + '。', result)
-        expected = common_ids
+        expected = core_ids
         used = {ident: None for sentence in sentences for ident in sentence.get('factIds', [])}
         if spoken is None and expected - used.keys() and not (authorization or revised):
-            self.complete_common_facts(sentences, facts, expected - used.keys(), selected, length)
+            self.complete_common_facts(sentences, core_facts, expected - used.keys(), selected, length)
             used = {ident: None for sentence in sentences for ident in sentence.get('factIds', [])}
         unknown = sorted(set(used) - references.keys())
         missing = sorted(expected - set(used)) if not authorization else []
-        omission_limit = outline_omission_limit(task.get('narrationPolicy'), len(facts), task.get('narrationRules')) if spoken is not None else 0
+        omission_limit = outline_omission_limit(task.get('narrationPolicy'), len(core_facts), task.get('narrationRules')) if spoken is not None else 0
         issues = []
         if len(missing) > omission_limit:
-            issues.append('口播缺少共同事实 ' + '、'.join(missing) + '，请在对应句写清事实并标注编号')
+            issues.append('口播缺少核心必讲事实 ' + '、'.join(missing) + '，请在对应句写清事实并标注编号')
         if unknown:
             issues.append('factIds 使用了未提供的编号 ' + '、'.join(unknown))
         if issues:
             raise PlanError('。'.join(issues) + '。', result)
         if missing:
             angles['omittedCoreFacts'] = missing
-        return plan, {**angles, 'factCoverage': [f for f in used if f in expected], 'mode': 'topic' if authorization else 'comprehensive',
+        return plan, {**angles, 'factCoverage': [f for f in used if f in all_outline_ids], 'mode': 'topic' if authorization else 'comprehensive',
                       'topicAuthorization': authorization}
+
+    def repair_publication_topics(self, plan, context, facts):
+        """Ensure plan.publication.topics has 5 unique, real social-media hashtags (never f1/e1/M1 IDs)."""
+        pub = plan.get('publication')
+        if not isinstance(pub, dict):
+            return
+        from delivery import is_invalid_topic
+
+        def _valid_topics(raw):
+            if not isinstance(raw, list):
+                return []
+            out = []
+            for t in raw:
+                if not isinstance(t, str):
+                    continue
+                cleaned = t.strip().lstrip('#')
+                if cleaned and not is_invalid_topic(cleaned) and cleaned not in out:
+                    out.append(cleaned)
+            return out
+
+        current = _valid_topics(pub.get('topics'))
+        if len(current) == 5 and isinstance(pub.get('topics'), list) and len(pub['topics']) == 5:
+            pub['topics'] = current
+            return
+        # Ask the model once for 5 real Chinese social-media hashtags before falling back deterministically.
+        try:
+            resp = self.ask(
+                '为这条养老机构探访短视频生成恰好 5 个互不重复、不含空格的中文社媒话题标签（不带 # 号）。'
+                '例如“养老院探访”“适老化设计”“老年公寓”“医养结合”“品质养老”。'
+                '严禁使用 f1/f2/e1/M1 等内部事实或素材编号，严禁编造原文未提及的功效或承诺。'
+                '返回 JSON {"topics":["话题1","话题2","话题3","话题4","话题5"]}。',
+                {
+                    'institution': strip_parenthetical(context.get('institutionName') or '').strip(),
+                    'title': pub.get('title', ''),
+                    'description': pub.get('description', ''),
+                    'factTopics': [f.get('topic', '') for f in facts if isinstance(f, dict) and f.get('topic')],
+                },
+                max_tokens=400,
+            )
+            repaired = _valid_topics(resp.get('topics') if isinstance(resp, dict) else None)
+            if len(repaired) >= 5:
+                pub['topics'] = repaired[:5]
+                return
+            for t in repaired:
+                if t not in current:
+                    current.append(t)
+        except Exception:
+            pass
+        # Deterministic fallback so internal IDs can never leak into final deliverables.
+        candidates = []
+        inst = strip_parenthetical(context.get('institutionName') or '').strip()
+        if inst and len(inst) <= 14:
+            candidates.append(re.sub(r'\s+', '', inst))
+        for f in facts:
+            if isinstance(f, dict) and isinstance(f.get('topic'), str):
+                t = re.sub(r'[\s#，,。、/]+', '', f['topic'])
+                if 2 <= len(t) <= 10:
+                    candidates.append(t)
+        candidates.extend(['养老院探访', '老年公寓', '养老生活', '适老化设计', '养老选择', '医养结合', '长辈养老'])
+        for c in candidates:
+            if len(current) >= 5:
+                break
+            if not is_invalid_topic(c) and c not in current:
+                current.append(c)
+        pub['topics'] = current[:5]
 
     def populate_mandarin_subtitles(self, plan, dialect, *, bound_hook=''):
         """Ensure Cantonese-spoken plans carry verified standard-Mandarin display subtitles (TVB mode)."""
@@ -1106,7 +1177,7 @@ class Editor:
             '每枚封面标签 text 严格控制在 2 至 5 个汉字内（如“院区环境”“居住空间”“活动空间”），超过 5 个汉字会放不下。'
             '封面 source 填能直接支持标签的 M 开头素材编号，不使用 f 或 e 开头的事实编号。'
             '按锁定稿实际开场确定封面标题，综合稿用综合标题或忠实的开场切入，不能用次要事实重新指定整条主题。'
-            'plan.publication 填 title、description、五个不同的 topics，数字用 factIds 引用原文。'
+            'plan.publication 填 title、description、五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁把 f1/f2/e1/M1 等内部编号放进 topics），数字用 factIds 引用原文。'
             '三项策划角度填具体语义。综合稿的 topicAuthorization 必须为空字符串；用户明确要求专题时才填对应原话。'
             '返回 {"segments":{"1":{"label":"小节",' + ('"subtitleText":"标准普通话字幕",' if need_mandarin_subs else '') + '"factIds":["f1"],"shots":[]}},'
             '"plan":{"institution":{},"cover":{},"publication":{}},"openingAngle":"","structure":"","coverAngle":"",'

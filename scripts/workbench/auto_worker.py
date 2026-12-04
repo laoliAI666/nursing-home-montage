@@ -14,7 +14,10 @@ from job_queue import BILLING_MESSAGE, is_minimax_balance_error
 from duration import DurationRevision, budget_issue, initial_budget, script_units
 from narration_timing import MINUTE_TARGET
 from narration_editor import SIMILARITY_LIMIT, banned_word_warnings, narration_issues, paragraphs, similarity_issue
-from narration_prompts import COMPLETE_NARRATION_POLICY, outline_omission_limit, variations
+from narration_prompts import (
+    COMPLETE_NARRATION_POLICY, draft_budget_window, outline_omission_limit, partition_facts, variations,
+)
+from metrics_store import append_metric, summarize_draft_log
 from workflow import spoken_characters, strip_parenthetical
 
 
@@ -218,6 +221,7 @@ class Production:
         if (folder / 'approved.json').is_file():
             self.app.planning.verify(task)
             return
+        planning_started = time.time()
         self.inventory(task, folder)
         complete = task.get('narrationPolicy') == COMPLETE_NARRATION_POLICY
         if complete:
@@ -228,7 +232,7 @@ class Production:
         evidence = source_evidence(context['sources'])
         identity = digest({'input': input_fingerprint, 'answer': answer.get('reply') if complete else answer,
                            'media': context.get('media', []),
-                           'editorialVersion': 11 if complete else 8 if task.get('narrationPolicy') else 7})
+                           'editorialVersion': 12 if complete else 8 if task.get('narrationPolicy') else 7})
         cache = self.read(cache_path, {})
         if cache.get('input') != identity:
             self.progress('正在逐段核对全文必讲要点' if complete else '正在结合实拍与原文确定共同提纲')
@@ -262,10 +266,11 @@ class Production:
             cache['plans'].append({'sha256': fingerprint(path), 'item': item})
             self.write(cache_path, cache)
             items.append(item)
-        omission_limit = outline_omission_limit(task.get('narrationPolicy'), len(facts), task.get('narrationRules'))
-        coverage_rule = (f'综合稿允许每条漏讲最多 {omission_limit} 个普通提纲要点。'
-                         '用户明确要求的内容必须保留，不能因为普通漏项在容差内而拒绝。'
-                         if omission_limit else '综合稿要求覆盖共同核心。')
+        core_facts, optional_facts = partition_facts(facts)
+        omission_limit = outline_omission_limit(task.get('narrationPolicy'), len(core_facts), task.get('narrationRules'))
+        coverage_rule = (f'综合稿允许每条漏讲最多 {omission_limit} 个普通核心必讲要点，其余可选要点池自由选用。'
+                         '用户明确要求的内容必须保留，不能因为普通漏项在容差内或未选可选要点而拒绝。'
+                         if omission_limit else '综合稿要求覆盖核心必讲要点，可选要点池按字数自由选用。')
         review = None
         review_feedback = ''
         for _ in range(2):
@@ -290,8 +295,18 @@ class Production:
             review['ok'] = True
             review['note'] = str(review.get('note') or '已记录整批复核建议并继续制作')[:600]
         draft = {'inputFingerprint': input_fingerprint, 'items': items, 'review': review,
-                 'coreFacts': [{'id': x['id'], 'text': x['text'], 'evidence': {k: x[k] for k in ('source', 'quote')}} for x in facts]}
+                 'coreFacts': [{
+                     'id': x['id'], 'text': x['text'],
+                     **({'priority': x['priority']} if x.get('priority') in ('core', 'optional') else {}),
+                     'evidence': {k: x[k] for k in ('source', 'quote')},
+                 } for x in facts]}
         self.write(folder / 'draft.json', draft)
+        self.write(folder / 'planning-metrics.json', {
+            'planningSeconds': round(max(0.0, time.time() - planning_started), 2),
+            'count': task['count'],
+            'outlineCoreCount': len(core_facts),
+            'outlineOptionalCount': len(optional_facts),
+        })
         try:
             self.app.planning.check(task, lambda job: self.invoke('validate-plan', job=job))
         except Exception:
@@ -414,8 +429,11 @@ class Production:
         return str(person.get('voice_dialect') or '').strip()
 
     def draft_spoken_plan(self, task, index, context, facts, evidence, validate, items, folder, *, draft_only=False):
+        draft_started = time.time()
         preference = (task.get('videoPreferences') or [''] * task['count'])[index]
         budget = self.app.planning.narration_budget(task, index)
+        rules = task.get('narrationRules')
+        draft_budget = draft_budget_window(budget, rules=rules)
         bound_hook = self.closing_hook_for(task, index)
         bound_dialect = self.voice_dialect_for(task, index)
         from voice_dialects import adapts_closing_hook_for_dialect, cantonese_hook_adaptation_issue
@@ -429,12 +447,37 @@ class Production:
             log = {'firstReturn': None, 'repairs': 0, 'previousOutlines': [*history, log]}
         log['coreFacts'] = facts
         feedback = ''
-        rules = task.get('narrationRules')
         style_rules = None
         if isinstance(rules, dict):
             from text_styles import extract_rules
             style_rules, _ = extract_rules(rules)
         variation = variations(facts, task['id'], task['count'], rules=rules)[index] if complete else None
+
+        def record_metrics(event_name, *, extra=None):
+            summary = summarize_draft_log(
+                log,
+                budget=budget,
+                draft_budget=draft_budget,
+                draft_seconds=time.time() - draft_started,
+            )
+            log['metrics'] = summary
+            self.write(receipt, log)
+            specs = task.get('videoSpecs') or []
+            p_info = specs[index] if 0 <= index < len(specs) and isinstance(specs[index], dict) else {}
+            payload = {
+                'event': event_name,
+                'taskId': task.get('id', ''),
+                'videoIndex': index,
+                'personId': p_info.get('person') or task.get('person') or '',
+                'personName': p_info.get('personName') or task.get('personName') or '',
+                'dialect': bound_dialect or 'mandarin',
+                'styleId': (rules.get('styleId') if isinstance(rules, dict) else '') or '',
+                **summary,
+                **(extra or {}),
+            }
+            data_dir = getattr(self.app, 'data', None)
+            if data_dir is not None:
+                append_metric(data_dir, payload)
 
         def remember(system, user):
             log.setdefault('requests', []).append({
@@ -508,13 +551,13 @@ class Production:
             sizes = paragraph_sizes(parts)
             total = sum(sizes)
             section = '指定段落' if complete else '正文'
-            if issue := budget_issue(total, budget, section=section):
+            if issue := budget_issue(total, draft_budget, section=section):
                 goal = (budget['minUnits'] + budget['maxUnits']) // 2
                 notes.append(f'{issue} 全稿目标约 {goal} 字，{section}合计约{"补" if goal > total else "删"} {abs(goal-total)} 字。')
                 middle = range(1, len(parts) - 1)
                 count = len(middle) if abs(goal-total) > 28 else 2
                 if complete and abs(total - goal) <= 24:
-                    if total > goal and sizes[0] > max(40, budget['sections']['hook'] + 14):
+                    if total > goal and sizes[0] > max(40, draft_budget['sections']['hook'] + 14):
                         positions.add(0)
                     else:
                         positions.add(max(middle, key=sizes.__getitem__))
@@ -522,9 +565,9 @@ class Production:
                     positions.update(sorted(middle, key=sizes.__getitem__,reverse=total > goal)[:count])
                     if complete and total > goal:
                         # Compress middle body paragraphs first; only pull opening paragraph when clearly bloated.
-                        if sizes[0] > max(40, budget['sections']['hook'] + 14):
+                        if sizes[0] > max(40, draft_budget['sections']['hook'] + 14):
                             positions.add(0)
-                        if not bound_hook and sizes[-1] > budget['sections']['cta']:
+                        if not bound_hook and sizes[-1] > draft_budget['sections']['cta']:
                             positions.add(len(sizes) - 1)
             for previous in prior:
                 match = similarity_issue(parts[:-1], previous, context['institutionName'], limit=sim_limit)
@@ -608,24 +651,25 @@ class Production:
                 consider_best(parts, notes)
                 cur_total = sum(paragraph_sizes(parts))
                 if notes and prev_total is not None:
-                    if cur_total > budget['maxUnits'] and cur_total >= prev_total - 8:
-                        need_cut = cur_total - budget['maxUnits'] + 15
-                        omission = outline_omission_limit(task.get('narrationPolicy'), len(facts), rules)
+                    if cur_total > draft_budget['maxUnits'] and cur_total >= prev_total - 8:
+                        need_cut = cur_total - draft_budget['maxUnits'] + 15
+                        core_facts_only, _ = partition_facts(facts)
+                        omission = outline_omission_limit(task.get('narrationPolicy'), len(core_facts_only), rules)
                         notes.append(
                             f'注意：你上一轮几乎没有压缩字数（仅从 {prev_total} 字降到 {cur_total} 字），本次必须实质删减至少 {need_cut} 字！'
-                            '请直接删去宣传理念套话、修饰语与冗长并列清单（同类空间或服务只留 1–2 个代表项），'
-                            + (f'允许省去最多 {omission} 个次要提纲项，' if omission else '')
+                            '请直接删去宣传理念套话、修饰语、可选要点池中的次要细节与冗长并列清单（同类空间或服务只留 1–2 个代表项），'
+                            + (f'允许省去最多 {omission} 个普通核心项，' if omission else '')
                             + '务必把修改后的段落严格压到「替换段落字数.合计最多」以内。'
                         )
-                    elif cur_total < budget['minUnits'] and cur_total <= prev_total + 8:
-                        need_add = budget['minUnits'] - cur_total + 12
+                    elif cur_total < draft_budget['minUnits'] and cur_total <= prev_total + 8:
+                        need_add = draft_budget['minUnits'] - cur_total + 12
                         notes.append(
                             f'注意：你上一轮几乎没有补充字数（仅从 {prev_total} 字变到 {cur_total} 字），本次必须实质补充至少 {need_add} 字有原文依据的具体服务或空间细节。'
                         )
                 prev_total = cur_total
                 if not notes and draft_only:
                     log['textReadyUnits'] = sum(paragraph_sizes(parts))
-                    self.write(receipt, log)
+                    record_metrics('narration_draft_ready', extra={'draftOnly': True})
                     return
                 if not notes:
                     candidate = None
@@ -650,14 +694,15 @@ class Production:
                                         raise PlanError('。'.join(errors))
                                 try:
                                     review_context = context
+                                    core_facts_only, _ = partition_facts(facts)
                                     if complete:
                                         review_context = {**context, 'preference': preference,
                                                           'outlineOmissionsAllowed': outline_omission_limit(
-                                                              task.get('narrationPolicy'), len(facts), rules),
+                                                              task.get('narrationPolicy'), len(core_facts_only), rules),
                                                           **({'boundClosingHook': bound_hook} if bound_hook else {})}
                                     elif bound_hook:
                                         review_context = {**context, 'boundClosingHook': bound_hook}
-                                    self.review_candidate(job,review_context,facts,prepare=verify_copy)
+                                    self.review_candidate(job,review_context,core_facts_only,prepare=verify_copy)
                                     warn_notes = banned_word_warnings(parts, rules, skip_last=bool(bound_hook))
                                     if warn_notes:
                                         self.pipe.save_notices(job, 'content', warn_notes)
@@ -669,7 +714,7 @@ class Production:
                             accepted = validate(plan,review)
                             log['firstReturn']['passed'] = not generation and not repair and not log['firstReturn']['issues']
                             log['submittedUnits'] = script_units(accepted)
-                            self.write(receipt,log)
+                            record_metrics('narration_plan_ready', extra={'bestEffort': False})
                             return accepted, angles
                         except (PlanError, StageError, ModelResponseError, NeedsInput) as exc:
                             feedback = self.app.redact(str(exc))[:1100]
@@ -686,17 +731,17 @@ class Production:
                                           if int(n) < len(sentence_to_para)})
                         if flagged:
                             notes, targets = [feedback], flagged
-                        elif complete and '口播缺少共同事实' in feedback:
+                        elif complete and ('口播缺少共同事实' in feedback or '口播缺少核心必讲事实' in feedback):
                             missing = set(re.findall(r'\bf\d+\b', feedback))
                             details = '；'.join(row['text'] for row in facts if row['id'] in missing)
-                            notes = [feedback, '务必实际念到：' + details + '。可替换开业年份、规模或其他次要介绍。']
+                            notes = [feedback, '务必实际念到：' + details + '。可替换开业年份、规模或可选次要介绍。']
                             targets = list(range(len(parts) - 1))
                 feedback = '。'.join(notes) or feedback
                 if repair == repairs or not targets:
                     break
                 self.progress(f'第 {index + 1} 条正在定点返修口播（{repair + 1}/{repairs}）')
                 try:
-                    parts = apply_bound_hook(self.editor.revise_narration(parts, targets, notes, context, facts, budget, preference,
+                    parts = apply_bound_hook(self.editor.revise_narration(parts, targets, notes, context, facts, draft_budget, preference,
                                                                           **prompt_options))
                 except (PlanError, ModelResponseError) as exc:
                     feedback = str(exc)
@@ -705,7 +750,7 @@ class Production:
                 record_attempt('local_repair', parts)
         if draft_only:
             log['draftIssue'] = feedback
-            self.write(receipt, log)
+            record_metrics('narration_draft_ready', extra={'draftOnly': True, 'draftIssue': feedback[:200]})
             return
         # Best-effort fallback: if we have a draft free of hard style errors (no brackets/report tone),
         # proceed to storyboard + validation with a preview review notice instead of halting.
@@ -723,14 +768,15 @@ class Production:
                     self.invoke('validate-plan', job=job)
                     try:
                         review_context = context
+                        core_facts_only, _ = partition_facts(facts)
                         if complete:
                             review_context = {**context, 'preference': preference,
                                               'outlineOmissionsAllowed': outline_omission_limit(
-                                                  task.get('narrationPolicy'), len(facts), rules),
+                                                  task.get('narrationPolicy'), len(core_facts_only), rules),
                                               **({'boundClosingHook': bound_hook} if bound_hook else {})}
                         elif bound_hook:
                             review_context = {**context, 'boundClosingHook': bound_hook}
-                        self.review_candidate(job, review_context, facts)
+                        self.review_candidate(job, review_context, core_facts_only)
                     except (EditorialFeedback, PlanError) as exc:
                         self.invoke('review-content', job=job, extra=['--note', notice + ' ' + str(exc)[:300]])
                     warn_notes = banned_word_warnings(fallback_parts, rules, skip_last=bool(bound_hook))
@@ -741,7 +787,7 @@ class Production:
                     angles['bestEffort'] = True
                 log['bestEffort'] = True
                 log['submittedUnits'] = script_units(accepted)
-                self.write(receipt, log)
+                record_metrics('narration_plan_ready', extra={'bestEffort': True})
                 self.progress(f'第 {index + 1} 条已择优保留合规口播并附预览提醒，继续制作')
                 return accepted, angles
             except Exception as exc:

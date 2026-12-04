@@ -85,14 +85,14 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
         "description": "先直击子女选养老院的典型顾虑（独居安全、失能照护、探望不便），再引出机构具体解法，适合信息流拉高 3 秒完播。",
         "tone": "懂家属顾虑的务实带看口吻，句式干脆利落；先抛真实生活场景痛点，再用原文可核验的具体配置作答，不制造焦虑夸大，不编造案例。",
         "opening": {
-            "prompt": "第 1 句用子女常见选院痛点或场景提问切入（15–28 字），第 2 句自然引出机构名称并点明能解决的核心问题。完整机构名全文只说一次。",
+            "prompt": "第 1 句用子女常见选院痛点或场景提问切入（15–28 字），第 2 句自然引出机构口播名并点明能解决的核心问题。机构口播名全文只说一次。",
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
             "openingStyles": ["子女焦虑提问", "选院常见困扰", "场景痛点直击"],
         },
         "body": {
-            "prompt": "按「常见担心 → 院内具体安排 → 有原文依据的实拍细节」组织正文，优先把照护响应、安全配置和就医保障讲透，其余必讲要点简洁串联，每项只讲一次。",
+            "prompt": "按「常见担心 → 院内具体安排 → 有原文依据的实拍细节」组织正文，优先把照护响应、安全配置和就医保障讲透，其余核心要点简洁串联，每项只讲一次。",
             "omissionLimit": 2,
             "wordCountMode": "auto",
             "minChars": 195,
@@ -119,7 +119,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
         "description": "像帮家里长辈提前踩点做功课的邻里分享风，重居住氛围、采光花园与日常餐食细节，弱化推销感。",
         "tone": "亲切平实的帮看分享口吻，少用书面词与宣传腔，多用日常看得见的居住与生活细节表达，保持客观真实，不虚构个人主观故事或对话。",
         "opening": {
-            "prompt": "从进院最直观的居住氛围、院区环境或生活细节自然切入，顺带交代机构名称，第 1 句轻松顺耳控制在 15–28 字。完整机构名全文只说一次。",
+            "prompt": "从进院最直观的居住氛围、院区环境或生活细节自然切入，顺带交代机构口播名，第 1 句轻松顺耳控制在 15–28 字。机构口播名全文只说一次。",
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
@@ -153,7 +153,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
         "description": "面向失能/半失能、认知症及慢病护理刚需家庭，条理清晰、核心要点漏讲容差收紧，突出照护分级与就医确定性。",
         "tone": "沉稳、专业、严谨的顾问带看口吻；严格保留照护分区、服务方案正式名称、适用对象与就医条件，杜绝夸张医疗承诺或疗效暗示。",
         "opening": {
-            "prompt": "开篇直接点明机构面向的照护类型、特色照护体系或医养配置，并在第 1 段自然交代完整机构名称，第 1 句控制在 15–30 字。完整机构名全文只说一次。",
+            "prompt": "开篇直接点明机构面向的照护类型、特色照护体系或医养配置，并在第 1 段自然交代机构口播名，第 1 句控制在 15–30 字。机构口播名全文只说一次。",
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
@@ -187,7 +187,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
         "description": "适合 35–45 秒短平快矩阵铺量或信息流测爆款：开篇极简抓眼，正文只打 3 个最核心卖点，收尾干脆。",
         "tone": "节奏明快、信息浓缩的短句口播；每句只讲一个明确卖点，去掉所有铺垫和过渡废话，直接讲清事实。",
         "opening": {
-            "prompt": "1 句话直接抛出机构最具辨识度的核心卖点并说出机构名，控制在 12–24 字内，迅速进入画面展示。完整机构名全文只说一次。",
+            "prompt": "1 句话直接抛出机构最具辨识度的核心卖点并说出机构口播名，控制在 12–24 字内，迅速进入画面展示。机构口播名全文只说一次。",
             "firstSentenceMaxChars": 28,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
@@ -575,6 +575,46 @@ def extract_rules(snapshot: dict[str, Any] | None) -> tuple[dict[str, Any], dict
     return normalized, banned
 
 
+BANNED_WORD_SAFE_COMPOUNDS: dict[str, tuple[str, ...]] = {
+    "第一": (
+        "第一次",
+        "第一时间",
+        "第一眼",
+        "第一印象",
+        "第一步",
+        "第一天",
+        "第一句",
+        "第一层",
+        "第一排",
+        "第一站",
+        "第一批",
+        "第一段",
+        "第一期",
+        "第一间",
+        "第一套",
+        "第一晚",
+        "第一顿",
+        "第一感觉",
+        "第一反应",
+    ),
+}
+
+
+def _line_contains_banned_word(low_line: str, word: str) -> bool:
+    low_word = word.lower()
+    if low_word not in low_line:
+        return False
+    safe_compounds = BANNED_WORD_SAFE_COMPOUNDS.get(word) or BANNED_WORD_SAFE_COMPOUNDS.get(low_word)
+    if not safe_compounds:
+        return True
+    masked = low_line
+    for compound in sorted(safe_compounds, key=len, reverse=True):
+        c_low = compound.lower()
+        if c_low in masked:
+            masked = masked.replace(c_low, " " * len(c_low))
+    return low_word in masked
+
+
 def find_banned_hits(lines: list[str], banned: dict[str, Any] | None) -> dict[int, list[str]]:
     """Return {paragraph_index: [matched_words]} for paragraphs matching active global banned words."""
     if not isinstance(banned, dict) or not banned.get("enabled"):
@@ -587,7 +627,7 @@ def find_banned_hits(lines: list[str], banned: dict[str, Any] | None) -> dict[in
         if not isinstance(line, str) or not line:
             continue
         low = line.lower()
-        matched = [w for w in words if w.lower() in low]
+        matched = [w for w in words if _line_contains_banned_word(low, w)]
         if matched:
             hits[idx] = matched
     return hits
@@ -602,7 +642,7 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     guard = rules["guard"]
 
     parts: list[str] = [
-        f"为长辈和家属写一条养老机构介绍口播，以机构原文为唯一事实依据，让第一次听到这家机构的人也能听懂。\n总体口吻：{rules['tone']}",
+        f"为长辈和家属写一条养老机构介绍口播，以机构原文为唯一事实依据，让初次听到这家机构的人也能听懂。\n总体口吻：{rules['tone']}",
     ]
     if dialect:
         from voice_dialects import narration_dialect_guidance
@@ -613,15 +653,15 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     # Opening block
     open_constraints: list[str] = [
         opening["prompt"],
-        "观众是第一次刷到视频，开头必须自带完整前提（先交代给谁看或介绍哪家机构再切入亮点），严禁无前提直接用“先看 XX/再看 XX/接着看……”这类半路插话式过渡词起头。",
+        "观众是初次刷到视频，开头必须自带完整前提（先交代给谁看或介绍哪家机构再切入亮点），严禁无前提直接用“先看 XX/再看 XX/接着看……”这类半路插话式过渡词起头。",
         f"第 1 句字数严禁超过 {opening['firstSentenceMaxChars']} 字。",
     ]
     if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
-        open_constraints.append("完整机构名称须在第 1 段自然说出且全文只说一次，正文和结尾不重复报院名。")
+        open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间），且全文只说一次，正文和结尾不重复报院名。")
     elif opening["requireInstitutionInOpening"]:
-        open_constraints.append("完整机构名称须在第 1 段自然说出。")
+        open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间）。")
     elif opening["institutionMentionOnce"]:
-        open_constraints.append("完整机构名称全文只说一次，不要重复报院名。")
+        open_constraints.append("「机构口播名」全文只说一次，不要重复报院名。")
     parts.append("【开头要求】" + " ".join(open_constraints))
 
     # Body & ending block
@@ -638,7 +678,12 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     else:
         end_tail = "最后一段按「咨询引导」自然收尾，字数计入全稿。"
     body_cta_note = "正文中间段落不要提前插入留言、评论、预约或私信引导。" if guard["forbidBodyCta"] else ""
-    parts.append(f"【正文要求】{body['prompt']}\n【结尾要求】{body_cta_note}{ending['prompt']}{end_tail}")
+    tiered_body_guide = (
+        "正文优先自然覆盖「核心必讲要点」（开头已讲过的内容不要重复）；"
+        "再按剩余字数预算和「本条变化参数.展开重点」，从「可选要点池」中自由挑选 1–3 项展开具体细节，"
+        "写到目标字数即停，严禁为塞满可选要点而超字数。"
+    )
+    parts.append(f"【正文要求】{body['prompt']} {tiered_body_guide}\n【结尾要求】{body_cta_note}{ending['prompt']}{end_tail}")
 
     # Hard guardrails & length
     guard_lines: list[str] = []

@@ -6,7 +6,7 @@ import re
 import shutil
 import time
 
-from narration_prompts import outline_omission_limit
+from narration_prompts import draft_budget_window, outline_omission_limit, partition_facts
 
 
 def digest(value):
@@ -88,7 +88,9 @@ class BatchPlanning:
             if not isinstance(evidence,dict) or not evidence.get('quote') or evidence['quote'] not in sources.get(evidence.get('source'), ''):raise ValueError('共同事实须引用共享索引中的实际原文')
             ids.append(fact['id'])
         if len(set(ids)) != len(ids): raise ValueError('共同事实编号重复')
-        expected = set(ids)
+        all_ids = set(ids)
+        core_facts, _ = partition_facts(facts)
+        expected = {fact['id'] for fact in core_facts}
         omission_limit = outline_omission_limit(task.get('narrationPolicy'), len(expected), task.get('narrationRules'))
         review = draft.get('review', {})
         if not all(isinstance(review.get(k), str) and review[k].strip() for k in ('facts', 'differences', 'preferences')):
@@ -117,8 +119,8 @@ class BatchPlanning:
             angles.add(direction)
             covered = set(row.get('factCoverage', []))
             if row.get('mode', 'comprehensive') != 'topic':
-                if not covered.issubset(expected) or len(expected - covered) > omission_limit:
-                    raise ValueError('综合介绍须覆盖要求的共同事实，并逐项记录覆盖关系')
+                if not covered.issubset(all_ids) or len(expected - covered) > omission_limit:
+                    raise ValueError('综合介绍须覆盖要求的核心必讲事实，并逐项记录覆盖关系')
             else:
                 quote = row.get('topicAuthorization', '')
                 user_text = task.get('requirements', '') + '\n' + (task.get('videoPreferences') or [''] * task['count'])[i]
@@ -148,7 +150,10 @@ class BatchPlanning:
         person_id = (task.get('videoSpecs') or [{'person': task.get('person')}])[min(index, max(0, len(task.get('videoSpecs') or [1]) - 1))].get('person')
         has_bound_hook = bool(respect_hook and (task.get('personClosingHooks') or {}).get(person_id))
         lines = [row.get('text','') for row in plan.get('sentences', [])]
-        effective_budget = dict(budget or self.narration_budget(task, index))
+        if budget is not None:
+            effective_budget = dict(budget)
+        else:
+            effective_budget = draft_budget_window(self.narration_budget(task, index), rules=rules)
         if allow_soft_budget:
             effective_budget['minUnits'] = max(60, effective_budget['minUnits'] - 30)
             effective_budget['maxUnits'] = effective_budget['maxUnits'] + 30
