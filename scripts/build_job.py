@@ -6,12 +6,50 @@ from alignment import character_map,safe_boundary
 from caption_layout import Typography,auto_caption_lines
 
 CARE_TERMS=(
-    '老年公寓','书画室','阅读室','棋牌室','医务室','生活照护','失智照护','康复护理',
-    '健康监测','就医通道','绿色通道','三甲医院','忆路同行','乐享365','自理生活区',
-    '生活照护区','失智照护楼层','低盐低脂','营养均衡','24小时','实地','了解','家属',
+    '老年公寓','书画室','阅读室','棋牌室','医务室','独立医务室','生活照护','失智照护',
+    '康复护理','健康监测','就医通道','绿色就医通道','绿色通道','三甲医院','忆路同行',
+    '乐享365','自理生活区','生活照护区','失智照护楼层','分级照料','分区管理',
+    '认可疗法','多感官记忆刺激','多感官刺激','多感官','记忆刺激','怀旧老物件','老物件展区',
+    '旗舰项目','轨道交通','无障碍通道','防滑步道','安全扶手','空中花园','户外广场',
+    '康养旅居','短期托养','日间照料','专业医护','照护团队','膳食定制','定制餐食',
+    '文娱场地','多功能活动室','低盐低脂','营养均衡','24小时','实地','了解','家属',
     '长辈','养老院','参观','预约','留言','评论区','餐食','定制','专属','服务','照护',
     '设施','环境','空间','团队','安排','活动','休闲','广场','高龄','失能','失智','分区','方案',
 )
+_INSTITUTION_GENERIC_SUFFIXES=(
+    '长者照护之家','老年公寓','养老公寓','长者公寓','养护中心','颐养中心','康养中心',
+    '养老中心','照护之家','养老社区','养老机构','护理院','养护院','敬老院','养老院',
+)
+
+
+def extract_institution_terms(inst):
+    """Extract full names, parenthetical parts, and stripped brand prefixes for caption protection."""
+    terms=[]
+    seen=set()
+    def add(val):
+        val=str(val or '').strip()
+        if len(val)>=2 and val not in seen:
+            seen.add(val)
+            terms.append(val)
+    if not isinstance(inst,dict):
+        return ()
+    for field in ('displayName','name'):
+        raw=str(inst.get(field) or '').strip()
+        if not raw:
+            continue
+        for variant in (raw, strip_parenthetical(raw).strip()):
+            if not variant:
+                continue
+            add(variant)
+            for part in re.split(r'[·•（）()\s]+', variant):
+                part=part.strip()
+                if not part:
+                    continue
+                add(part)
+                for suf in _INSTITUTION_GENERIC_SUFFIXES:
+                    if part.endswith(suf) and len(part)-len(suf)>=2:
+                        add(part[:-len(suf)])
+    return tuple(terms)
 FOCUS_TERMS=(
     '失智照护楼层','自理生活区','生活照护区','绿色就医通道','忆路同行','乐享365',
     '失智照护','生活照护','低盐低脂','营养均衡','三甲医院','绿色通道','医务室',
@@ -257,9 +295,9 @@ def build(job):
         avatar_side=(video_entry.get('videoSpec') or {}).get('avatarSide','left')
         avatar_x=(1080-cfg['avatar']['width']-cfg['avatar']['x']) if avatar_side=='right' else cfg['avatar']['x']
     inst=plan['institution']
-    inst_parts=tuple(part for field in ('displayName','name') for part in re.split(r'[·•（）()\s]+',inst[field]) if part)
+    inst_parts=extract_institution_terms(inst)
     protected={*CARE_TERMS,*inst_parts}
-    brand_focus=tuple(p for p in inst_parts if len(p)>=2 and p not in ('老年公寓','养老院','养老机构'))
+    brand_focus=tuple(p for p in inst_parts if len(p)>=2 and p not in _INSTITUTION_GENERIC_SUFFIXES)
     has_custom_subtitles=any(
         isinstance(s.get('subtitleText'),str) and s['subtitleText'].strip() and clean(s['subtitleText'])!=clean(s['text'])
         for s in plan['sentences']

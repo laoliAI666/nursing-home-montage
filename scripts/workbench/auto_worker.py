@@ -545,9 +545,18 @@ class Production:
                         positions.add(0)
             if complete and parts:
                 first_sent = re.split(r'[。！？!?]', parts[0], maxsplit=1)[0]
-                if len(spoken_characters(first_sent)) > first_sent_limit:
-                    notes.append(f'开头第 1 句偏长（超过 {first_sent_limit} 字）。请把开头第 1 句精简到 {first_sent_limit} 字以内，让数字人自然讲完第一句后退场。')
+                first_sent_chars = len(spoken_characters(first_sent))
+                if first_sent_chars > first_sent_limit:
+                    min_cut = first_sent_chars - first_sent_limit + 4
+                    safe_target = max(18, min(first_sent_limit - 8, 26))
+                    move_note = '，请把多余亮点或细节顺移到第 2 段承接' if len(parts) > 2 else ''
+                    notes.append(
+                        f'开头第 1 句程序实数 {first_sent_chars} 字，超出 {first_sent_limit} 字上限'
+                        f'（至少删减 {min_cut} 字，压到 {safe_target} 字以内；注意逗号不断句，最多 1 个逗号{move_note}）。'
+                    )
                     positions.add(0)
+                    if len(parts) > 2:
+                        positions.add(1)
             sizes = paragraph_sizes(parts)
             total = sum(sizes)
             section = '指定段落' if complete else '正文'

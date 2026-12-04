@@ -51,7 +51,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
         "description": "当前工作台默认规则：客观销售带看视角，全维覆盖机构核心要点，稳妥适配抖音/视频号/小红书常规探访。",
         "tone": "客观自然的销售带看口吻，面向长辈和子女用日常大白话讲清具体安排；保留正式名称、适用对象与服务条件，省去宣传评价和未经核实的效果承诺。",
         "opening": {
-            "prompt": "第 1 段只写 1 句（即数字人出场句，18–30 字，约 5–8 秒自然说完），按「本条变化参数」切入，自然引出看院背景或机构名称与核心亮点；具体照护对象清单等要点放第 2 段承接，不要硬塞在第一句里。",
+            "prompt": "第 1 段只写 1 句短句（即数字人出场句，目标 18–26 字，硬上限 34 字），只做两件事：按「本条变化参数」交代机构口播名并点出 1 个切入点，最多用 1 个逗号；其余内容留给正文按字数预算择要展开，不要塞在第一句里。",
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
@@ -651,10 +651,21 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
             parts.append(dialect_note)
 
     # Opening block
+    first_limit = int(opening["firstSentenceMaxChars"])
+    soft_hi = max(18, min(first_limit - 8, 26))
+    rhythm_example = (
+        "参考节奏（约 22 字，勿照抄原句，须按「本条变化参数」灵活起句）：「今日带大家睇下康宁老年公寓，呢度专做失智照护。」"
+        if dialect == "yue"
+        else "参考节奏（约 21 字，勿照抄原句，须按「本条变化参数」灵活起句）：「家里有失智长辈的，带您看看康宁老年公寓。」"
+    )
     open_constraints: list[str] = [
         opening["prompt"],
         "观众是初次刷到视频，开头必须自带完整前提（先交代给谁看或介绍哪家机构再切入亮点），严禁无前提直接用“先看 XX/再看 XX/接着看……”这类半路插话式过渡词起头。",
-        f"第 1 句字数严禁超过 {opening['firstSentenceMaxChars']} 字。",
+        (
+            f"第 1 句字数锚点：目标 18–{soft_hi} 字，硬上限严禁超过 {first_limit} 字"
+            "（标点不计，程序按首个「。！？!?」切第 1 句，逗号不断句；第 1 句最多用 1 个逗号，不要塞入多个并列亮点或长清单）。"
+        ),
+        rhythm_example,
     ]
     if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
         open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间），且全文只说一次，正文和结尾不重复报院名。")
@@ -671,13 +682,13 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
         adapt_hook = adapts_closing_hook_for_dialect(dialect)
     if ending["respectPersonHook"]:
         end_tail = (
-            "若「咨询引导」为固定片尾钩子，最后一段须保留人物称呼、数字、引流关键词与原意并转为地道广东话（粤语）口语（禁括号），字数计入全稿。"
+            "若「咨询引导」为固定片尾钩子，最后一段须保留人物称呼、数字、引流关键词与原意并转为地道广东话（粤语）口语（禁括号），字数计入全稿；全稿只需这一句结尾，倒数第 2 段只讲机构事实，严禁再写额外收尾或咨询引导。"
             if adapt_hook
-            else "若「咨询引导」为固定片尾钩子，最后一段必须原样使用该钩子全文（一字不改），字数计入全稿。"
+            else "若「咨询引导」为固定片尾钩子，最后一段必须原样使用该钩子全文（一字不改），字数计入全稿；全稿只需这一句结尾，倒数第 2 段只讲机构事实，严禁再写额外收尾或咨询引导。"
         )
     else:
-        end_tail = "最后一段按「咨询引导」自然收尾，字数计入全稿。"
-    body_cta_note = "正文中间段落不要提前插入留言、评论、预约或私信引导。" if guard["forbidBodyCta"] else ""
+        end_tail = "最后一段按「咨询引导」自然收尾，字数计入全稿；倒数第 2 段只讲机构事实，不要提前收尾。"
+    body_cta_note = "严禁在正文段落（除最后一段外）出现“欢迎留言、留言了解、评论区、预约参观、私信”等咨询引导词，咨询动作只留在最后一段。" if guard["forbidBodyCta"] else ""
     tiered_body_guide = (
         "正文优先自然覆盖「核心必讲要点」（开头已讲过的内容不要重复）；"
         "再按剩余字数预算和「本条变化参数.展开重点」，从「可选要点池」中自由挑选 1–3 项展开具体细节，"
@@ -696,7 +707,8 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     if banned.get("enabled") and banned.get("words"):
         guard_lines.append("全站禁词黑名单（全文严禁出现）：" + "、".join(banned["words"]) + "。")
     guard_lines.append(
-        "字数硬约束：全稿含开头、正文和结尾须落在「字数要求」区间内（标点与空格不计，数字按实际读法计）；超长先删套话与冗余并列，偏短则补充有原文依据的具体细节。"
+        "字数硬约束：严格按「字数要求.分段预算」控制篇幅（标点不计，数字按读法计字，如 8700 计 4 字）；"
+        "正文分 3 个短段讲清核心必讲并从可选要点池挑 2–3 项具体展开，全稿须写足「最少」且不超「最多」。"
     )
     parts.append("【硬性规则】\n- " + "\n- ".join(guard_lines))
 
@@ -720,9 +732,15 @@ def build_narration_repair_prompt(snapshot: dict[str, Any] | None, *, dialect: s
         if dialect_note:
             lines.append(dialect_note)
 
+    first_limit = int(opening["firstSentenceMaxChars"])
+    soft_hi = max(18, min(first_limit - 8, 26))
     open_notes: list[str] = [
-        f"若改第 1 段，只写 1 句（18–30 字，硬上限 {opening['firstSentenceMaxChars']} 字），自带完整前提，严禁无前提用“先看/再看/接着看……”起头",
-        "若第 1 段字数偏紧，可将原开头里的照护对象清单或细节顺移到第 2 段承接",
+        (
+            f"若改第 1 段，只写 1 句短句（目标 18–{soft_hi} 字，硬上限 {first_limit} 字；"
+            "程序按首个「。！？!?」切第 1 句，逗号不断句，最多用 1 个逗号），"
+            "自带完整前提，严禁无前提用“先看/再看/接着看……”起头"
+        ),
+        "若第 1 段字数偏紧，把原开头里的区位、数字、照护对象清单或多余亮点顺移到第 2 段承接，不要硬塞在第 1 句里",
     ]
     if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
         open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字），正文与结尾不重复院名")

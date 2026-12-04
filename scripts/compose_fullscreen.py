@@ -418,7 +418,10 @@ def _compose_styled(job, cfg, template_id):
     source = job / 'caption-source.json'
     if not source.exists():
         write(source, read(job / 'captions.json'))
-    cues, changes = reflow(read(job / 'captions.json'), typography, clean, character_times(job))
+    from build_job import CARE_TERMS, extract_institution_terms
+    plan_inst = (read(job / 'plan.json') or {}).get('institution') if (job / 'plan.json').is_file() else {}
+    reflow_protected = (*CARE_TERMS, *extract_institution_terms(plan_inst))
+    cues, changes = reflow(read(job / 'captions.json'), typography, clean, character_times(job), protected=reflow_protected)
     write(job / 'captions.json', cues)
 
     profiles = select_profiles(cfg.get('platform_ui', {}))
@@ -583,7 +586,10 @@ def compose(job):
     typography=Typography(match['file'],match.get('index'),cap)
     source=job/'caption-source.json'
     if not source.exists():write(source,read(job/'captions.json'))
-    cues,changes=reflow(read(job/'captions.json'),typography,clean,character_times(job))
+    from build_job import CARE_TERMS, extract_institution_terms
+    plan_inst=(read(job/'plan.json') or {}).get('institution') if (job/'plan.json').is_file() else {}
+    reflow_protected=(*CARE_TERMS,*extract_institution_terms(plan_inst))
+    cues,changes=reflow(read(job/'captions.json'),typography,clean,character_times(job),protected=reflow_protected)
     write(job/'captions.json',cues)
     profiles=select_profiles(cfg.get('platform_ui',{}))
     rows=[];max_height=0

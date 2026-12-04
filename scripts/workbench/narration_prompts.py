@@ -1,5 +1,6 @@
 """Text-only writing inputs for the workbench's one-minute narration workflow."""
 from random import Random
+import re
 
 
 COMPLETE_NARRATION_POLICY = 2
@@ -30,7 +31,7 @@ def draft_budget_window(budget, *, rules=None):
         style_rules, _ = extract_rules(rules)
         custom = (style_rules.get('body') or {}).get('wordCountMode') == 'custom'
     pad_low = 5 if custom else 8
-    pad_high = 10 if custom else 18
+    pad_high = 10 if custom else 36
     return {
         **budget,
         'minUnits': max(min(lower, 60), lower - pad_low),
@@ -70,9 +71,11 @@ COMPACT_OUTLINE = (
 
 NARRATION_SYSTEM = (
     '为长辈和家属写一条养老机构介绍口播，以机构原文为唯一事实依据，让初次听到这家机构的人也能听懂。\n\n'
-    '【开头要求】第 1 段只写 1 句（即数字人出场句，18–30 字，硬上限 34 字），按「本条变化参数」切入，自然引出看院背景或机构亮点；'
-    '具体照护对象清单等要点放第 2 段承接。观众是初次刷到视频，开头必须自带完整前提，严禁无前提直接用“先看 XX/再看 XX/接着看……”起头。'
-    '须在第 1 段直接说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间），且全文只说一次，正文和结尾不重复报院名。\n\n'
+    '【开头要求】第 1 段只写 1 句短句（即数字人出场句，目标 18–26 字，硬上限 34 字；程序按首个「。！？!?」切第 1 句，逗号不断句）。'
+    '第 1 句只做两件事：按「本条变化参数」交代「机构口播名」并点出 1 个切入点，最多用 1 个逗号；其余内容留给正文按字数预算择要展开，不要硬塞在第一句。'
+    '观众是初次刷到视频，开头必须自带完整前提，严禁无前提直接用“先看 XX/再看 XX/接着看……”起头。'
+    '须在第 1 段直接说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间），且全文只说一次，正文和结尾不重复报院名。'
+    '参考节奏（约 21 字，勿照抄原句，须按「本条变化参数」灵活起句）：「家里有失智长辈的，带您看看康宁老年公寓。」\n\n'
     '【正文与结尾】优先按自然口语覆盖「核心必讲要点」（开头已讲过的内容正文不要重复）；再结合剩余字数预算和「本条变化参数.展开重点」，'
     '从「可选要点池」中自由挑选 1–3 项展开有原文依据的具体亮点，写到目标字数即停，严禁为塞满可选要点而超字数。'
     '同类空间或服务挑 2–3 个代表项讲顺口，避免一口气报长清单。结尾用一句话完成「咨询引导」；若为固定片尾钩子，按「咨询引导」要求保留并计入全稿字数。\n\n'
@@ -85,9 +88,10 @@ NARRATION_SYSTEM = (
 
 NARRATION_REPAIR_SYSTEM = (
     '局部修订一条养老机构口播：只改「只改段落」指定的段落，其他段落原样保留；优先解决「返修信息.问题」并落实「必须保留」。\n\n'
-    '【开头修订】若改第 1 段，只写 1 句（18–30 字，硬上限 34 字），自带完整前提，严禁无前提用“先看/再看/接着看……”起头；'
-    '若第 1 段字数偏紧，可将原开头里的照护对象清单或细节顺移到第 2 段承接；第 1 段直接说出输入中的「机构口播名」，正文与结尾不重复院名。\n\n'
-    '【字数与删改策略】替回原稿后须落在「替换段落字数」允许区间内（不得超出合计最多）。'
+    '【开头修订】若改第 1 段，只写 1 句短句（目标 18–26 字，硬上限 34 字；程序按首个「。！？!?」切第 1 句，逗号不断句，最多用 1 个逗号），'
+    '自带完整前提，严禁无前提用“先看/再看/接着看……”起头；'
+    '若第 1 段字数偏紧，将原开头里的区位、数字、照护对象清单或多余亮点顺移到第 2 段承接；第 1 段直接说出输入中的「机构口播名」，正文与结尾不重复院名。\n\n'
+    '【字数与删改策略】替回原稿后须落在「替换段落字数」允许区间内（不得超出合计最多）；若第 1 段标注了硬上限，严禁为了补全稿字数而拉长第 1 段，补字统一由其余指定正文段承接。'
     '不要按比例平均缩水各段：已简练的短段可原样保留或微调，优先大刀阔斧压缩字数多、并列举例多或套话多的正文长段（可舍弃「可选要点池」中的次要内容，保留「核心必讲要点」）；偏短时从「可选要点池」补充有原文依据的具体细节。'
     '保留适用对象、服务条件与本条切入方式，正文不重复开头已讲过的事实。\n\n'
     '【硬性规则】严禁出现任何中英文括号；直接面向家属介绍，不写核验口吻；结尾按「咨询引导」与「必须保留」执行。\n\n'
@@ -148,9 +152,31 @@ def user_prompt(context, facts, budget, variation, preference, feedback, *, clos
         '关键信息': fact['text'],
         '对应原文': {'文件': fact['source'], '段落': fact['paragraph']},
     }
+    # Give an explicit balanced 3-paragraph body budget centered inside the draft window
+    # so the model neither undershoots (<minUnits) nor explodes (>maxUnits).
+    # Cantonese vernacular expands ~10-15% in character count, so bias its body anchor slightly tighter.
+    hook_est = 23
+    cta_est = max(12, len(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', str(closing_hook or default_cta))))
+    mid_units = (lower + upper) // 2
+    # Keep the prompt anchor tight (strict lower..upper) while draft_budget_window absorbs
+    # natural LLM variance; Cantonese vernacular expands ~10-15%, so bias its body anchor tighter.
+    dialect_pad = -18 if str(dialect or '').strip().lower() == 'yue' else 0
+    body_lo = max(110, mid_units - hook_est - cta_est - 2 + dialect_pad)
+    body_hi = max(body_lo + 18, upper - hook_est - cta_est + 4 + dialect_pad)
+    per_para_lo = max(45, body_lo // 3)
+    per_para_hi = max(per_para_lo + 8, (body_hi + 2) // 3)
     value = {
         '机构口播名': spoken_name,
-        '字数要求': {'目标': target_units, '最少': lower, '最多': upper},
+        '字数要求': {
+            '目标': target_units,
+            '最少': lower,
+            '最多': upper,
+            '分段预算': (
+                f'第1段开头 20–26字（最多1个逗号） / '
+                f'中间正文分3短段，每段约 {per_para_lo}–{per_para_hi}字（正文合计 {body_lo}–{body_hi}字，可选要点择要挑1–2项即收笔） / '
+                f'结尾约 {cta_est}字；全稿须写足 {lower}字、严禁超 {upper}字'
+            ),
+        },
         '核心必讲要点': [fmt_fact(fact) for fact in core_facts],
         '本条变化参数': variation,
         '咨询引导': cta_guide,
@@ -170,22 +196,61 @@ def user_prompt(context, facts, budget, variation, preference, feedback, *, clos
     return value
 
 
-def edit_lengths(sizes, targets, budget):
+def edit_lengths(sizes, targets, budget, *, first_sentence_limit=None):
     """Give total replacement budget and current per-paragraph counts; let the LLM allocate edits by density."""
     lower, upper = budget['minUnits'], budget['maxUnits']
     fixed = sum(size for index, size in enumerate(sizes) if index not in targets)
     current = sum(sizes[index] for index in targets)
     minimum = max(len(targets), lower - fixed)
     maximum = max(minimum, upper - fixed)
-    wanted = min(max((lower + upper) // 2 - fixed, minimum), maximum)
+    # Bias wanted slightly below wide upper padding so repairs aim near ~248 rather than overshooting upper.
+    center = lower + round((upper - lower) * 0.38)
+    wanted = min(max(center - fixed, minimum), maximum)
+    has_opening = 0 in targets and first_sentence_limit is not None
+    limit = int(first_sentence_limit) if has_opening else None
+    soft_hi = max(18, min(limit - 8, 26)) if limit is not None else None
+
+    if has_opening and targets == [0]:
+        # Never ask the LLM to expand paragraph 1 beyond firstSentenceMaxChars.
+        maximum = min(maximum, limit)
+        minimum = min(minimum, maximum)
+        wanted = min(wanted, soft_hi)
+
     delta = wanted - current
-    if delta < 0:
+    if has_opening and len(targets) > 1:
+        opening_cut = max(0, sizes[0] - min(soft_hi, 22))
+        body_delta = delta + opening_cut
+        if body_delta > 0:
+            body_hint = f'第 2 段等正文段合计须实补约 {body_delta} 字（确保全稿不少于 {lower} 字、不超过 {upper} 字）'
+        elif body_delta < 0:
+            body_hint = f'其余指定正文段合计再删减约 {abs(body_delta)} 字'
+        else:
+            body_hint = f'其余指定正文段承接开头移出的细节并确保全稿落在 {lower}–{upper} 字区间内'
+        action = (
+            f'第 1 段严格压至 18–{soft_hi} 字（硬上限 {limit} 字，严禁超限）；'
+            f'移出的细节与全稿字数差额统一由第 2 段等正文段承接（{body_hint}）'
+        )
+    elif has_opening and targets == [0]:
+        if sizes[0] > limit:
+            action = f'第 1 段严格删减至 18–{soft_hi} 字（硬上限 {limit} 字）'
+        else:
+            action = f'第 1 段保持在 18–{soft_hi} 字（硬上限 {limit} 字以内）'
+    elif delta < 0:
         action = f'需共删减约 {abs(delta)} 字（优先压缩正文长段，短段可保留或微调）'
     elif delta > 0:
         action = f'需共补充约 {delta} 字（结合原文补充有依据的细节）'
     else:
         action = '当前总字数合适，改完后保持在允许区间内即可'
-    rows = [{'段号': index + 1, '现有字数': sizes[index]} for index in targets]
+
+    rows = []
+    for index in targets:
+        row = {'段号': index + 1, '现有字数': sizes[index]}
+        if has_opening and index == 0:
+            row['硬上限'] = limit
+            row['目标字数'] = f'18–{soft_hi} 字'
+        elif has_opening and index == 1:
+            row['职责'] = '承接第 1 段移出的细节并平衡全稿字数'
+        rows.append(row)
     return {
         '当前合计': current,
         '合计目标': wanted,

@@ -716,11 +716,17 @@ class Editor:
 
     @staticmethod
     def narration_paragraphs(result):
-        parts = result.get('paragraphs')
-        if (not isinstance(parts, list) or not 3 <= len(parts) <= 12
-                or any(not isinstance(part, str) or not part.strip() for part in parts)):
+        raw = result.get('paragraphs')
+        if not isinstance(raw, list):
             raise PlanError('口播需要以独立开头、正文和结尾段落返回。')
-        return [part.strip() for part in parts]
+        parts = [part.strip() for part in raw if isinstance(part, str) and part.strip()]
+        if len(parts) < 3 and len(parts) >= 1:
+            expanded = [seg.strip() for item in parts for seg in re.split(r'\n+', item) if seg.strip()]
+            if 3 <= len(expanded) <= 12:
+                parts = expanded
+        if not 3 <= len(parts) <= 12:
+            raise PlanError('口播需要以独立开头、正文和结尾段落返回。')
+        return parts
 
     def revise_narration(self, parts, targets, issues, context, facts, budget, preference='', *,
                          variation=None, remember=None, closing_hook=None, rules=None, dialect=None):
@@ -748,10 +754,13 @@ class Editor:
                 spoken_name = strip_parenthetical(name).strip() or name
                 once_note = '，全文只说一次。' if mention_once else '。'
                 protected.append(f'第 1 段须直接说出机构口播名「{spoken_name}」（严禁带括号，也不要把括号内的地名插在机构名中间）{once_note}')
+            first_sent_limit = 34 if not style_rules else int(style_rules['opening'].get('firstSentenceMaxChars', 34))
+            soft_hi = max(18, min(first_sent_limit - 8, 26))
             if 0 in targets:
-                move_hint = '若第 1 段字数偏紧，可将原开头的照护对象清单或细节顺移到第 2 段承接，' if 1 in targets else ''
+                move_hint = '若第 1 段字数偏紧，可将原开头的区位、数字、照护对象清单或细节顺移到第 2 段承接，' if 1 in targets else ''
                 protected.append(
-                    f'第 1 段只写 1 句（18–30 字），自带完整前提，严禁无前提以“先看/再看/接着看……”起头；{move_hint}优先保证自然顺口。'
+                    f'第 1 段只写 1 句短句（目标 18–{soft_hi} 字，硬上限 {first_sent_limit} 字；逗号不断句，最多 1 个逗号），'
+                    f'自带完整前提，严禁无前提以“先看/再看/接着看……”起头；{move_hint}优先保证自然顺口。'
                 )
             if closing_hook:
                 if adapt_hook:
@@ -763,7 +772,7 @@ class Editor:
             user['返修信息'] = {
                 '上一稿': parts, '问题': issues, '只改段落': [i + 1 for i in targets],
                 '必须保留': protected,
-                '替换段落字数': edit_lengths(sizes, targets, budget),
+                '替换段落字数': edit_lengths(sizes, targets, budget, first_sentence_limit=first_sent_limit if 0 in targets else None),
             }
             if remember:
                 remember(repair_prompt, user)
@@ -784,8 +793,15 @@ class Editor:
         edits = result.get('edits')
         if not isinstance(edits, list) or any(not isinstance(edit, dict) for edit in edits):
             raise PlanError('返修需返回指定段落。')
-        replacements = {edit['index'] - 1:edit.get('text') for edit in edits if type(edit.get('index')) is int}
-        if (len(edits) != len(replacements) or set(replacements) != set(targets)
+        replacements = {}
+        for edit in edits:
+            idx = edit.get('index')
+            if isinstance(idx, str) and idx.strip().isdigit():
+                idx = int(idx.strip())
+            if type(idx) is not int or (idx - 1) in replacements:
+                raise PlanError('返修需逐一修改指定段落并保留有效正文。')
+            replacements[idx - 1] = edit.get('text')
+        if (not replacements or not set(replacements).issubset(targets)
                 or any(not isinstance(text, str) or not text.strip() for text in replacements.values())):
             raise PlanError('返修需逐一修改指定段落并保留有效正文。')
         return [replacements.get(i, part).strip() for i, part in enumerate(parts)]
