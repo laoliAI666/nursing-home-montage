@@ -586,10 +586,7 @@ def compose(job):
     typography=Typography(match['file'],match.get('index'),cap)
     source=job/'caption-source.json'
     if not source.exists():write(source,read(job/'captions.json'))
-    from build_job import CARE_TERMS, extract_institution_terms
-    plan_inst=(read(job/'plan.json') or {}).get('institution') if (job/'plan.json').is_file() else {}
-    reflow_protected=(*CARE_TERMS,*extract_institution_terms(plan_inst))
-    cues,changes=reflow(read(job/'captions.json'),typography,clean,character_times(job),protected=reflow_protected)
+    cues,changes=reflow(read(job/'captions.json'),typography,clean,character_times(job))
     write(job/'captions.json',cues)
     profiles=select_profiles(cfg.get('platform_ui',{}))
     rows=[];max_height=0

@@ -224,21 +224,26 @@ def wrap(text, focus, typography, *, protected=()):
     """Prefer existing semantic cues; find a two-line split without shrinking the font."""
     if typography.fits(text, focus):
         return [text]
-    intact = [term for term in protected if term and term in text and typography.fits(term, focus, 0)]
-    word_edges, multi_word_starts, tokens_ending_at = _token_spans(text, intact)
-    protected_edges = set(boundaries(text, focus, intact))
+    use_semantic = bool(protected)
+    if use_semantic:
+        intact = [term for term in protected if term and term in text and typography.fits(term, focus, 0)]
+        word_edges, multi_word_starts, tokens_ending_at = _token_spans(text, intact)
+        protected_edges = set(boundaries(text, focus, intact))
     choices = []
     for i in boundaries(text, focus):
         if i == len(text):
             continue
         a, b = text[:i], text[i:]
         if typography.fits(a, focus, 0) and typography.fits(b, focus, 1):
-            cost = (
-                int(i not in protected_edges),
-                int(i not in word_edges),
-                int(_is_dangling_cut(text, i, multi_word_starts, tokens_ending_at)),
-                abs(len(a) - len(b)),
-            )
+            if use_semantic:
+                cost = (
+                    int(i not in protected_edges),
+                    int(i not in word_edges),
+                    int(_is_dangling_cut(text, i, multi_word_starts, tokens_ending_at)),
+                    abs(len(a) - len(b)),
+                )
+            else:
+                cost = abs(len(a) - len(b))
             choices.append((cost, i))
     if not choices:
         return None
@@ -312,8 +317,16 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
             wrapped = wrap(line, focus, typography, protected=protected)
             if wrapped:
                 expanded.extend(wrapped)
-            else:
+            elif protected:
                 expanded.extend(_smart_chunk_line(line, focus, typography, protected=protected))
+            else:
+                remaining = line
+                while remaining:
+                    size = max((n for n in boundaries(remaining, focus) if typography.fits(remaining[:n], focus)), default=0)
+                    if not size:
+                        raise ValueError('An unbreakable highlighted phrase or number exceeds the caption width; revise the caption plan')
+                    expanded.append(remaining[:size])
+                    remaining = remaining[size:]
         lines = expanded if len(expanded) <= 2 else None
         if lines:
             cue['lines'] = lines
@@ -322,15 +335,7 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
             if not character_times or not cue.get('canonicalRange'):
                 raise ValueError('Overlong caption needs verified character timing; supply caption-characters.json or verified voice alignment')
             cursor = cue['canonicalRange'][0]
-            # Prefer full industry DP (pause + protected terms + POS anti-dangle + balanced lines)
-            # over naive 2-line chunk pairing whenever character timings are available.
-            dp_cards = None
-            try:
-                dp_protected = (*protected, *([focus] if focus else ()))
-                dp_cards = auto_caption_lines(text, typography, dp_protected, clean, character_times, cursor)
-            except Exception:
-                dp_cards = None
-            card_lines_list = dp_cards if dp_cards else [expanded[i:i + 2] for i in range(0, len(expanded), 2)]
+            card_lines_list = [expanded[i:i + 2] for i in range(0, len(expanded), 2)]
             pieces = []
             for card_lines in card_lines_list:
                 count = len(clean(''.join(card_lines)))
