@@ -752,46 +752,53 @@ def evaluate_dialect_alignment(text, recognized, dialect):
     return passed, report
 
 
-def _fuzzy_phonetic_skeleton(syllable):
-    """Normalize Mandarin front/back nasals (in/ing, en/eng, an/ang) and retroflex initials (zh/z, ch/c, sh/s)."""
-    s = str(syllable or '').lower()
-    for prefix, repl in (('zh', 'z'), ('ch', 'c'), ('sh', 's')):
-        if s.startswith(prefix):
-            s = repl + s[2:]
-            break
-    for suffix in ('ing', 'eng', 'ang'):
-        if s.endswith(suffix):
-            return s[:-1]
-    return s
+from alignment import (
+    fuzzy_phonetic_skeleton as _fuzzy_phonetic_skeleton,
+    fuzzy_syllable_match as _fuzzy_syllable_match,
+    is_real_numeric_context as _is_real_numeric_context,
+)
 
 
 def _is_fuzzy_phonetic_diff(diff_item, normalized_text):
     if diff_item.get('op') != 'replace':
-        return False
+        return False, []
     exp_list = diff_item.get('expected') or []
     act_list = diff_item.get('recognized') or []
     if not exp_list or len(exp_list) != len(act_list):
-        return False
+        return False, []
     rng = diff_item.get('expectedRange') or [0, 0]
     start, end = int(rng[0]), int(rng[1])
     if start < 0 or end > len(normalized_text) or (end - start) != len(exp_list):
-        return False
-    disputed = normalized_text[start:end]
-    # Strictly forbid fuzzy phonetic tolerance on any numeral character (e.g. 十/四).
-    if any(ch in _NUMERAL_CHARS for ch in disputed):
-        return False
-    return all(ep == ap or _fuzzy_phonetic_skeleton(ep) == _fuzzy_phonetic_skeleton(ap) for ep, ap in zip(exp_list, act_list))
+        return False, []
+    numeral_flags = []
+    for offset, (ep, ap) in enumerate(zip(exp_list, act_list)):
+        idx = start + offset
+        ch = normalized_text[idx]
+        matched, is_num_fuzzy = _fuzzy_syllable_match(ch, ep, ap)
+        if not matched:
+            return False, []
+        if is_num_fuzzy and _is_real_numeric_context(normalized_text, idx):
+            numeral_flags.append({'index': idx, 'expectedChar': ch, 'expectedSyllable': ep, 'recognizedSyllable': ap})
+    return True, numeral_flags
 
 
 def _split_hard_and_fuzzy_diffs(diff_list, normalized_text, expected_len):
     if not diff_list or len(normalized_text) != expected_len:
         return list(diff_list or []), []
     hard, fuzzy = [], []
+    fuzzy_chars = 0
     for d in diff_list:
-        if _is_fuzzy_phonetic_diff(d, normalized_text):
-            fuzzy.append(d)
+        ok, numeral_flags = _is_fuzzy_phonetic_diff(d, normalized_text)
+        if ok:
+            item = {**d, 'numeralFuzzy': numeral_flags} if numeral_flags else d
+            fuzzy.append(item)
+            fuzzy_chars += len(d.get('expected') or [])
         else:
             hard.append(d)
+    # Guard against over-broad fuzzy matching on severely degraded audio (>5%, min 4 chars allowed).
+    max_fuzzy_chars = max(4, int(expected_len * 0.05))
+    if not hard and fuzzy_chars > max_fuzzy_chars:
+        return list(diff_list), []
     return hard, fuzzy
 
 
@@ -886,6 +893,17 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
     if fuzzy_tolerated:
         result['fuzzyPhoneticTolerated']=fuzzy_tolerated
         result['fuzzyNasalTolerated']=fuzzy_tolerated
+        numeral_notices=[]
+        rec_clean=clean(recognized)
+        for item in fuzzy_tolerated:
+            for nf in item.get('numeralFuzzy') or []:
+                idx=nf['index']
+                rec_ch=rec_clean[idx] if 0<=idx<len(rec_clean) else nf['recognizedSyllable']
+                numeral_notices.append(f"原文「{nf['expectedChar']}」识别为「{rec_ch}」")
+        if numeral_notices:
+            result.setdefault('reviewWarnings',[]).append(
+                f"配音数字存在边鼻音/前后鼻音听写差异（{'；'.join(numeral_notices[:4])}），已自动放行，请在预览成片时顺耳核对。"
+            )
     if first_diff is not None:result['properNameRetry']={'firstDifferences':first_diff,'prompt':retry_prompt}
     if keyword_retry is not None:result['keywordRetry']=keyword_retry
     if not hard_diff:

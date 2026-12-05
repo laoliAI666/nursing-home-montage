@@ -195,16 +195,79 @@ def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean
     return mapped
 
 
-def _fuzzy_phonetic_skeleton(syllable):
+NUMERAL_CHARS = frozenset('零〇一二两三四五六七八九十百千万亿点0123456789')
+NUMERAL_SYLLABLES = frozenset((
+    'ling', 'yi', 'er', 'liang', 'san', 'si', 'wu', 'liu', 'qi', 'ba', 'jiu',
+    'shi', 'bai', 'qian', 'wan', 'dian',
+))
+_MEASURE_FOLLOWERS = frozenset('百千万亿个位家张间条座层排栋米岁年月天日分秒点元块折号排')
+_MEASURE_PREFIX_WORDS = ('公里', '小时', '分钟', '平方', '平米', '号线', '张床', '间房', '个人', '万元')
+
+
+def fuzzy_phonetic_skeleton(syllable, *, allow_retroflex=True, allow_ln=True, allow_nasal=True):
+    """Normalize Mandarin retroflex (zh/z, ch/c, sh/s), l/n initials, and front/back nasals."""
     s = str(syllable or '').lower()
-    for prefix, repl in (('zh', 'z'), ('ch', 'c'), ('sh', 's')):
-        if s.startswith(prefix):
-            s = repl + s[2:]
-            break
-    for suffix in ('ing', 'eng', 'ang'):
-        if s.endswith(suffix):
-            return s[:-1]
+    if allow_retroflex:
+        for prefix, repl in (('zh', 'z'), ('ch', 'c'), ('sh', 's')):
+            if s.startswith(prefix):
+                s = repl + s[2:]
+                break
+    if allow_ln and s.startswith('n') and len(s) > 1:
+        s = 'l' + s[1:]
+    if allow_nasal:
+        for suffix in ('ing', 'eng', 'ang'):
+            if s.endswith(suffix):
+                return s[:-1]
     return s
+
+
+# Backward-compatible alias for internal callers.
+_fuzzy_phonetic_skeleton = fuzzy_phonetic_skeleton
+
+
+def fuzzy_syllable_match(expected_char, expected_syl, actual_syl):
+    """Return (matched, is_numeral_fuzzy).
+
+    - Non-numeral characters tolerate retroflex (zh/ch/sh<->z/c/s), l/n initial confusion,
+      and front/back nasals (in/ing, en/eng, an/ang).
+    - Numeral characters STRICTLY forbid numeral-to-numeral collisions and retroflex confusion
+      (e.g. 十 shi <-> 四 si is always rejected), while allowing l/n or non-colliding nasal
+      ASR transcriptions into non-numeral homophones (e.g. 两->娘, 六->牛, 零->宁) and flagging
+      them so real numeric contexts receive a listening notice.
+    """
+    ep = str(expected_syl or '').lower()
+    ap = str(actual_syl or '').lower()
+    if ep == ap:
+        return True, False
+    if expected_char in NUMERAL_CHARS:
+        if ap in NUMERAL_SYLLABLES:
+            return False, False
+        ok = (
+            fuzzy_phonetic_skeleton(ep, allow_retroflex=False, allow_ln=True, allow_nasal=True)
+            == fuzzy_phonetic_skeleton(ap, allow_retroflex=False, allow_ln=True, allow_nasal=True)
+        )
+        return ok, ok
+    ok = fuzzy_phonetic_skeleton(ep) == fuzzy_phonetic_skeleton(ap)
+    return ok, False
+
+
+def is_real_numeric_context(normalized_text, idx):
+    """Distinguish true numeric quantities (6公里, 2019年, 两百张) from place/noun uses of 两 (两江新区)."""
+    if not (0 <= idx < len(normalized_text)):
+        return False
+    ch = normalized_text[idx]
+    if ch not in NUMERAL_CHARS:
+        return False
+    if ch != '两':
+        return True
+    prev_ch = normalized_text[idx - 1] if idx > 0 else ''
+    next_ch = normalized_text[idx + 1] if idx + 1 < len(normalized_text) else ''
+    if prev_ch in NUMERAL_CHARS or next_ch in NUMERAL_CHARS:
+        return True
+    if next_ch in _MEASURE_FOLLOWERS:
+        return True
+    tail = normalized_text[idx + 1:idx + 3]
+    return any(tail.startswith(w) for w in _MEASURE_PREFIX_WORDS)
 
 
 def _fuzzy_phonetic_equal(actual, expected, phonemes):
@@ -214,11 +277,9 @@ def _fuzzy_phonetic_equal(actual, expected, phonemes):
     exp_ph = phonemes(expected)
     if len(act_ph) != len(exp_ph) or len(exp_ph) != len(expected):
         return False
-    numerals = set('零一二两三四五六七八九十百千万亿点0123456789')
     for ch, ap, ep in zip(expected, act_ph, exp_ph):
-        if ap == ep:
-            continue
-        if ch in numerals or _fuzzy_phonetic_skeleton(ap) != _fuzzy_phonetic_skeleton(ep):
+        matched, _ = fuzzy_syllable_match(ch, ep, ap)
+        if not matched:
             return False
     return True
 
