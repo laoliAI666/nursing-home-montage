@@ -887,6 +887,7 @@ function personEditor() {
   const xhsId = p?.xiaohongshu_account_id ?? p?.platform_accounts?.xiaohongshu ?? '';
   const dyId = p?.douyin_account_id ?? p?.platform_accounts?.douyin ?? '';
   const channelsId = p?.channels_account_id ?? p?.platform_accounts?.channels ?? '';
+  const kuaishouId = p?.kuaishou_account_id ?? p?.platform_accounts?.kuaishou ?? '';
   const modules = [
     ['profile', '个人信息'],
     ['voice', '声音与配音'],
@@ -1013,6 +1014,10 @@ function personEditor() {
                 <div class="form-group">
                   <label class="field-label" for="person-channels-id">视频号账号 ID<span class="optional">选填</span></label>
                   <input class="input" id="person-channels-id" name="channels_account_id" maxlength="100" value="${E(channelsId)}" placeholder="填写视频号账号 ID">
+                </div>
+                <div class="form-group">
+                  <label class="field-label" for="person-kuaishou-id">快手账号 ID<span class="optional">选填</span></label>
+                  <input class="input" id="person-kuaishou-id" name="kuaishou_account_id" maxlength="100" value="${E(kuaishouId)}" placeholder="填写快手账号 ID">
                 </div>
               </div>
             </section>

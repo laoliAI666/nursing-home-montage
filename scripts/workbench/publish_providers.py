@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,10 +15,54 @@ PLATFORMS = (
     ("xiaohongshu", "小红书"),
     ("douyin", "抖音"),
     ("channels", "视频号"),
+    ("kuaishou", "快手"),
 )
 PLATFORM_KEY_TO_CN = dict(PLATFORMS)
 PLATFORM_CN_TO_KEY = {cn: key for key, cn in PLATFORMS}
-TITLE_LIMITS = {"xiaohongshu": 20, "douyin": 30, "channels": 80}
+TITLE_LIMITS = {"xiaohongshu": 20, "douyin": 30, "channels": 80, "kuaishou": 50}
+DESCRIPTION_LIMITS = {"xiaohongshu": 1000, "douyin": 1000, "channels": 1000, "kuaishou": 495}
+_TOPIC_TAG_RE = re.compile(r"<topic\b[^>]*>.*?</topic>", re.IGNORECASE | re.DOTALL)
+_PLAIN_HASHTAG_RE = re.compile(r"#([^\s#<]+)")
+
+
+def strip_plain_hashtags(text: str) -> str:
+    """Remove leading '#' from plain hashtags outside structured <topic> tags."""
+    raw = str(text or "")
+    if "#" not in raw:
+        return raw
+    parts: list[str] = []
+    last = 0
+    for match in _TOPIC_TAG_RE.finditer(raw):
+        parts.append(_PLAIN_HASHTAG_RE.sub(r"\1", raw[last : match.start()]))
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(_PLAIN_HASHTAG_RE.sub(r"\1", raw[last:]))
+    return "".join(parts)
+
+
+def is_kuaishou_topic_error(exc: Exception) -> bool:
+    """Detect yxer Kuaishou topic lookup/exact-match failures safe for plain-text fallback."""
+    if not isinstance(exc, PublishError):
+        return False
+    if exc.code in ("YIXIAOER_AUTH_ERR", "YIXIAOER_TIMEOUT", "YIXIAOER_ENV_ERR"):
+        return False
+    details = exc.details
+    if isinstance(details, dict):
+        status = details.get("httpStatus")
+        if status in (401, 403):
+            return False
+    blob = " ".join(
+        str(x)
+        for x in (
+            str(exc),
+            exc.hint,
+            json.dumps(details, ensure_ascii=False) if isinstance(details, (dict, list)) else (details or ""),
+        )
+        if x
+    ).lower()
+    if any(auth_word in blob for auth_word in ("登录失效", "apikey", "api_key", "unauthorized", "401")):
+        return False
+    return any(tok in blob for tok in ("话题", "topic", "精确候选", "候选"))
 
 
 class PublishError(ValueError):
@@ -286,8 +331,9 @@ def build_video_payload(
         raise PublishError(f"暂不支持的发布平台：{platform_key}")
     platform_cn = PLATFORM_KEY_TO_CN[platform_key]
     limit = TITLE_LIMITS[platform_key]
+    desc_limit = DESCRIPTION_LIMITS.get(platform_key, 1000)
     clean_title = (title or "").strip()[:limit]
-    clean_desc = (description or "").strip()[:1000]
+    clean_desc = (description or "").strip()[:desc_limit]
     is_private = visibility != "public"
 
     form: dict[str, Any] = {
@@ -308,6 +354,10 @@ def build_video_payload(
     elif platform_key == "channels":
         form["createType"] = 2
         form["pubType"] = 0 if is_private else 1
+        if ai_declaration:
+            form["declaration"] = 1
+    elif platform_key == "kuaishou":
+        form["visibleType"] = 1 if is_private else 0
         if ai_declaration:
             form["declaration"] = 1
 

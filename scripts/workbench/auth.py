@@ -61,7 +61,7 @@ PERMISSION_MODULES: list[dict[str, Any]] = [
     {
         "id": "publish",
         "label": "发布任务",
-        "description": "多平台分发（小红书 / 抖音 / 视频号）队列管理与账号同步",
+        "description": "多平台分发（小红书 / 抖音 / 视频号 / 快手）队列管理与账号同步",
         "permissions": [
             {"code": "publish.read", "kind": "read", "label": "查看发布任务与状态", "description": "查看发布批次、各平台终态与成品发布状态"},
             {"code": "publish.create_private", "kind": "create", "label": "发起发布（私密/草稿）", "description": "将成品以私密可见方式提交到多平台"},

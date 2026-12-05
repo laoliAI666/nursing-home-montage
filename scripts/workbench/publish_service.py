@@ -17,6 +17,8 @@ from publish_providers import (
     YixiaoerProvider,
     build_video_payload,
     find_yxer_binary,
+    is_kuaishou_topic_error,
+    strip_plain_hashtags,
 )
 
 
@@ -1070,8 +1072,34 @@ class PublishService:
                     visibility=item.get("visibility", "private"),
                     ai_declaration=bool(item.get("aiDeclaration", True)),
                 )
-                provider.validate_payload(item["platform"], payload)
-                provider.dry_run_publish(item["platform"], payload)
+                try:
+                    provider.validate_payload(item["platform"], payload)
+                    provider.dry_run_publish(item["platform"], payload)
+                except PublishError as exc:
+                    fallback_desc = strip_plain_hashtags(item["description"]) if item["platform"] == "kuaishou" else item["description"]
+                    if item["platform"] == "kuaishou" and fallback_desc != item["description"] and is_kuaishou_topic_error(exc):
+                        self._update_item(
+                            batch_id,
+                            item_id,
+                            message="快手话题库未匹配到部分自定义话题，已转为正文关键词重新校验…",
+                            event="快手话题库未匹配到部分自定义 #话题，已自动去除 # 转为正文关键词并重新校验",
+                            event_kind="warning",
+                        )
+                        payload = build_video_payload(
+                            platform_key=item["platform"],
+                            account_id=item["accountId"],
+                            video_meta=video_meta,
+                            cover_meta=cover_meta,
+                            title=item["title"],
+                            description=fallback_desc,
+                            channel=item.get("channel", "local"),
+                            visibility=item.get("visibility", "private"),
+                            ai_declaration=bool(item.get("aiDeclaration", True)),
+                        )
+                        provider.validate_payload(item["platform"], payload)
+                        provider.dry_run_publish(item["platform"], payload)
+                    else:
+                        raise
 
                 if self.jitter:
                     time.sleep(random.uniform(0.4, 1.2))

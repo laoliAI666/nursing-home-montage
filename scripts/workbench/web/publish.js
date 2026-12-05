@@ -8,6 +8,7 @@ const PUBLISH_PLATFORMS = [
   { key: 'xiaohongshu', label: '小红书', idField: 'xiaohongshu_account_id' },
   { key: 'douyin', label: '抖音', idField: 'douyin_account_id' },
   { key: 'channels', label: '视频号', idField: 'channels_account_id' },
+  { key: 'kuaishou', label: '快手', idField: 'kuaishou_account_id' },
 ];
 const PUBLISH_ACTIVE_STATUSES = ['queued', 'checking', 'uploading', 'validating', 'submitting', 'polling'];
 const PUBLISH_STATUS_TEXT = {
@@ -125,10 +126,10 @@ function publishSettingsCardHtml() {
         const cls = row.online > 0 ? 'is-published' : row.total > 0 ? 'is-failed' : '';
         return `<span class="publish-chip ${cls}">${p.label}：${row.online} 在线 / 共 ${row.total} 个</span>`;
       }).join('')}${acc.syncedAt ? `<span class="publish-chip">最近同步 ${dateText(acc.syncedAt)}</span>` : ''}</div>`
-    : '<p class="form-help" style="margin-top:10px">保存 API Key 后点击「检测连接并同步账号」，即可在数字人资料中直接下拉绑定小红书、抖音、视频号账号。</p>';
+    : '<p class="form-help" style="margin-top:10px">保存 API Key 后点击「检测连接并同步账号」，即可在数字人资料中直接下拉绑定小红书、抖音、视频号、快手账号。</p>';
 
   return `<section class="panel" id="publish-settings-section">
-    <div class="settings-section-heading"><span>${icon('send')}</span><div><h2>多平台分发（蚁小二）</h2><p>配置蚁小二 CLI 凭证与默认发布策略，用于将成品一键发布到小红书、抖音和视频号。</p></div></div>
+    <div class="settings-section-heading"><span>${icon('send')}</span><div><h2>多平台分发（蚁小二）</h2><p>配置蚁小二 CLI 凭证与默认发布策略，用于将成品一键发布到小红书、抖音、视频号和快手。</p></div></div>
     <div class="publish-settings-status">
       <div class="publish-settings-status-text">
         <strong>${s.apiKeyConfigured ? '已配置蚁小二 API Key' : '尚未配置蚁小二 API Key'}</strong>
@@ -162,7 +163,7 @@ function publishSettingsCardHtml() {
       <div class="form-group">
         <label class="field-label" for="publish-visibility">默认发布可见性</label>
         <select id="publish-visibility" name="publish_visibility">
-          <option value="private" ${(s.visibility || 'private') === 'private' ? 'selected' : ''}>私密发布（推荐首测：抖音/小红书仅自己可见、视频号存草稿）</option>
+          <option value="private" ${(s.visibility || 'private') === 'private' ? 'selected' : ''}>私密发布（推荐首测：抖音/小红书/快手仅自己可见、视频号存草稿）</option>
           <option value="public" ${s.visibility === 'public' ? 'selected' : ''}>公开发布</option>
         </select>
       </div>
@@ -270,6 +271,7 @@ window.mountPersonPublishBindings = function (form, person) {
     xiaohongshu: person?.xiaohongshu_account_id ?? person?.platform_accounts?.xiaohongshu ?? '',
     douyin: person?.douyin_account_id ?? person?.platform_accounts?.douyin ?? '',
     channels: person?.channels_account_id ?? person?.platform_accounts?.channels ?? '',
+    kuaishou: person?.kuaishou_account_id ?? person?.platform_accounts?.kuaishou ?? '',
   };
 
   const paintModule = () => {
@@ -600,7 +602,7 @@ renderTask = function () {
       <button type="button" class="secondary" data-action="quick-publish-one" data-publish-key="${E(key)}">${icon('send')} 发布这条</button>
     </div>`;
   }).join('');
-  previewCol.insertAdjacentHTML('beforeend', `<section class="panel task-publish-card" style="margin-top:20px"><h2 style="font-size:15px">多平台一键发布</h2><p class="subtle">本批成品已自动入库，可直接发布到数字人绑定的小红书、抖音和视频号账号。</p>${rows}</section>`);
+  previewCol.insertAdjacentHTML('beforeend', `<section class="panel task-publish-card" style="margin-top:20px"><h2 style="font-size:15px">多平台一键发布</h2><p class="subtle">本批成品已自动入库，可直接发布到数字人绑定的小红书、抖音、视频号和快手账号。</p>${rows}</section>`);
 };
 
 // =========================================================================
@@ -653,7 +655,7 @@ async function openPublishDialog(itemsToPublish, opener) {
       <div class="form-group" style="margin:0">
         <label class="field-label" for="dlg-publish-visibility">本次发布可见性</label>
         <select id="dlg-publish-visibility" class="input" data-native-select>
-          <option value="private" ${(settings.visibility || 'private') === 'private' ? 'selected' : ''}>私密发布（抖音/小红书仅自己可见，视频号存草稿）</option>
+          <option value="private" ${(settings.visibility || 'private') === 'private' ? 'selected' : ''}>私密发布（抖音/小红书/快手仅自己可见，视频号存草稿）</option>
           <option value="public" ${settings.visibility === 'public' ? 'selected' : ''}>公开发布</option>
         </select>
       </div>
@@ -665,7 +667,7 @@ async function openPublishDialog(itemsToPublish, opener) {
         </select>
       </div>
       <div class="switch-row" style="margin:0;grid-column:1 / -1">
-        <label for="dlg-publish-ai">自动附带 AI 合成内容声明（抖音/小红书/视频号）</label>
+        <label for="dlg-publish-ai">自动附带 AI 合成内容声明（抖音/小红书/视频号/快手）</label>
         <input type="checkbox" class="switch" id="dlg-publish-ai" ${settings.aiDeclaration !== false ? 'checked' : ''}>
       </div>
     </div>`;
@@ -698,8 +700,8 @@ async function openPublishDialog(itemsToPublish, opener) {
         <details class="publish-dialog-copy">
           <summary>预览/微调发布标题与文案（默认自动读取发布文案）</summary>
           <div class="publish-dialog-copy-fields">
-            <input class="input" data-dlg-title="${idx}" value="${E(item.title)}" maxlength="80" placeholder="发布标题（小红书自动截取前 20 字，抖音前 30 字）">
-            <textarea class="input" data-dlg-desc="${idx}" rows="3" maxlength="1000" placeholder="发布正文与话题标签">${E(item.description || '')}</textarea>
+            <input class="input" data-dlg-title="${idx}" value="${E(item.title)}" maxlength="80" placeholder="发布标题（小红书自动截取前 20 字，抖音前 30 字，快手前 50 字）">
+            <textarea class="input" data-dlg-desc="${idx}" rows="3" maxlength="1000" placeholder="发布正文与话题标签（快手上限 495 字）">${E(item.description || '')}</textarea>
           </div>
         </details>
       </div>`;
@@ -870,7 +872,7 @@ function renderPublishPage() {
 
   main.innerHTML = `${heading(
     '发布任务',
-    '跟踪每条成品在小红书、抖音、视频号的上传、校验与平台确认进度。',
+    '跟踪每条成品在小红书、抖音、视频号、快手的上传、校验与平台确认进度。',
     `<div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="secondary" data-action="publish-sync-page">${icon('retry')} 同步账号</button><a class="primary" href="#works">${icon('send')} 勾选成品发布</a></div>`
   )}
   ${!pub.settings?.apiKeyConfigured ? `<div class="inline-note" style="margin-bottom:18px">尚未配置蚁小二 API Key 与 ClientID。<a class="text-button" href="#settings">前往设置 →</a></div>` : ''}

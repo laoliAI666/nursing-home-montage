@@ -549,7 +549,7 @@ renderPublishPage = function () {
 
   main.innerHTML = `${heading(
     '发布任务',
-    '跟踪每条成品在小红书、抖音、视频号的上传、校验与平台确认进度。',
+    '跟踪每条成品在小红书、抖音、视频号、快手的上传、校验与平台确认进度。',
     `<div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="secondary" data-action="publish-sync-page">${icon('retry')} 同步账号</button><a class="primary" href="#works">${icon('send')} 勾选成品发布</a></div>`
   )}
   ${!pub.settings?.apiKeyConfigured ? `<div class="inline-note" style="margin-bottom:18px">尚未配置蚁小二 API Key 与 ClientID。<a class="text-button" href="#settings">前往设置 →</a></div>` : ''}
