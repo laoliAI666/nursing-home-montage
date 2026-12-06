@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 
 MODELS = ('qwen-audio-3.1-tts-plus', 'cosyvoice-v3.5-flash')
@@ -519,8 +520,9 @@ def _save_cached_chunk(cache_dir, key, blob, request_id, guard_entry=None):
     root.mkdir(parents=True, exist_ok=True)
     mp3_path = root / f'{key}.mp3'
     meta_path = root / f'{key}.json'
-    tmp_mp3 = root / f'.{key}.mp3.tmp'
-    tmp_meta = root / f'.{key}.json.tmp'
+    nonce = uuid.uuid4().hex[:8]
+    tmp_mp3 = root / f'.{key}.{nonce}.mp3.tmp'
+    tmp_meta = root / f'.{key}.{nonce}.json.tmp'
     tmp_mp3.write_bytes(blob)
     tmp_mp3.replace(mp3_path)
     meta = {

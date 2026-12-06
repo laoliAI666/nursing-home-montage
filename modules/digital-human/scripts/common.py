@@ -47,8 +47,7 @@ def merge_rules(existing, additions):
 
 
 def command(args):
-    import shutil
-    result = subprocess.run((['rtk','proxy'] if shutil.which('rtk') else [])+[str(x) for x in args], capture_output=True)
+    result = subprocess.run([str(x) for x in args], capture_output=True)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace")[-3000:])
     return result.stdout

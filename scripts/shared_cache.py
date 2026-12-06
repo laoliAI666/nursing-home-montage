@@ -115,7 +115,7 @@ class SharedCache:
         except (OSError,ValueError): owners=[]
         owner=str(Path(owner).resolve())
         if owner not in owners: owners.append(owner)
-        temp=path.with_suffix('.tmp');temp.write_text(json.dumps(owners));temp.replace(path)
+        temp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp');temp.write_text(json.dumps(owners));temp.replace(path)
 
     def store_files(self, namespace, key, files, metadata=None, owner=None):
         directory = self.path(namespace, key)
@@ -179,7 +179,7 @@ class SharedCache:
                     remaining=[p for p in references if p not in owners]
                     if remaining==references: continue
                     if remaining:
-                        temp=path.with_suffix('.tmp');temp.write_text(json.dumps(remaining));temp.replace(path)
+                        temp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp');temp.write_text(json.dumps(remaining));temp.replace(path)
                     else:
                         if directory.exists():
                             released+=sum(p.stat().st_size for p in directory.rglob('*') if p.is_file())

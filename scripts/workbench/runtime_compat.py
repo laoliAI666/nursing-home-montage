@@ -34,7 +34,6 @@ if __name__=='__main__':
         command=[uv,'run','--no-project','--python','3.11']
         for dependency in config.get('dependencies',[]):command+=['--with',dependency]
         command += [str(Path(__file__).resolve()),'--in-env',str(entry),*args[1:]]
-        if shutil.which('rtk'):command=['rtk','proxy',*command]
         raise SystemExit(subprocess.run(command).returncode)
     install()
     sys.argv=[str(entry),*args[1:]];sys.path.insert(0,str(entry.parent))

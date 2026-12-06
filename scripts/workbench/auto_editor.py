@@ -1511,7 +1511,7 @@ class Editor:
         _BENIGN_WARNING_RE = re.compile(r'无明显|未见明显|无异常|无硬缺陷|无错配|无冲突|清晰可读|合规|正常过渡')
         _ACTIONABLE_WARNING_RE = re.compile(r'建议|提醒|注意|偏弱|略|模糊|裁切|遮挡|突兀|重叠|闪切|不符|错位|异常|变形')
 
-        def inspect(visuals):
+        def inspect(visuals, local_findings, local_blocking):
             ids = [ident for ident, _ in visuals]
             sec_map = {ident: times[ident] for ident in ids if ident in times}
             result = self.ask(
@@ -1555,34 +1555,53 @@ class Editor:
                 else:
                     raw_warnings.append(note[:400])
             if blocking is not None and parsed_blocking:
-                blocking.extend(parsed_blocking)
+                local_blocking.extend(parsed_blocking)
             if findings is not None:
                 for b in parsed_blocking:
                     prefix = f"{b['frame']}（{b['time']:.1f}s）" if b.get('frame') and b.get('time') is not None else (b.get('frame') or '')
-                    findings.append(f"【待核查硬缺陷】{prefix + '：' if prefix else ''}{b['reason']}")
+                    local_findings.append(f"【待核查硬缺陷】{prefix + '：' if prefix else ''}{b['reason']}")
                 for w in raw_warnings:
                     if isinstance(w, str) and w.strip():
                         w_clean = w.strip()[:500]
                         if _BENIGN_WARNING_RE.search(w_clean) and not _ACTIONABLE_WARNING_RE.search(w_clean):
                             continue
-                        findings.append(w_clean)
+                        local_findings.append(w_clean)
                 if result.get('ok') is False and not parsed_blocking and not raw_warnings and note:
-                    findings.append(note[:600])
+                    local_findings.append(note[:600])
                 if parsed_blocking or result.get('ok') is False:
                     return note[:600] or '已完成检查并记录提醒'
             return approved(result)
 
-        for group in chunks(list(enumerate(known, 1)), 6):
+        def inspect_group(group):
+            group_notes = []
+            group_findings = []
+            group_blocking = []
             visuals = [(f'F{index}', self.read_frame(path)) for index, path in group]
-            note = inspect(visuals)
+            note = inspect(visuals, group_findings, group_blocking)
             if note is not None:
-                notes.append(note)
-                continue
+                group_notes.append(note)
+                return group_notes, group_findings, group_blocking
             for visual, (_, path) in zip(visuals, group):
-                note = inspect([visual])
+                note = inspect([visual], group_findings, group_blocking)
                 if note is None:
                     raise ValueError(f'视觉复核回传缺少帧确认：{path.relative_to(job)}。')
-                notes.append(note)
+                group_notes.append(note)
+            return group_notes, group_findings, group_blocking
+
+        groups = list(chunks(list(enumerate(known, 1)), 6))
+        if len(groups) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ordered_results = list(pool.map(inspect_group, groups))
+        else:
+            ordered_results = [inspect_group(g) for g in groups]
+
+        for group_notes, group_findings, group_blocking in ordered_results:
+            notes.extend(group_notes)
+            if findings is not None:
+                findings.extend(group_findings)
+            if blocking is not None:
+                blocking.extend(group_blocking)
         return [str(p) for p in known], '\n'.join(notes)
 
 

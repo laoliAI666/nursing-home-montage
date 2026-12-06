@@ -297,13 +297,18 @@ class AvatarClient:
                     save_state(directory, state)
                     self.cleanup(directory, state)
                     raise RuntimeError("提交被拒绝：" + json.dumps(state["submit_response"], ensure_ascii=False))
-            delay = min(30.0, (2.0 ** (attempt + 1))) + random.uniform(0.2, 0.8)
+            if code == 50430:
+                # Account-level concurrent task cap reached: wait calmly instead of hammering SubmitTask.
+                delay = min(45.0, 10.0 * (attempt + 1)) + random.uniform(0.5, 2.0)
+            else:
+                delay = min(30.0, (2.0 ** (attempt + 1))) + random.uniform(0.2, 0.8)
             time.sleep(delay)
 
-    def poll(self, directory, state, wait_seconds=45):
+    def poll(self, directory, state, wait_seconds=180, poll_interval=7):
         if not state.get("task_id"):
             raise RuntimeError("尚无 task_id；不能恢复查询。")
-        deadline = time.monotonic() + wait_seconds
+        poll_interval = max(4.0, min(15.0, float(poll_interval)))
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
         while True:
             try:
                 response = self.query(state["task_id"])
@@ -313,24 +318,26 @@ class AvatarClient:
                 return False
             data = response.get("data") or {}
             status = data.get("status")
+            code = response.get("code")
             state.setdefault("polls", []).append({"at": now(), "response": sanitized(response, (self.ak, self.sk))})
             save_state(directory, state)
-            print(json.dumps({"task_id": state["task_id"], "code": response.get("code"), "status": status},
+            print(json.dumps({"task_id": state["task_id"], "code": code, "status": status},
                              ensure_ascii=False), flush=True)
-            if response.get("code") == 10000 and status == "done" and data.get("video_url"):
+            if code == 10000 and status == "done" and data.get("video_url"):
                 target = Path(directory) / "provider-video.mp4"
                 self._download_video(data["video_url"], target)
                 state["phase"] = "downloaded"
                 save_state(directory, state)
                 self.cleanup(directory, state)
                 return True
-            if ((response.get("code") not in (10000, 50429, 50430, 50500, 50501)) or
+            if ((code not in (10000, 50429, 50430, 50500, 50501)) or
                     status in ("expired", "not_found") or
-                    (status == "done" and response.get("code") == 10000)):
+                    (status == "done" and code == 10000)):
                 state["phase"] = "failed"
                 save_state(directory, state)
                 self.cleanup(directory, state)
                 raise RuntimeError("视频任务失败或未返回视频：" + json.dumps(sanitized(response), ensure_ascii=False))
-            if time.monotonic() + 15 > deadline:
+            step_sleep = (15.0 + random.uniform(0.5, 2.5)) if code in (50429, 50430) else poll_interval
+            if time.monotonic() + step_sleep > deadline:
                 return False
-            time.sleep(15)
+            time.sleep(step_sleep)

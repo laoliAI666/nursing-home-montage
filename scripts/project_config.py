@@ -329,18 +329,24 @@ def freeze(job):
     ident=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()[:20]
     engine=directory()/'engines'/ident
     if not engine.exists():
-        staging=engine.with_name(ident+'.tmp')
-        if staging.exists():shutil.rmtree(staging)
-        staging.mkdir(parents=True)
-        for p in files:
-            relative = p.relative_to(SKILL)
-            dest=staging/relative
-            if workbench and relative.parts[0]=='assets':
-                cache.share_immutable(p,dest,engine,namespace='assets')
-            else:
-                dest.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copy2(p,dest)
-        staging.replace(engine)
+        from shared_cache import file_lock
+        with file_lock(engine.with_suffix('.lock')):
+            if not engine.exists():
+                staging=engine.with_name(f'.{ident}.{uuid.uuid4().hex[:8]}.tmp')
+                try:
+                    staging.mkdir(parents=True)
+                    for p in files:
+                        relative = p.relative_to(SKILL)
+                        dest=staging/relative
+                        if workbench and relative.parts[0]=='assets':
+                            cache.share_immutable(p,dest,engine,namespace='assets')
+                        else:
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            shutil.copy2(p,dest)
+                    staging.replace(engine)
+                finally:
+                    if staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
     # A pluggable engine implements generate/resume/review and the bundled run.json contract.
     connection=load()['connections'].get(cfg.get('person',{}).get('connection'),{})
     adapters={}

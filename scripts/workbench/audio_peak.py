@@ -8,8 +8,7 @@ import sys
 
 
 def run(*args):
-    prefix = ['rtk', 'proxy'] if shutil.which('rtk') else []
-    return subprocess.run(prefix + list(map(str, args)), check=True, capture_output=True, text=True)
+    return subprocess.run(list(map(str, args)), check=True, capture_output=True, text=True)
 
 
 def levels(video):

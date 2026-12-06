@@ -18,7 +18,7 @@ def main():
         q=sub.add_parser(name);q.add_argument('job',type=Path)
         if name=='setup':q.add_argument('--install',action='store_true')
         if name=='voice':q.add_argument('--reuse-audio',type=Path)
-        if name=='avatars':q.add_argument('--wait-seconds',type=int,default=45,choices=range(0,46),metavar='0..45')
+        if name=='avatars':q.add_argument('--wait-seconds',type=int,default=180,choices=range(0,301),metavar='0..300')
         if name=='snapshot':q.add_argument('--at')
         if name=='preview':q.add_argument('--port',type=int,default=3043)
         if name in ('review','review-provider','review-contrast'):q.add_argument('--frames',nargs='+',required=True);q.add_argument('--note',required=True)

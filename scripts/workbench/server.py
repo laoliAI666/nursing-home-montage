@@ -128,13 +128,11 @@ def code_fingerprint():
 
 
 def run_command(args, **kwargs):
-    if shutil.which("rtk"):
-        args = ["rtk", "proxy", *map(str, args)]
-    return subprocess.run(args, **kwargs)
+    return subprocess.run(list(map(str, args)), **kwargs)
 
 
 def python_command(script):
-    return ('rtk proxy ' if shutil.which('rtk') else '') + shlex.quote(sys.executable) + ' ' + shlex.quote(str(script))
+    return shlex.quote(sys.executable) + ' ' + shlex.quote(str(script))
 
 
 def find_skill(project, explicit=None):
@@ -310,6 +308,8 @@ class App:
         ensure_dir(self.data)
         self.lock = threading.RLock()
         self.lifecycle = threading.Lock()
+        self.heavy_slot = threading.Semaphore(1)
+        self.avatar_slot = threading.Semaphore(1)
         self.active_requests = 0
         self.exiting = False
         self.lock_state = threading.local()
@@ -699,10 +699,11 @@ class App:
     def agent_state(self):
         if self.workbench_host == 'local':
             ready = self.models.public()['configured']
-            head = self.queue.head() or {}
+            active_local = [r for r in self.queue.active_rows() if r.get('localExecution')]
             return {'host': 'local', 'label': '本地制作', 'installed': True, 'mode': 'local',
                     'state': 'connected' if ready else 'unchecked', 'canDispatch': ready,
-                    'workerActive': bool(head.get('localExecution') and not head.get('settled')),
+                    'workerActive': bool(active_local),
+                    'activeCount': len(active_local),
                     'message': '本机程序自动接单' if ready else '请在设置中保存模型 API Key'}
         host=read(self.data/'agent-connection.json',{});age=time.time()-host.get('seen',0)
         channel=self.channel.state()

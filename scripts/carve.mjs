@@ -18,10 +18,9 @@ const attr=(tag,key)=>decode(tag.match(new RegExp('\\s'+key+'="([^"]*)"'))?.[1]?
 const html=readFileSync(file,'utf8'),tags=[...html.matchAll(/<audio\b[^>]*>/g)].map(m=>m[0]);
 const bedTag=tags.find(t=>attr(t,'id')===options.bed),voiceTag=tags.find(t=>attr(t,'id')===options.voice);
 if(!bedTag||!voiceTag)throw Error('Named full narration and music tracks are required');
-const hasRtk=spawnSync('rtk',['--version'],{stdio:'ignore'}).status===0;
 function samples(tag){
  const args=['-v','error','-i',resolve(base,attr(tag,'src')),'-vn','-ac','1','-ar',String(rate),'-f','f32le','-'];
- const raw=execFileSync(hasRtk?'rtk':'ffmpeg',hasRtk?['proxy','ffmpeg',...args]:args,{maxBuffer:1<<30});
+ const raw=execFileSync('ffmpeg',args,{maxBuffer:1<<30});
  const out=new Float32Array(raw.length/4);for(let i=0;i<out.length;i++)out[i]=raw.readFloatLE(i*4);return out;
 }
 const profile=analysis.carveProfile(strength);

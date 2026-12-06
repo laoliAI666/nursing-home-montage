@@ -34,7 +34,7 @@ def restore_avatar(job,key,folder):
             'run':str(output),'visualReviewFrames':[str(destinations[k]) for k in sorted(destinations) if k.startswith('frame-')],
             'visualReviewPending':True,'reusedVerifiedGeneration':True}
 
-def avatars(job,wait_seconds=45):
+def avatars(job,wait_seconds=180):
     setup(job);cfg=settings(job);pending=[];completed=[];cache_warnings=[]
     from preflight import require_preflight
     require_preflight(job)
@@ -72,7 +72,9 @@ def avatars(job,wait_seconds=45):
             r=engine(job,['generate','--text',a['text'],'--reuse-audio',audio,'--out',run_dir,'--wait-seconds',str(wait_seconds)],service='avatar')
         if r.returncode==3:
             s=read(run_dir/'run.json')
-            align_audio(Path(s['tts']['file']),a['text'],run_dir,cfg,retry_prompt=institution_asr_hint(read(job/'plan.json')))
+            plan_doc=read(job/'plan.json')
+            inst_hint=institution_asr_hint(plan_doc)
+            align_audio(Path(s['tts']['file']),a['text'],run_dir,cfg,merge_initial_asr_hint(plan_doc.get('asrPrompt',''), inst_hint),retry_prompt=inst_hint)
             r=engine(job,['review',run_dir,'--note','Independent medium model phoneme check passed; no human listening claimed.','--evidence',run_dir/'alignment-check.json'],service='avatar')
             if r.returncode:raise RuntimeError(r.stdout)
             r=engine(job,['resume',run_dir,'--wait-seconds',str(wait_seconds)],service='avatar')
@@ -270,20 +272,13 @@ def verify(job):
     v=next(s for s in m['streams'] if s['codec_type']=='video')
     if (v['width'],v['height'],v['r_frame_rate'])!=(1080,1920,'30/1') or abs(float(m['format']['duration'])-total)>.015:raise RuntimeError('Final video dimensions/rate/duration differ from the composition')
     if int(v.get('nb_frames',round(total*30)))!=round(total*30):raise RuntimeError('Unexpected video frame count')
-    run(['ffmpeg','-v','error','-i',video,'-f','null','-'])
     if sha(job/timeline['rawAudio'])!=timeline['rawAudioSha256'] or sha(job/timeline['audio'])!=timeline['audioSha256']:raise RuntimeError('Voice was changed after timing')
     tail=total-(timeline['voiceStart']+timeline['voiceDuration'])
     if not 0<=tail<1/30+.000001:raise RuntimeError('Unrequested tail padding or clipped narration')
-    lev=run(['ffmpeg','-hide_banner','-i',video,'-af','loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json','-vn','-f','null','-']).stderr
-    lev=json.loads(lev[lev.rfind('{'):lev.rfind('}')+1])
-    if float(lev['input_tp'])>-1:raise RuntimeError('Audio peak too high')
     layout=read(job/'template-layout.json') if (job/'template-layout.json').exists() else {}
     picture=layout.get('pictureOutput',[0,478,1080,1028])
     # Inspect the clear footage, not the template's header/footer background.
     px,py,pw,ph=picture;crop=[int(pw*.8)//2*2,int(min(ph*.8,900))//2*2,int(px+pw*.1)//2*2,int(py+(ph-min(ph*.8,900))/2)//2*2]
-    black=run(['ffmpeg','-hide_banner','-i',video,'-vf',f'crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect=d=0.06:pix_th=0.1:pic_th=0.98','-an','-f','null','-']).stderr
-    events=[s for s in black.splitlines() if 'black_start:' in s]
-    if events:raise RuntimeError('Black frames in actual footage: '+str(events))
     # Also inspect a background-only strip avoiding digital-human overlay rectangles so an avatar cannot mask black footage.
     bg_crop = None
     bg_events = []
@@ -301,11 +296,48 @@ def verify(job):
             bg_crop = [int((min_av_x - int(px)) * 0.8) // 2 * 2, int(min(ph * 0.6, 520)) // 2 * 2, int(px + 24) // 2 * 2, int(py + 80) // 2 * 2]
         elif int(px + pw) - max_av_x >= 240:
             bg_crop = [int((int(px + pw) - max_av_x) * 0.8) // 2 * 2, int(min(ph * 0.6, 520)) // 2 * 2, int(max_av_x + 20) // 2 * 2, int(py + 80) // 2 * 2]
-        if bg_crop and bg_crop[0] >= 120 and bg_crop[1] >= 120:
-            bg_black = run(['ffmpeg','-hide_banner','-i',video,'-vf',f'crop={bg_crop[0]}:{bg_crop[1]}:{bg_crop[2]}:{bg_crop[3]},blackdetect=d=0.06:pix_th=0.1:pic_th=0.98','-an','-f','null','-']).stderr
-            bg_events = [s for s in bg_black.splitlines() if 'black_start:' in s]
-            if bg_events:
-                raise RuntimeError('Black frames in background footage (avatar-clear region): ' + str(bg_events))
+        if bg_crop and (bg_crop[0] < 120 or bg_crop[1] < 120):
+            bg_crop = None
+    # Single full decode pass checking stream integrity (-xerror), audio loudness, main footage & background black frames.
+    if bg_crop:
+        fc = (
+            f"[0:v]split=2[v1][v2];"
+            f"[v1]crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect@main=d=0.06:pix_th=0.1:pic_th=0.98[o1];"
+            f"[v2]crop={bg_crop[0]}:{bg_crop[1]}:{bg_crop[2]}:{bg_crop[3]},blackdetect@bg=d=0.06:pix_th=0.1:pic_th=0.98[o2];"
+            f"[0:a]loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json[ao]"
+        )
+        scan_cmd = ['ffmpeg','-hide_banner','-xerror','-i',video,'-filter_complex',fc,'-map','[o1]','-map','[o2]','-map','[ao]','-f','null','-']
+    else:
+        fc = (
+            f"[0:v]crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect@main=d=0.06:pix_th=0.1:pic_th=0.98[o1];"
+            f"[0:a]loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json[ao]"
+        )
+        scan_cmd = ['ffmpeg','-hide_banner','-xerror','-i',video,'-filter_complex',fc,'-map','[o1]','-map','[ao]','-f','null','-']
+    scan_stderr = run(scan_cmd).stderr
+    json_end = scan_stderr.rfind('}')
+    json_start = scan_stderr.rfind('{', 0, json_end + 1) if json_end != -1 else -1
+    if json_start == -1 or json_end == -1:
+        raise RuntimeError('Failed to measure audio loudness during verify pass')
+    lev = json.loads(scan_stderr[json_start:json_end + 1])
+    if float(lev['input_tp']) > -1:
+        raise RuntimeError('Audio peak too high')
+    black_lines = [s for s in scan_stderr.splitlines() if 'black_start:' in s]
+    events = [s for s in black_lines if 'blackdetect@main' in s]
+    bg_events = [s for s in black_lines if 'blackdetect@bg' in s]
+    ambiguous = [s for s in black_lines if 'blackdetect@main' not in s and 'blackdetect@bg' not in s]
+    if ambiguous:
+        if not bg_crop:
+            events.extend(ambiguous)
+        else:
+            # FFmpeg 6.x omits the @instance suffix; disambiguate only on the rare failure path.
+            main_only = run(['ffmpeg','-hide_banner','-i',video,'-vf',f'crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect=d=0.06:pix_th=0.1:pic_th=0.98','-an','-f','null','-']).stderr
+            events = [s for s in main_only.splitlines() if 'black_start:' in s]
+            if not events:
+                bg_events = ambiguous
+    if events:
+        raise RuntimeError('Black frames in actual footage: ' + str(events))
+    if bg_events:
+        raise RuntimeError('Black frames in background footage (avatar-clear region): ' + str(bg_events))
     qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
     frames=[]
     for i,t in enumerate(sorted(set(max(0,min(total-1/30,x)) for x in times))):

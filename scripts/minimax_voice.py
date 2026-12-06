@@ -1,12 +1,18 @@
 """MiniMax mainland Speech API client for cloning and MP3 synthesis."""
 import http.client
 import json
+from pathlib import Path
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
 import wave
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 API = 'https://api.minimax.cn/v1/'
 MODELS = ('speech-2.8-hd', 'speech-2.8-turbo')
@@ -24,27 +30,45 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def request(action, key, payload, content_type='application/json'):
     if not key:
         raise ValueError('请在语音设置保存 MiniMax API Key。')
+    from api_limiter import backoff_delay
     body = json.dumps(payload, ensure_ascii=False).encode() if isinstance(payload, dict) else payload
     req = urllib.request.Request(API + action, data=body, method='POST',
                                  headers={'Content-Type': content_type, 'Authorization': 'Bearer ' + key})
     result = None
-    for attempt in range(3):
+    transient_retries = 0
+    rate_retries = 0
+    max_rate_retries = 4
+    total_backoff = 0.0
+    max_backoff_budget = 60.0
+    while True:
         try:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=90) as response:
                 result = json.loads(response.read(32_000_000))
             break
         except urllib.error.HTTPError as error:
             code = error.code
+            retry_after = error.headers.get('Retry-After') if error.headers else None
             error.close()
-            if code in (400, 401, 403, 422, 429):
+            if code == 429:
+                if rate_retries < max_rate_retries and total_backoff < max_backoff_budget:
+                    delay = min(backoff_delay(rate_retries, retry_after=retry_after, base=3.0, cap=25.0),
+                                max(0.5, max_backoff_budget - total_backoff))
+                    rate_retries += 1
+                    total_backoff += delay
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError('MiniMax 触发限流（HTTP 429），退避重试后仍未恢复，请稍后重试。') from None
+            if code in (400, 401, 403, 422):
                 raise Rejected(f'MiniMax 拒绝了请求（HTTP {code}）。') from None
-            if attempt < 2 and code in (408, 500, 502, 503, 504):
-                time.sleep(1 + 2 * attempt)
+            if transient_retries < 2 and code in (408, 500, 502, 503, 504):
+                transient_retries += 1
+                time.sleep(1 + 2 * (transient_retries - 1))
                 continue
             raise RuntimeError(f'MiniMax 请求中断（HTTP {code}）。') from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-            if attempt < 2:
-                time.sleep(1 + 2 * attempt)
+            if transient_retries < 2:
+                transient_retries += 1
+                time.sleep(1 + 2 * (transient_retries - 1))
                 continue
             raise RuntimeError('MiniMax 请求连接超时或中断。') from None
     metadata = result.get('base_resp', {})

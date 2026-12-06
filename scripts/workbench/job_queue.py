@@ -15,6 +15,17 @@ NON_RETRYABLE_TERMINAL={'completed','cancelled'}
 RETRYABLE={'timed_out','failed','billing_hold','interrupted','needs_input'}
 BLOCKED={'failed','needs_input','interrupted'}
 BILLING_MESSAGE='MiniMax 配音余额不足。充值后点「充值后继续」，工作台会从配音继续。'
+MAX_LOCAL_CONCURRENT_VIDEOS = 2
+
+
+def local_concurrency_limit() -> int:
+    raw = str(os.environ.get('MONTAGE_MAX_CONCURRENT_VIDEOS') or '').strip()
+    if raw:
+        try:
+            return max(1, min(3, int(raw)))
+        except ValueError:
+            pass
+    return MAX_LOCAL_CONCURRENT_VIDEOS
 
 
 def is_minimax_balance_error(detail):
@@ -45,6 +56,13 @@ class JobQueue:
             if planner and not (planner['status'] == 'completed' and planner.get('settled')):
                 return False
         return True
+
+    def active_rows(self, data=None):
+        data = data or self.data()
+        return [row for row in data['items'] if not row.get('settled')]
+
+    def active_production_rows(self, data=None):
+        return [row for row in self.active_rows(data) if row.get('kind') in ('video', 'planning')]
 
     def head(self,data=None):
         data = data or self.data()
@@ -132,8 +150,13 @@ class JobQueue:
 
     def public(self):
         data=self.data();head=self.head(data)
+        active=self.active_rows(data)
+        active_ids=[r['id'] for r in active]
         pending=[x for x in data['items'] if not(x['status'] in TERMINAL | {'billing_hold'} and x.get('settled'))]
-        if head:
+        if active_ids:
+            active_set = set(active_ids)
+            pending.sort(key=lambda row: (row['id'] not in active_set, row['sequence']))
+        elif head:
             pending.sort(key=lambda row: row['id'] != head['id'])
         positions = {row['id']: i for i, row in enumerate(
             (row for row in pending if row['kind'] != 'planning'), start=1)}
@@ -147,8 +170,11 @@ class JobQueue:
                     cleaned_tasks[tid] = False
         fields=('id','taskId','index','kind','sequence','personName','number','title','status','phase','message','created','updated','deadline','elapsedSeconds','archiveState','archiveError','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
         return {'items':[{k:x.get(k) for k in fields}|{'position':positions.get(x['id']),'answerSaved':bool(x.get('answer')),'intermediatesCleaned':cleaned_tasks.get(x.get('taskId'),False)} for x in data['items']],
-                'headId':head['id'] if head else None,'waiting':sum(x['status']=='queued' and x['id'] in positions for x in pending),'paused':bool(head and head['status'] in BLOCKED),
-                'busy':bool(head and (head['status'] in ('assigned','running','stopping') or not head.get('settled'))),
+                'headId':head['id'] if head else None,
+                'activeIds':active_ids,
+                'waiting':sum(x['status']=='queued' and x['id'] in positions for x in pending),
+                'paused':bool(not active and head and head['status'] in BLOCKED),
+                'busy':bool(active or (head and head['status'] in ('assigned','running','stopping'))),
                 'coordinator':'local' if self.app.workbench_host == 'local' else 'native-subagent','total':len(positions)}
 
     def for_task(self,ident):
@@ -216,7 +242,11 @@ class JobQueue:
             status='running' if current['status'] in ('assigned','completed') else 'stopping' if current['status']=='cancelled' and not current.get('settled') else current['status']
         if status=='timed_out':
             current=next(x for x in reversed(rows) if x['status']=='timed_out')
-        message=f"已完成 {completed}/{len(rows)} 条 · "+current['message']
+        active_in_batch = [x for x in rows if not x.get('settled')]
+        if len(active_in_batch) > 1 and status == 'running':
+            message = f"已完成 {completed}/{len(rows)} 条 · {len(active_in_batch)} 条并行制作中 · 第 {current['index'] + 1} 条：{current['message']}"
+        else:
+            message = f"已完成 {completed}/{len(rows)} 条 · " + current['message']
         patch={'status':status,'message':message,'phase':current.get('phase',0),'completedCount':completed,'activeItemId':current['id'],'question':current.get('question') if status=='needs_input' else None}
         if any(original.get(k)!=v for k,v in patch.items()):self.app.update(ident,**patch)
         batch_rows = [r for r in all_items if r.get('taskId') == ident and r.get('kind') in ('video', 'planning')]
@@ -227,14 +257,37 @@ class JobQueue:
             except Exception:
                 pass
 
+    def _next_local_runnable(self, data, *, kind=None, target_id=None):
+        if len(self.active_production_rows(data)) >= local_concurrency_limit():
+            return None
+        for row in data['items']:
+            if target_id is not None and row['id'] != target_id:
+                continue
+            if kind is not None and row['kind'] != kind:
+                continue
+            if row['kind'] not in ('video', 'planning'):
+                continue
+            if self._runnable(row, data):
+                return row
+        return None
+
     def claim_next(self, local=None):
+        if local and self.app.workbench_host == 'local':
+            candidate = self._next_local_runnable(self.data())
+            if not candidate:
+                return None
+            return self.claim(candidate['kind'], local=local, target_id=candidate['id'])
         head=self.head()
         if not head or head['kind'] not in ('video','planning'):return None
         return self.claim(head['kind'], local=local)
 
-    def claim(self,kind='video',local=None):
+    def claim(self,kind='video',local=None,target_id=None):
         for _ in range(3):
-            pre_head = self.head()
+            pre_data = self.data()
+            if local and self.app.workbench_host == 'local' and kind in ('video', 'planning'):
+                pre_head = self._next_local_runnable(pre_data, kind=kind, target_id=target_id)
+            else:
+                pre_head = self.head(pre_data)
             if not pre_head or pre_head['kind'] != kind or pre_head['status'] != 'queued':
                 return None
             if kind in ('video', 'planning') and bool(local) != (self.app.workbench_host == 'local'):
@@ -252,7 +305,10 @@ class JobQueue:
 
             with self.app.transaction():
                 data = self.data()
-                head = self.head(data)
+                if local and self.app.workbench_host == 'local' and kind in ('video', 'planning'):
+                    head = self._next_local_runnable(data, kind=kind, target_id=pre_head['id'])
+                else:
+                    head = self.head(data)
                 if not head or head['kind'] != kind or head['status'] != 'queued':
                     return None
                 if kind in ('video', 'planning') and bool(local) != (self.app.workbench_host == 'local'):
@@ -287,7 +343,7 @@ class JobQueue:
                 head.pop('localExecution',None)
                 if local:
                     head['localExecution']=local
-                    head['message']='独立制作已领取队首'
+                    head['message']='独立制作已领取任务'
                 self.save(data);self.sync_task(head['taskId'])
                 if kind in ('video','planning') and not local:self.write_dispatch(head)
                 return dict(head)
@@ -310,9 +366,13 @@ class JobQueue:
         return None
 
     def checked(self,ident,lease,data=None):
-        data=data or self.data();row=self.item(ident,data);head=self.head(data)
-        if not head or head['id']!=ident or not lease or row.get('lease')!=lease or row.get('settled'):
+        data=data or self.data();row=self.item(ident,data)
+        if not lease or row.get('lease')!=lease or row.get('settled'):
             raise ValueError('执行租约已失效，禁止旧 Agent 回写或越过队首')
+        if self.app.workbench_host != 'local' and not row.get('localExecution'):
+            head=self.head(data)
+            if not head or head['id']!=ident:
+                raise ValueError('执行租约已失效，禁止旧 Agent 回写或越过队首')
         return data,row
 
     def accept(self,ident,lease,worker_id):
@@ -350,14 +410,22 @@ class JobQueue:
         return True
 
     def expire_head(self):
-        head=self.head()
-        if not head or head['status'] not in ('assigned','running') or time.time()<head.get('deadline',float('inf')):
+        now = time.time()
+        active = self.active_rows()
+        if not any(r['status'] in ('assigned', 'running') and now >= r.get('deadline', float('inf')) for r in active):
             return
         with self.app.transaction():
-            data=self.data();row=self.head(data)
-            if row and self.mark_expired(row,time.time()):
-                self.save(data);self.sync_task(row['taskId'])
-                self.app.event(row['taskId'],row['message'])
+            data = self.data()
+            now = time.time()
+            changed_rows = []
+            for row in self.active_rows(data):
+                if self.mark_expired(row, now):
+                    changed_rows.append(row)
+            if changed_rows:
+                self.save(data)
+                for row in changed_rows:
+                    self.sync_task(row['taskId'])
+                    self.app.event(row['taskId'], row['message'])
 
     def finish_stop(self,row,settling=False):
         if row.get('stopReason')=='timeout':
@@ -663,17 +731,21 @@ class JobQueue:
 
     def reconcile(self):
         with self.app.transaction():
-            data=self.data();row=self.head(data)
-            if not row or row.get('settled'):return
-            if row['kind']=='cover' and row.get('localPid'):
-                try:os.kill(row['localPid'],0)
-                except ProcessLookupError:
-                    folder=self.app.edits.root/row['taskId']/str(row['index']);out=Path(row['output'])
-                    op = self.read(folder/'operation.json', {})
-                    if op.get('id') == row['id'] and op.get('status') == 'completed':
-                        row.update(status='completed',settled=True,phase=6,message=op.get('message','首帧更新已完成'),updated=time.time());self.save(data)
-                    else:
-                        row.update(status='interrupted',settled=True,message='本地首帧进程已结束但未完成交付，可重试',updated=time.time());self.save(data);self.cover_state(row,'failed',row['message'])
+            data=self.data()
+            changed=False
+            for row in self.active_rows(data):
+                if row['kind']=='cover' and row.get('localPid'):
+                    try:os.kill(row['localPid'],0)
+                    except ProcessLookupError:
+                        folder=self.app.edits.root/row['taskId']/str(row['index'])
+                        op = self.read(folder/'operation.json', {})
+                        if op.get('id') == row['id'] and op.get('status') == 'completed':
+                            row.update(status='completed',settled=True,phase=6,message=op.get('message','首帧更新已完成'),updated=time.time())
+                        else:
+                            row.update(status='interrupted',settled=True,message='本地首帧进程已结束但未完成交付，可重试',updated=time.time());self.cover_state(row,'failed',row['message'])
+                        changed=True
+            if changed:
+                self.save(data)
 
     def migrate(self):
         for task in sorted(self.app.tasks(),key=lambda t:t.get('submitted',t['created'])):

@@ -4,10 +4,12 @@ import http.client
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import socket
 import struct
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -159,7 +161,18 @@ class ModelResponseError(ValueError):
 
 
 class ModelConnectionError(ValueError):
-    pass
+    def __init__(self, message, *, status_code=None, retry_after=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _model_gate(name, endpoint):
+    scripts_dir = str(Path(__file__).resolve().parents[1])
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from api_limiter import DEFAULT_MODEL_CONCURRENCY, get_model_gate
+    return get_model_gate(name, endpoint, max_concurrency=DEFAULT_MODEL_CONCURRENCY)
 
 
 class ModelClient:
@@ -193,15 +206,40 @@ class ModelClient:
             body['thinking'] = {'type': 'disabled'}
         req = urllib.request.Request(self.endpoint, json.dumps(body, ensure_ascii=False).encode('utf-8'),
                                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.key})
-        for attempt in range(3):
+        gate = _model_gate(self.name, self.endpoint)
+        transient_attempts = 0
+        rate_limit_attempts = 0
+        max_transient = 2
+        max_rate_limit = 4
+        while True:
             try:
-                return self.request(req)
-            except (ModelConnectionError, ModelResponseError) as exc:
-                if attempt == 2:
+                with gate.acquire(time_budget=self.time_budget):
+                    result = self.request(req)
+                gate.record_success()
+                return result
+            except ModelConnectionError as exc:
+                if exc.status_code == 429:
+                    if rate_limit_attempts >= max_rate_limit:
+                        raise
+                    rate_limit_attempts += 1
+                    delay = gate.record_rate_limit(exc.retry_after)
+                    if self.on_retry:
+                        self.on_retry(f'模型触发限流（HTTP 429），已全局冷静等待 {delay:.1f} 秒后重试（{rate_limit_attempts}/{max_rate_limit}）')
+                    # Global cooldown is already recorded on `gate`; next acquire() waits calmly.
+                    continue
+                if transient_attempts >= max_transient:
                     raise
+                transient_attempts += 1
                 if self.on_retry:
-                    self.on_retry(f'{exc} 正在自动重试（{attempt + 1}/2）')
-                time.sleep(self.time_budget(2 ** attempt))
+                    self.on_retry(f'{exc} 正在自动重试（{transient_attempts}/{max_transient}）')
+                time.sleep(self.time_budget(2 ** (transient_attempts - 1)))
+            except ModelResponseError as exc:
+                if transient_attempts >= max_transient:
+                    raise
+                transient_attempts += 1
+                if self.on_retry:
+                    self.on_retry(f'{exc} 正在自动重试（{transient_attempts}/{max_transient}）')
+                time.sleep(self.time_budget(2 ** (transient_attempts - 1)))
 
     def request(self, req):
         try:
@@ -210,6 +248,7 @@ class ModelClient:
             self.time_budget(150)
         except urllib.error.HTTPError as exc:
             code = exc.code
+            retry_after = exc.headers.get('Retry-After') if exc.headers else None
             exc.close()
             hints = {400: '检查所选模型是否支持图片及 JSON 输出', 401: '检查 API Key 及所属平台',
                      403: '检查模型开通状态和调用权限', 404: '检查模型 ID 或方舟接入点 ID',
@@ -219,8 +258,9 @@ class ModelClient:
                 if self.output_mode == 'json':
                     hints[400] += '；如接口拒绝 JSON 模式，可在高级选项切换输出方式'
             hint = hints.get(code, '可稍后从工作台重试')
-            error = ModelConnectionError if code in (408, 429, 500, 502, 503, 504) else ValueError
-            raise error(f'模型服务返回 HTTP {code}，{hint}。') from None
+            if code in (408, 429, 500, 502, 503, 504):
+                raise ModelConnectionError(f'模型服务返回 HTTP {code}，{hint}。', status_code=code, retry_after=retry_after) from None
+            raise ValueError(f'模型服务返回 HTTP {code}，{hint}。') from None
         except (OSError, http.client.HTTPException):
             raise ModelConnectionError('模型服务连接超时或中断。') from None
         if len(raw) > 2_000_000:

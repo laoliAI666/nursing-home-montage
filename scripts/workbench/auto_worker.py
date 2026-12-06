@@ -57,33 +57,76 @@ class StageError(ValueError):
 class LocalCoordinator:
     def __init__(self, app, read, write):
         self.app, self.read, self.write = app, read, write
-        self.thread = None
+        self._lock = threading.Lock()
+        self._tick_lock = threading.Lock()
+        self.threads = {}
+
+    @property
+    def thread(self):
+        with self._lock:
+            for t in self.threads.values():
+                if t.is_alive():
+                    return t
+        return None
+
+    def _prune_dead_threads(self):
+        with self._lock:
+            dead = [k for k, t in self.threads.items() if not t.is_alive()]
+            for k in dead:
+                self.threads.pop(k, None)
+
+    def _is_row_thread_alive(self, row_id):
+        with self._lock:
+            t = self.threads.get(row_id)
+            return bool(t and t.is_alive())
 
     def tick(self):
         if self.app.workbench_host != 'local':
             return
-        if self.thread and self.thread.is_alive():
+        if not self._tick_lock.acquire(blocking=False):
             return
+        try:
+            self._tick_locked()
+        finally:
+            self._tick_lock.release()
+
+    def _tick_locked(self):
+        self._prune_dead_threads()
         self.app.queue.park_minimax_balance()
-        head = self.app.queue.head() or {}
-        owner = head.get('localExecution')
-        if owner and not head.get('settled'):
-            same_process = owner['pid'] == os.getpid()
-            owner_alive = (bool(self.thread and self.thread.is_alive()) if same_process
-                           else process_alive(owner['pid']))
-            if owner_alive or self.app.channel.has_active(head['id']):
-                return
+        # Recover any orphaned localExecution rows (either crashed thread or previous process).
+        for row in self.app.queue.active_rows():
+            owner = row.get('localExecution')
+            if not owner or row.get('settled'):
+                continue
+            same_process = owner.get('pid') == os.getpid()
+            owner_alive = (self._is_row_thread_alive(row['id']) if same_process
+                           else process_alive(owner.get('pid')))
+            if owner_alive or self.app.channel.has_active(row['id']):
+                continue
             evidence = '独立工作台进程和本阶段子进程均已退出，按已有检查点恢复'
-            self.app.queue.recover(head['id'], head['lease'], evidence, local=owner)
+            try:
+                self.app.queue.recover(row['id'], row['lease'], evidence, local=owner)
+            except ValueError:
+                pass
         if not self.app.models.public()['configured']:
             return
         if getattr(self.app, 'gc', None) and self.app.gc.disk().get('lowDisk'):
             return
-        owner = {'id': uuid.uuid4().hex, 'pid': os.getpid()}
-        row = self.app.queue.claim_next(local=owner)
-        if row:
-            self.thread = threading.Thread(target=self.run, args=(row,), daemon=True)
-            self.thread.start()
+        from job_queue import local_concurrency_limit
+        limit = local_concurrency_limit()
+        for _ in range(limit):
+            with self._lock:
+                alive_count = sum(1 for t in self.threads.values() if t.is_alive())
+            if alive_count >= limit:
+                break
+            owner = {'id': uuid.uuid4().hex, 'pid': os.getpid()}
+            row = self.app.queue.claim_next(local=owner)
+            if not row:
+                break
+            thread = threading.Thread(target=self.run, args=(row,), name=f"worker-{row['id']}", daemon=True)
+            with self._lock:
+                self.threads[row['id']] = thread
+            thread.start()
 
     def run(self, row):
         queue = self.app.queue
@@ -95,7 +138,11 @@ class LocalCoordinator:
         except Exception as exc:
             worker.terminal('failed', self.app.redact(str(exc))[:1000])
         finally:
-            queue.settle(ident, lease, local=row['localExecution'])
+            try:
+                queue.settle(ident, lease, local=row['localExecution'])
+            finally:
+                with self._lock:
+                    self.threads.pop(ident, None)
 
 
 def process_alive(pid):

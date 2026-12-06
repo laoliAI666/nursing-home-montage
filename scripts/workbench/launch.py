@@ -168,8 +168,6 @@ def _launch(project, no_open, host):
         raise RuntimeError(UNAVAILABLE)
     cmd = [sys.executable, str(Path(__file__).with_name("server.py")), "--project", str(project),
            "--port", str(restart_port or 8765), "--fallback-port", "--host", host or "local"]
-    if shutil.which("rtk"):
-        cmd = ["rtk", "proxy", *cmd]
     log_path = data / "server.log"
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     # A double-clicked Windows batch window can close as soon as launch returns.

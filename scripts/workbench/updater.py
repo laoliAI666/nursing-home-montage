@@ -1308,8 +1308,6 @@ class WorkbenchUpdater:
             cleaned_argv = ["--project", project_dir, *cleaned_argv]
 
         cmd = [sys.executable, entry_script, *cleaned_argv]
-        if shutil.which("rtk"):
-            cmd = ["rtk", "proxy", *cmd]
 
         log_path = str(self.app.data / "server.log")
         lock_path = str(self.app.data / "service.lock")

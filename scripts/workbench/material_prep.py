@@ -528,6 +528,8 @@ class MaterialPreparation:
                     stored, details = self._extract_local_asset(ident, asset)
                     probed[asset["id"]] = (stored, details)
 
+                state_lock = threading.Lock()
+
                 def observe_group(group):
                     nonlocal processed
                     candidates = {f"M{i}": a for i, a in enumerate(group, 1)}
@@ -556,6 +558,7 @@ class MaterialPreparation:
                     from media_normalize import classify_media_semantics
                     seen = set()
                     now = time.time()
+                    updates = {}
                     for row in rows:
                         if not isinstance(row, dict):
                             continue
@@ -572,7 +575,7 @@ class MaterialPreparation:
                             scene_type=row.get("sceneType"),
                             generic_safe=row.get("genericSafe") if isinstance(row.get("genericSafe"), bool) else None,
                         )
-                        items[sha] = {
+                        updates[sha] = {
                             "sha256": sha,
                             "kind": asset["kind"],
                             "width": details.get("width"),
@@ -591,15 +594,20 @@ class MaterialPreparation:
                             "editedAt": None,
                         }
                         seen.add(code)
-                        processed += 1
-                    data.update(processed=min(processed, total))
-                    self._save(ident, data)
+                    if updates:
+                        with state_lock:
+                            items.update(updates)
+                            processed += len(updates)
+                            data.update(processed=min(processed, total))
+                            self._save(ident, data)
                     return seen
 
-                for start_idx in range(0, len(media_assets), VISUAL_BATCH_SIZE):
-                    batch = media_assets[start_idx:start_idx + VISUAL_BATCH_SIZE]
-                    data.update(currentName=batch[0]["name"], currentStage="vision", processed=processed)
-                    self._save(ident, data)
+                batches = [media_assets[i:i + VISUAL_BATCH_SIZE] for i in range(0, len(media_assets), VISUAL_BATCH_SIZE)]
+
+                def process_batch(batch):
+                    with state_lock:
+                        data.update(currentName=batch[0]["name"], currentStage="vision", processed=min(processed, total))
+                        self._save(ident, data)
                     done_codes = set()
                     try:
                         done_codes = observe_group(batch)
@@ -607,11 +615,21 @@ class MaterialPreparation:
                         done_codes = set()
                     missing_assets = [a for i, a in enumerate(batch, 1) if f"M{i}" not in done_codes]
                     for single in missing_assets:
-                        data.update(currentName=single["name"], currentStage="vision", processed=processed)
-                        self._save(ident, data)
+                        with state_lock:
+                            data.update(currentName=single["name"], currentStage="vision", processed=min(processed, total))
+                            self._save(ident, data)
                         retry_codes = observe_group([single])
                         if not retry_codes:
                             raise ValueError(f"视觉模型未返回素材「{single['name']}」的画面描述，请点击重试。")
+
+                if len(batches) > 1:
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        futures = [pool.submit(process_batch, batch) for batch in batches]
+                        for fut in futures:
+                            fut.result()
+                elif batches:
+                    process_batch(batches[0])
 
             # Finalize status.
             now = time.time()

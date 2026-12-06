@@ -17,7 +17,7 @@ opts=parser.parse_args()
 ROOT=opts.project.resolve()
 OUT=ROOT/opts.asset_dir
 src=OUT/'avatar-matte.mov'
-def run(args):return subprocess.run(((['rtk','proxy'] if shutil.which('rtk') else [])+list(map(str,args))),check=True,capture_output=True,text=True)
+def run(args):return subprocess.run(list(map(str,args)),check=True,capture_output=True,text=True)
 meta=json.loads(run(['ffprobe','-v','error','-show_entries','stream=width,height,r_frame_rate','-of','json',src]).stdout)['streams'][0]
 iw,ih=meta['width'],meta['height']
 # Keep the full head and upper torso; hands and chair remain below this crop.
@@ -27,9 +27,9 @@ if round(cw*fh/fw)+cy>ih:
     cw=math.floor((ih-cy)*fw/fh);cx=round((iw-cw)/2)
 ch=round(cw*fh/fw)
 assert cy+ch<=ih
-args=([('rtk'),('proxy')] if shutil.which('rtk') else [])+['ffmpeg','-v','error','-i',str(src),'-vf',f'fps=30,crop={cw}:{ch}:{cx}:{cy},scale={fw}:{fh}:flags=lanczos','-f','rawvideo','-pix_fmt','rgba','-']
+args=['ffmpeg','-v','error','-i',str(src),'-vf',f'fps=30,crop={cw}:{ch}:{cx}:{cy},scale={fw}:{fh}:flags=lanczos','-f','rawvideo','-pix_fmt','rgba','-']
 decoder=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-encoder=subprocess.Popen((['rtk','proxy'] if shutil.which('rtk') else [])+['ffmpeg','-y','-v','error','-f','rawvideo','-pix_fmt','rgba','-s',f'{W}x{H}','-r','30','-i','-','-an','-c:v','libvpx-vp9','-pix_fmt','yuva420p','-lossless','1','-auto-alt-ref','0','-metadata:s:v:0','alpha_mode=1',str(OUT/'avatar-outlined.webm')],stdin=subprocess.PIPE,stderr=subprocess.PIPE)
+encoder=subprocess.Popen(['ffmpeg','-y','-v','error','-f','rawvideo','-pix_fmt','rgba','-s',f'{W}x{H}','-r','30','-i','-','-an','-c:v','libvpx-vp9','-pix_fmt','yuva420p','-lossless','1','-auto-alt-ref','0','-metadata:s:v:0','alpha_mode=1',str(OUT/'avatar-outlined.webm')],stdin=subprocess.PIPE,stderr=subprocess.PIPE)
 frames=0;alpha_stats=[]
 try:
     while True:

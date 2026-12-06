@@ -1,6 +1,6 @@
 """Project-scoped orchestration. All media and timings are job data, not skill constants."""
 from pathlib import Path
-import copy,hashlib,json,math,os,re,shutil,subprocess,sys,zipfile
+import copy,hashlib,json,math,os,re,shutil,subprocess,sys,uuid,zipfile
 from narration_timing import MINUTE_TARGET, frame_duration, minute_tempo, within_target
 
 SKILL=Path(__file__).resolve().parent.parent
@@ -9,12 +9,12 @@ import project_config as pc
 def read(p):return json.loads(Path(p).read_text(encoding='utf-8'))
 def write(p,value):
     p=Path(p);p.parent.mkdir(parents=True,exist_ok=True)
-    tmp=p.with_suffix(p.suffix+'.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n', encoding='utf-8');tmp.replace(p)
+    tmp=p.with_name(p.name+'.'+uuid.uuid4().hex[:8]+'.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n', encoding='utf-8');tmp.replace(p)
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 def project_root():return pc.root()
 def run(args,cwd=None,check=True,binary=False,env=None):
-    result=subprocess.run((['rtk','proxy'] if shutil.which('rtk') else [])+list(map(str,args)),cwd=cwd,capture_output=True,text=not binary,encoding=None if binary else "utf-8",env=env)
+    result=subprocess.run(list(map(str,args)),cwd=cwd,capture_output=True,text=not binary,encoding=None if binary else "utf-8",env=env)
     if check and result.returncode:raise RuntimeError(str(result.stderr)[-3500:]+'\n'+str(result.stdout)[-1500:])
     return result
 def probe(path):return json.loads(run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',path]).stdout)
@@ -802,25 +802,71 @@ def _split_hard_and_fuzzy_diffs(diff_list, normalized_text, expected_len):
     return hard, fuzzy
 
 
+_WHISPER_MODEL_CACHE = {}
+_NUMERAL_HINT_RE = re.compile(r'[0-9０-９零一二两三四五六七八九十百千万亿点]+')
+
+
+def merge_initial_asr_hint(prompt, retry_prompt):
+    """Merge non-numeric institution proper-name hint into the first ASR pass to avoid cold retries."""
+    base = str(prompt or '').strip()
+    extra = str(retry_prompt or '').strip()
+    if not extra:
+        return base
+    # Strip any numeral tokens from proper-name hint so numeric alignment remains strictly independent.
+    safe_extra = _NUMERAL_HINT_RE.sub('', extra).strip()
+    if not safe_extra or safe_extra in base:
+        return base
+    return (base + '；' + safe_extra) if base else safe_extra
+
+
+_merge_initial_asr_hint = merge_initial_asr_hint
+
+
 def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
     from faster_whisper import WhisperModel
     import difflib
     from opencc import OpenCC
+    from shared_cache import SharedCache, key_for
     dialect=str((cfg or {}).get('voice',{}).get('dialect') or '').strip().lower()
+    audio_sha=sha(audio)
+    text_sha=digest(text)
     cached=out/'alignment-check.json'
     if cached.exists():
         d=read(cached)
-        if d.get('sha256')==sha(audio) and d.get('textSha256')==digest(text) and d.get('passed') and str(d.get('dialect') or '')==dialect:return d
-    cache=Path.home()/cfg['alignment']['local_cache'];model_path=str(cache) if cache.exists() else cfg['alignment']['model']
-    try:
-        model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=cfg['alignment']['threads'],local_files_only=True)
-    except Exception:
-        model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=cfg['alignment']['threads'])
+        if d.get('sha256')==audio_sha and d.get('textSha256')==text_sha and d.get('passed') and str(d.get('dialect') or '')==dialect:return d
+    cache_dir=Path.home()/cfg['alignment']['local_cache']
+    model_path=str(cache_dir) if cache_dir.exists() else cfg['alignment']['model']
+    threads=int(cfg['alignment']['threads'])
+    model_key=(id(WhisperModel), model_path, threads)
+    model=_WHISPER_MODEL_CACHE.get(model_key)
+    def _get_model():
+        nonlocal model
+        if model is None:
+            try:
+                model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=threads,local_files_only=True)
+            except Exception:
+                model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=threads)
+            _WHISPER_MODEL_CACHE[model_key]=model
+        return model
     cc=OpenCC('t2s');expected=phonemes(text)
+    use_shared_asr=isinstance(WhisperModel, type) and getattr(WhisperModel, '__module__', '').startswith('faster_whisper')
+    shared_asr=SharedCache(project_root()) if use_shared_asr else None
+    model_id=str(cfg['alignment'].get('model') or model_path)
     def recognize(hint, hotwords=None):
-        opts={'hotwords': hotwords} if hotwords else {}
-        parts,_=model.transcribe(str(audio),language='zh',beam_size=5,word_timestamps=True,vad_filter=False,initial_prompt=hint or None,**opts)
-        rows=[{'start':s.start,'end':s.end,'text':cc.convert(s.text),'words':[{'word':cc.convert(w.word),'start':w.start,'end':w.end,'probability':w.probability} for w in s.words or []]} for s in parts]
+        asr_key=key_for({'audioSha256':audio_sha,'dialect':dialect,'model':model_id,'compute':'int8','beam':5,'prompt':hint or '','hotwords':hotwords or ''})
+        def _produce():
+            opts={'hotwords': hotwords} if hotwords else {}
+            parts,_=_get_model().transcribe(str(audio),language='zh',beam_size=5,word_timestamps=True,vad_filter=False,initial_prompt=hint or None,**opts)
+            seg_rows=[{'start':s.start,'end':s.end,'text':cc.convert(s.text),'words':[{'word':cc.convert(w.word),'start':w.start,'end':w.end,'probability':w.probability} for w in s.words or []]} for s in parts]
+            return {'segments':seg_rows}
+        if shared_asr is not None:
+            try:
+                payload,_=shared_asr.memo('asr',asr_key,_produce)
+                rows=payload['segments']
+            except Exception:
+                rows=_produce()['segments']
+        else:
+            rows=_produce()['segments']
         recognized=''.join(r['text'] for r in rows);actual=phonemes(recognized)
         differences=[{'op':tag,'expected':expected[x:y],'recognized':actual[u:v],'expectedRange':[x,y]} for tag,x,y,u,v in difflib.SequenceMatcher(None,expected,actual,autojunk=False).get_opcodes() if tag!='equal']
         return rows,recognized,differences
@@ -840,7 +886,7 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
                 dialect_ok,dialect_report=r_ok,r_rep
         passed=bool(expected) and dialect_ok
         method=f'local faster-whisper medium dialect ({dialect}) low-interrupt alignment (hard anti-skip gate, soft review warnings)'
-        result={'sha256':sha(audio),'textSha256':digest(text),'dialect':dialect,'alignmentMode':'dialect','expected':text,'recognized':recognized,'differences':diff,'dialectCheck':dialect_report,'passed':passed,'method':method,'humanListeningPerformed':False,'segments':rows}
+        result={'sha256':audio_sha,'textSha256':text_sha,'dialect':dialect,'alignmentMode':'dialect','expected':text,'recognized':recognized,'differences':diff,'dialectCheck':dialect_report,'passed':passed,'method':method,'humanListeningPerformed':False,'segments':rows}
         if dialect_report and dialect_report.get('warnings'):
             result['reviewWarnings']=list(dialect_report['warnings'])
         if first_diff is not None:result['properNameRetry']={'firstDifferences':first_diff,'prompt':retry_prompt}
@@ -998,8 +1044,10 @@ def voice(job,reuse=None):
     s=read(out/'run.json');raw=Path(s['tts']['file'])
     audio,timing=fit_voice_duration(raw,out,cfg,target)
     if 'durationAdjustmentRequired' in timing:return timing
+    inst_hint=institution_asr_hint(plan)
+    initial_asr_prompt=merge_initial_asr_hint(plan.get('asrPrompt',''), inst_hint)
     try:
-        alignment=align_audio(audio,text,out,cfg,plan.get('asrPrompt',''),retry_prompt=institution_asr_hint(plan))
+        alignment=align_audio(audio,text,out,cfg,initial_asr_prompt,retry_prompt=inst_hint)
     except SpeechAlignmentError:
         # Re-synthesize once only for a confirmed transcript mismatch. Preserve
         # the original audio and QA; keep the approved wording and all gates.
@@ -1014,14 +1062,14 @@ def voice(job,reuse=None):
         s=read(out/'run.json');raw=Path(s['tts']['file'])
         audio,timing=fit_voice_duration(raw,out,cfg,target)
         if 'durationAdjustmentRequired' in timing:return timing
-        alignment=align_audio(audio,text,out,cfg,plan.get('asrPrompt',''),retry_prompt=institution_asr_hint(plan))
+        alignment=align_audio(audio,text,out,cfg,initial_asr_prompt,retry_prompt=inst_hint)
     if s.get('qa_status') not in ('passed','reviewed'):
         evidence=out/'alignment-check.json'
         if audio != raw:
             # The speech provider's original receipt and review keep their own audio hash.
             original_check=out/'original-check'
             original_check.mkdir(exist_ok=True)
-            align_audio(raw,text,original_check,cfg,plan.get('asrPrompt',''),retry_prompt=institution_asr_hint(plan))
+            align_audio(raw,text,original_check,cfg,initial_asr_prompt,retry_prompt=inst_hint)
             evidence=original_check/'alignment-check.json'
         r=engine(job,['review',out,'--note','Independent medium model phoneme and word check passed; no human listening claimed.','--evidence',evidence])
         if r.returncode:raise RuntimeError(r.stdout)

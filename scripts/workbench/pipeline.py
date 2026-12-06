@@ -3,12 +3,14 @@
 This worker runs inside the authorized local service. It never starts an LLM,
 accepts arbitrary shell text, or declares a visual review on the Agent's behalf.
 """
+import contextlib
 import hashlib
 import html
 import json
 import os
 from pathlib import Path
 import re
+import threading
 
 from duration import measured_duration
 from narration_timing import duration_rule, within_target
@@ -44,7 +46,7 @@ STEP_TIMEOUTS = {
     'preflight': 300,
     'voice': 720,
     'build': 300,
-    'avatars': 240,
+    'avatars': 300,
     'cutouts': 900,
     'cover': 300,
     'carve': 300,
@@ -60,6 +62,12 @@ STEP_TIMEOUTS = {
 STEP_STALL_TIMEOUTS = {
     'voice': 180,
 }
+
+# Local CPU/memory-heavy steps share 1 slot to prevent OOM when 2 videos run in parallel.
+HEAVY_LOCAL_STEPS = frozenset({
+    'voice', 'cutouts', 'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
+})
+AVATAR_WAIT_SECONDS = 180
 
 
 def _rotate_log(path, keep=3):
@@ -173,16 +181,60 @@ class Pipeline:
             uv_cache_dir=self.app.data / 'uv-cache',
         )
 
+    def _slot_for(self, action):
+        if action in HEAVY_LOCAL_STEPS:
+            slot = getattr(self.app, 'heavy_slot', None)
+            return slot, '等待本地计算/渲染槽位（另一条视频正在占用）'
+        return None, ''
+
+    @contextlib.contextmanager
+    def _hold_slot(self, row, lease, slot, wait_label, *, phase=0):
+        if slot is None:
+            yield
+            return
+        acquired = slot.acquire(blocking=False)
+        if not acquired:
+            last_report = time.monotonic()
+            try:
+                self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
+            except ValueError:
+                raise
+            while not acquired:
+                acquired = slot.acquire(timeout=0.5)
+                if acquired:
+                    break
+                self.app.queue.expire_head()
+                current = self.app.queue.item(row['id'])
+                if current.get('lease') != lease or current['status'] != 'running' or getattr(self.app, 'exiting', False):
+                    raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
+                now_mono = time.monotonic()
+                if now_mono - last_report >= 60:
+                    self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
+                    last_report = now_mono
+        try:
+            yield
+        finally:
+            slot.release()
+
+    def _avatar_wait_seconds(self, entry):
+        try:
+            if '0..300' in Path(entry).read_text(encoding='utf-8', errors='ignore'):
+                return AVATAR_WAIT_SECONDS
+        except OSError:
+            pass
+        return 45
+
     def invoke(self, row, lease, action, extra=None, job=None, cli_args=None):
         if self.invoke_override: return self.invoke_override(row, lease, action, extra or [], job)
         job = Path(job or row['job'])
         if action == 'repair-audio-peak':
+            entry = None
             args = [sys.executable, str(Path(__file__).with_name('audio_peak.py')), str(job)]
         else:
-            args = self.command(self.engine(job), *(cli_args or [action, job, *(extra or [])]))
+            entry = self.engine(job)
+            args = self.command(entry, *(cli_args or [action, job, *(extra or [])]))
         if action == 'setup': args.append('--install')
-        if action == 'avatars': args += ['--wait-seconds','45']
-        if shutil.which('rtk'): args = ['rtk','proxy',*args]
+        if action == 'avatars': args += ['--wait-seconds', str(self._avatar_wait_seconds(entry))]
         env = {**os.environ, 'MONTAGE_PROJECT_ROOT':str(self.app.project),
                'MONTAGE_WORKBENCH_MODE':getattr(self.app, 'deploy_mode', 'local'),
                'UV_CACHE_DIR':str(self.app.data / 'uv-cache'),
@@ -211,51 +263,53 @@ class Pipeline:
         _rotate_log(stderr, keep=3)
         receipt=owner/'pipeline-process.json'
         lock_path=owner/'pipeline.lock'
+        slot, wait_label = self._slot_for(action)
         from proc_lock import hold_lock
-        with hold_lock(lock_path, nonblocking=True) as acquired:
-            if not acquired:
-                raise ValueError('上次本地执行进程尚未确认退出，不能重复启动阶段')
-            with stdout.open('w') as out, stderr.open('w') as err:
-                process = subprocess.Popen(args, cwd=self.app.project, env=env, stdout=out, stderr=err,start_new_session=sys.platform!='win32')
-                self.write(receipt,{'pid':process.pid,'state':'running','action':action,'leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'started':time.time()})
-                last_report = time.monotonic()
-                step_timeout = STEP_TIMEOUTS.get(action, 600)
-                stall_timeout = STEP_STALL_TIMEOUTS.get(action)
-                deadline = last_report + step_timeout
-                last_progress = last_report
-                last_sig = _activity_signature(job, action, stdout, stderr) if stall_timeout else None
-                while process.poll() is None:
-                    self.app.queue.expire_head()
-                    current = self.app.queue.item(row['id'])
-                    now_mono = time.monotonic()
-                    if stall_timeout:
-                        sig = _activity_signature(job, action, stdout, stderr)
-                        if sig != last_sig:
-                            last_sig = sig
-                            last_progress = now_mono
-                    timed_out = deadline is not None and now_mono >= deadline
-                    stalled = bool(stall_timeout and (now_mono - last_progress) >= stall_timeout)
-                    exiting = bool(getattr(self.app, 'exiting', False))
-                    if current.get('lease') != lease or current['status']!='running' or timed_out or stalled or exiting:
-                        stop_process(process)
-                        self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'timedOut':bool(timed_out or stalled),'stalled':bool(stalled),'ended':time.time()})
-                        if (timed_out or stalled) and current['status']=='running':
-                            if action == 'inventory':
-                                raise PreparationTimeout('素材准备超时。')
-                            if stalled:
-                                raise StepTimeout(f'{action} 阶段连续 {stall_timeout} 秒无新进展，已终止进程（已有分块缓存将自动续传）。')
-                            raise StepTimeout(f'{action} 阶段超过 {step_timeout} 秒未返回，已终止进程。')
-                        raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
-                    if now_mono-last_report >= 60:
-                        try:
-                            self.app.queue.report(row['id'],lease,PHASE.get(action,0),'running','仍在执行本地步骤：'+action)
-                        except ValueError:
+        with self._hold_slot(row, lease, slot, wait_label, phase=PHASE.get(action, 0)):
+            with hold_lock(lock_path, nonblocking=True) as acquired:
+                if not acquired:
+                    raise ValueError('上次本地执行进程尚未确认退出，不能重复启动阶段')
+                with stdout.open('w') as out, stderr.open('w') as err:
+                    process = subprocess.Popen(args, cwd=self.app.project, env=env, stdout=out, stderr=err,start_new_session=sys.platform!='win32')
+                    self.write(receipt,{'pid':process.pid,'state':'running','action':action,'leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'started':time.time()})
+                    last_report = time.monotonic()
+                    step_timeout = STEP_TIMEOUTS.get(action, 600)
+                    stall_timeout = STEP_STALL_TIMEOUTS.get(action)
+                    deadline = last_report + step_timeout
+                    last_progress = last_report
+                    last_sig = _activity_signature(job, action, stdout, stderr) if stall_timeout else None
+                    while process.poll() is None:
+                        self.app.queue.expire_head()
+                        current = self.app.queue.item(row['id'])
+                        now_mono = time.monotonic()
+                        if stall_timeout:
+                            sig = _activity_signature(job, action, stdout, stderr)
+                            if sig != last_sig:
+                                last_sig = sig
+                                last_progress = now_mono
+                        timed_out = deadline is not None and now_mono >= deadline
+                        stalled = bool(stall_timeout and (now_mono - last_progress) >= stall_timeout)
+                        exiting = bool(getattr(self.app, 'exiting', False))
+                        if current.get('lease') != lease or current['status']!='running' or timed_out or stalled or exiting:
                             stop_process(process)
-                            self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'ended':time.time()})
-                            raise
-                        last_report=now_mono
-                    time.sleep(.5)
-            self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'returnCode':process.returncode,'ended':time.time()})
+                            self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'timedOut':bool(timed_out or stalled),'stalled':bool(stalled),'ended':time.time()})
+                            if (timed_out or stalled) and current['status']=='running':
+                                if action == 'inventory':
+                                    raise PreparationTimeout('素材准备超时。')
+                                if stalled:
+                                    raise StepTimeout(f'{action} 阶段连续 {stall_timeout} 秒无新进展，已终止进程（已有分块缓存将自动续传）。')
+                                raise StepTimeout(f'{action} 阶段超过 {step_timeout} 秒未返回，已终止进程。')
+                            raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
+                        if now_mono-last_report >= 60:
+                            try:
+                                self.app.queue.report(row['id'],lease,PHASE.get(action,0),'running','仍在执行本地步骤：'+action)
+                            except ValueError:
+                                stop_process(process)
+                                self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'cancelled':True,'ended':time.time()})
+                                raise
+                            last_report=now_mono
+                        time.sleep(.5)
+                self.write(receipt,{'pid':process.pid,'state':'exited','action':action,'returnCode':process.returncode,'ended':time.time()})
         try: result = json.loads(stdout.read_text())
         except ValueError: result = {'error':self.app.redact(stderr.read_text()[-1500:] or stdout.read_text()[-1500:])}
         return process.returncode, result
@@ -318,42 +372,50 @@ class Pipeline:
                     self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
                     return {'state':'needs_review','gate':step,'job':str(job),'phase':PHASE[step]}
             else:
-                self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)
-                try:
-                    code,result=self.invoke(row,lease,step)
-                except StepTimeout as exc:
-                    return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
-                    return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
-                if not code and step == 'voice':
-                    if tempo := result.get('tempoAdjustment'):
-                        self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
-                                       f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
-                    voice_warnings = (
-                        result.get('reviewWarnings')
-                        or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
-                        or []
-                    )
-                    if isinstance(voice_warnings, list) and voice_warnings:
-                        self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
-                        for note in voice_warnings:
-                            if str(note).strip():
-                                self.app.event(row['taskId'], str(note), 'warning')
-                    elif 'voice' in self.read(job / 'review-notices.json', {}):
-                        self.save_notices(job, 'voice', [])
-                    self.calibrate_person_pace(job)
-                while (code==2 or result.get('pending')) and time.monotonic()+10<deadline:
-                    # Poll the same registered provider task; no model round trip.
-                    time.sleep(max(0, min(5, current.get('deadline', float('inf')) - time.time())))
-                    current=self.row(ident,lease)
-                    if current['status']=='stopping':self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
+                avatar_slot = getattr(self.app, 'avatar_slot', None) if step == 'avatars' else None
+                with self._hold_slot(row, lease, avatar_slot, '等待数字人并发槽位（另一条视频正在生成）', phase=PHASE[step]):
+                    self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)
                     try:
                         code,result=self.invoke(row,lease,step)
                     except StepTimeout as exc:
                         return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                if code==2 or result.get('pending'):
-                    self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
-                    return {'state':'pending','step':step,'result':result}
+                    if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
+                        return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
+                    if not code and step == 'voice':
+                        if tempo := result.get('tempoAdjustment'):
+                            self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
+                                           f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
+                        voice_warnings = (
+                            result.get('reviewWarnings')
+                            or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
+                            or []
+                        )
+                        if isinstance(voice_warnings, list) and voice_warnings:
+                            self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
+                            for note in voice_warnings:
+                                if str(note).strip():
+                                    self.app.event(row['taskId'], str(note), 'warning')
+                        elif 'voice' in self.read(job / 'review-notices.json', {}):
+                            self.save_notices(job, 'voice', [])
+                        self.calibrate_person_pace(job)
+                    poll_deadline = (
+                        time.monotonic() + min(2400.0, max(60.0, float(current.get('deadline', float('inf')) - time.time())))
+                        if step == 'avatars'
+                        else deadline
+                    )
+                    is_pending = lambda c, res: bool(isinstance(res, dict) and res.get('pending'))
+                    while is_pending(code, result) and time.monotonic()+10<poll_deadline:
+                        # Poll the same registered provider task; no model round trip.
+                        time.sleep(max(0, min(5, current.get('deadline', float('inf')) - time.time())))
+                        current=self.row(ident,lease)
+                        if current['status']=='stopping':self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
+                        try:
+                            code,result=self.invoke(row,lease,step)
+                        except StepTimeout as exc:
+                            return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
+                    if is_pending(code, result):
+                        self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
+                        return {'state':'pending','step':step,'result':result}
                 if code and step == 'check':
                     if self.fit_overflowing_headers(job):
                         self.app.event(row['taskId'], '片中标题或机构名超出画布，已适配宽度并重新检查。')
