@@ -2008,6 +2008,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, Management(self.app, read, write).dispatch(action, v))
 
             # Works deletion
+            if url.path == '/api/products/batch-delete':
+                self.require_perm(actor, "works.delete")
+                if v.get('confirm') is not True:
+                    raise ValueError('请确认永久删除所选成品')
+                result = self.app.archive.delete_products(v.get('items'))
+                done = result['deleted']
+                if done:
+                    labels = '、'.join(f"{x['taskId']}:{x['index'] + 1}" for x in done[:5])
+                    self.app.auth.log_audit(actor, action="works.delete", resource_type="product", resource_id=f"batch:{len(done)}", summary=f"批量永久删除 {len(done)} 条成品：{labels}{' 等' if len(done) > 5 else ''}", detail={"count": len(done), "failed": len(result['failed']), "items": done}, ip=ip)
+                return self.reply(200, result)
             match = re.fullmatch(r'/api/products/([a-f0-9]{12})/(\d+)/delete', url.path)
             if match:
                 self.require_perm(actor, "works.delete")

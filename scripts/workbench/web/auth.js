@@ -562,7 +562,7 @@ function applyPagePermissions() {
     hide('a[href^="#video/"], [data-action="edit-cover"]');
   }
   if (!window.hasPerm('works.delete')) {
-    hide('[data-action="delete-product"]');
+    hide('[data-action="delete-product"], [data-action="delete-selected-works"]');
   }
 
   // Publish permissions

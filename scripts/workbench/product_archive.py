@@ -8,6 +8,8 @@ import threading
 import time
 import uuid
 
+MAX_BATCH_DELETE = 200
+
 
 def sha(path):
     h=hashlib.sha256()
@@ -971,6 +973,29 @@ class ProductArchive:
                 self.app.update(ident, productDeletions={**deletions, str(index): 'deleted'})
             if hasattr(self.app, 'store'):
                 self.app.store.sync_archive(ident)
+
+    def delete_products(self, items):
+        """Delete many products one by one; a failing item never blocks the rest."""
+        if not isinstance(items, list) or not items:
+            raise ValueError('请先勾选要删除的成品')
+        if len(items) > MAX_BATCH_DELETE:
+            raise ValueError(f'单次最多删除 {MAX_BATCH_DELETE} 条成品，请分批操作')
+        targets = []
+        for item in items:
+            ident = str((item or {}).get('taskId') or '') if isinstance(item, dict) else ''
+            index = item.get('index') if isinstance(item, dict) else None
+            if not re.fullmatch(r'[a-f0-9]{12}', ident) or isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                raise ValueError('所选成品参数无效')
+            if (ident, index) not in targets:
+                targets.append((ident, index))
+        deleted, failed = [], []
+        for ident, index in targets:
+            try:
+                self.delete_product(ident, index)
+                deleted.append({'taskId': ident, 'index': index})
+            except (ValueError, OSError) as exc:
+                failed.append({'taskId': ident, 'index': index, 'error': str(exc) or '删除失败'})
+        return {'deleted': deleted, 'failed': failed}
 
     def roots(self,task):
         ident=task['id'];self.app.task_path(ident)

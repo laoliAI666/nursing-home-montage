@@ -233,7 +233,7 @@ function renderPagedWorkCard(item) {
   const canPublish = !item.deletionPending;
   const topBar = canPublish
     ? `<div class="work-publish-top">
-        <label class="work-publish-checkbox"><input type="checkbox" data-publish-select-paged="${E(item.key)}" ${selected ? 'checked' : ''}><span>勾选发布</span></label>
+        <label class="work-publish-checkbox"><input type="checkbox" data-publish-select-paged="${E(item.key)}" ${selected ? 'checked' : ''}><span>勾选</span></label>
         <button type="button" class="text-button" data-action="quick-publish-paged" data-publish-key="${E(item.key)}">${icon('send')} 发布</button>
       </div>`
     : `<div class="work-publish-top"><span class="publish-chip">删除中</span></div>`;
@@ -265,7 +265,7 @@ function worksListHeaderHtml(pageItems) {
   const publishable = (pageItems || []).filter(x => !x.deletionPending);
   const allChecked = publishable.length > 0 && publishable.every(x => publishSelection.has(x.key));
   return `<div class="works-list-head" role="row">
-    <div class="work-list-select"><input type="checkbox" data-works-select-all-head aria-label="全选本页可发布" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}></div>
+    <div class="work-list-select"><input type="checkbox" data-works-select-all-head aria-label="全选本页成品" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}></div>
     <div class="work-list-col-title">标题</div>
     <div class="work-list-col-time">时间</div>
     <div class="work-list-col-status">发布状态</div>
@@ -290,7 +290,7 @@ function renderPagedWorkRow(item) {
 
   return `<div class="work-list-row ${selected ? 'is-publish-selected' : ''}" role="row" data-work-key="${E(item.key)}">
     <div class="work-list-select">
-      ${!item.deletionPending ? `<input type="checkbox" data-publish-select-paged="${E(item.key)}" aria-label="勾选发布 ${E(item.title)}" ${selected ? 'checked' : ''}>` : ''}
+      ${!item.deletionPending ? `<input type="checkbox" data-publish-select-paged="${E(item.key)}" aria-label="勾选 ${E(item.title)}" ${selected ? 'checked' : ''}>` : ''}
     </div>
     <div class="work-list-title-cell">
       ${item.deletionPending
@@ -351,8 +351,9 @@ function worksPagedToolbarHtml(pageItems) {
   const allChecked = publishable.length > 0 && publishable.every(x => publishSelection.has(x.key));
   const selectedCount = publishSelection.size;
   const viewMode = pagerState.works.viewMode || 'grid';
+  const canDelete = !window.hasPerm || window.hasPerm('works.delete');
   return `<div class="works-publish-bar">
-    <label class="works-publish-check-all"><input type="checkbox" id="works-select-page-publish" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}><span>全选本页可发布（${publishable.length}）</span></label>
+    <label class="works-publish-check-all"><input type="checkbox" id="works-select-page-publish" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}><span>全选本页（${publishable.length}）</span></label>
     <button type="button" class="text-button" data-action="select-unpublished-page-works" ${publishable.length ? '' : 'disabled'}>只选本页未发布</button>
     ${selectedCount ? '<button type="button" class="text-button" data-action="clear-publish-selection">清空已选</button>' : ''}
     <span class="publish-bar-count">已跨页勾选 <strong>${selectedCount}</strong> 条成品</span>
@@ -360,9 +361,68 @@ function worksPagedToolbarHtml(pageItems) {
       <button type="button" data-action="works-view-mode" data-view="grid" class="${viewMode === 'grid' ? 'active' : ''}" aria-pressed="${viewMode === 'grid'}">${icon('grid')} 平铺</button>
       <button type="button" data-action="works-view-mode" data-view="list" class="${viewMode === 'list' ? 'active' : ''}" aria-pressed="${viewMode === 'list'}">${icon('text')} 列表</button>
     </div>
+    ${canDelete ? `<button type="button" class="danger-button" data-action="delete-selected-works" ${selectedCount ? '' : 'disabled'}>删除所选（${selectedCount}）</button>` : ''}
     <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布所选（${selectedCount}）</button>
     <a class="secondary" href="#publish">查看发布任务</a>
   </div>`;
+}
+
+function openBatchDeleteWorks(opener) {
+  const items = [...publishSelection.values()].filter(x => x && x.taskId && !x.deletionPending);
+  if (!items.length) {
+    notify('请先勾选要删除的成品', true);
+    return;
+  }
+  const shown = items.slice(0, 10);
+  const dialog = managementDialog(`永久删除 ${items.length} 条成品`, opener);
+  const body = dialog.querySelector('.management-dialog-content');
+  body.innerHTML = `<p class="acceptance-note">以下成品的成片、封面、发布文案和发布包都将永久删除，无法恢复。已提交的平台发布记录不受影响。</p>
+    <ul class="management-preview">${shown.map(x => `<li><strong>${E(x.title || '未命名成品')}</strong><p class="subtle">${E([x.institutionName, x.personName].filter(Boolean).join(' · '))}</p></li>`).join('')}${items.length > shown.length ? `<li class="subtle">… 另有 ${items.length - shown.length} 条</li>` : ''}</ul>
+    <p class="inline-error" role="alert"></p>
+    <div class="acceptance-actions"><button type="button" class="secondary" data-close>取消</button><button type="button" class="danger-button" data-confirm>永久删除 ${items.length} 条</button></div>`;
+  const cancel = body.querySelector('[data-close]'), confirm = body.querySelector('[data-confirm]'), alertSlot = body.querySelector('[role=alert]');
+  dialog.addEventListener('cancel', event => {
+    if (confirm.disabled) event.preventDefault();
+  });
+  cancel.onclick = () => dialog.close();
+  cancel.focus();
+  confirm.onclick = () =>
+    busy(confirm, async () => {
+      alertSlot.textContent = '';
+      cancel.disabled = true;
+      let result;
+      try {
+        result = await api('/api/products/batch-delete', {
+          confirm: true,
+          items: items.map(x => ({ taskId: x.taskId, index: Number(x.index) })),
+        });
+      } catch (err) {
+        alertSlot.textContent = err.message;
+        cancel.disabled = false;
+        return;
+      }
+      const deleted = new Set((result.deleted || []).map(x => `${x.taskId}:${x.index}`));
+      for (const [key, x] of [...publishSelection.entries()]) {
+        if (deleted.has(`${x.taskId}:${x.index}`)) publishSelection.delete(key);
+      }
+      try {
+        await refresh(false, true);
+        institutionCache.clear();
+      } catch {}
+      if (route === 'works') loadWorksPage(false);
+      const failed = result.failed || [];
+      if (!failed.length) {
+        dialog.close();
+        notify(`已永久删除 ${deleted.size} 条成品`);
+        return;
+      }
+      const titleOf = f => items.find(x => x.taskId === f.taskId && Number(x.index) === f.index)?.title || `任务 ${f.taskId} 第 ${f.index + 1} 条`;
+      body.innerHTML = `<p class="acceptance-note">已删除 ${deleted.size} 条，${failed.length} 条未能删除（仍保留勾选，可处理后重试）：</p>
+        <ul class="management-preview">${failed.map(f => `<li><strong>${E(titleOf(f))}</strong><p class="inline-error">${E(f.error)}</p></li>`).join('')}</ul>
+        <div class="acceptance-actions"><button type="button" class="secondary" data-close>知道了</button></div>`;
+      body.querySelector('[data-close]').onclick = () => dialog.close();
+      body.querySelector('[data-close]').focus();
+    });
 }
 
 async function loadWorksPage(resetPage = false) {
@@ -706,6 +766,10 @@ document.addEventListener('click', e => {
     );
     items.forEach(x => publishSelection.set(x.key, x));
     paintWorksPaginated();
+    return;
+  }
+  if (action === 'delete-selected-works') {
+    openBatchDeleteWorks(btn);
     return;
   }
   if (action === 'clear-publish-selection') {
