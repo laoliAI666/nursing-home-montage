@@ -484,12 +484,14 @@ class WorkbenchUpdater:
 
             # 4. Voice cloning / training
             try:
-                people_cfg = (app.pc.load() or {}).get("people") or {}
-                for ident, p in people_cfg.items():
+                cfg = app.pc.load()
+                people_cfg = cfg.get("people") or {}
+                for ident in app.voice_training.training_ids(cfg):
                     if app.voice_training.active(ident):
+                        name = people_cfg.get(ident, {}).get('name')
                         blockers.append({
                             "kind": "音色复刻",
-                            "title": f"数字人「{p.get('name') or ident}」音色复刻",
+                            "title": f"数字人「{name}」音色复刻" if name else "正在复刻数字人音色",
                             "detail": "正在上传录音样本并训练专属音色",
                             "route": "#people",
                         })

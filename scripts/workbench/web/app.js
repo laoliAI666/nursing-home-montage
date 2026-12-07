@@ -546,17 +546,17 @@ function agentStatusBlock() {
   const a = state.config.agent;
   return `<div class="agent-status-box"><span>${icon('clapper')}</span><div><strong>${a.uncertain ? '等待进度回传' : a.state === 'connected' ? a.label+' 已连接' : a.installed ? '已检测到 Agent' : '等待宿主连接'}</strong><p>${E(a.message)}</p></div><button type="button" class="secondary" data-action="check-agent">${icon('retry')}检查连接</button></div>${a.probe==='passed' ? '<p class="saved-mark">网页提交 → Agent 接收 → 回传进度，连接自检已通过。</p>' : ['pending','claimed'].includes(a.probe) ? '<p class="form-help">连接自检中，正在等待 Agent 回传…</p>' : ''}${a.state !== 'connected' ? `<div class="inline-note"><strong>只需在 Agent 发送一次这句话</strong><p style="margin:8px 0 12px">${E(a.instruction)}</p><button type="button" class="secondary" data-action="copy-agent">复制连接指令 ${icon('text')}</button> <p style="margin:10px 0 0">Agent 接上后，这里自动变为已连接。之后直接在网页点“开始制作”。</p></div>` : ''}`;
 }
-async function showVoiceSlots(opener, person) {
-  const dialog=managementDialog(person?'选择复刻用的音色':'火山音色槽位',opener);
+async function showVoiceSlots(opener, draft) {
+  const dialog=managementDialog(draft?'选择复刻用的音色':'火山音色槽位',opener);
   const body=dialog.querySelector('.management-dialog-content');
   const close='<form method="dialog"><button class="secondary" type="submit">关闭</button></form>';
   try{
-    const project=person?undefined:$('#voice-project')?.value;
-    const {slots}=await api('/api/voice-slots',{person,project});
+    const project=draft?undefined:$('#voice-project')?.value;
+    const {slots}=await api('/api/voice-slots',{person:draft?.personId,project,draft:Boolean(draft)});
     const empty=slots.filter(slot=>slot.empty&&slot.selectable).length;
     const label=slot=>[slot.id,slot.status,slot.owner?`已绑定 ${slot.owner}`:'',slot.remaining==null?'':`还可复刻 ${slot.remaining} 次`].filter(Boolean).join(' · ');
     body.innerHTML=`<p class="form-help">共 ${slots.length} 个槽位，${empty} 个空槽位可用。</p>`;
-    if(!person){
+    if(!draft){
       body.insertAdjacentHTML('beforeend',`<ul>${slots.map(slot=>`<li>${E(label(slot))}</li>`).join('')}</ul>${close}`);
       return;
     }
@@ -574,16 +574,15 @@ async function showVoiceSlots(opener, person) {
     const update=()=>{
       const slot=current(), overwrites=Boolean(slot&&!slot.empty);
       warning.hidden=consent.hidden=!overwrites;
-      warning.textContent=overwrites?(slot.owner?`复刻会覆盖这个槽位里「${slot.owner}」原来的声音，并将槽位绑定到当前人物。`:'复刻会覆盖这个槽位原来的声音。'):'';
+      warning.textContent=overwrites?'复刻会覆盖这个槽位原来的声音。':'';
       submit.disabled=overwrites?!checkbox.checked:!slot&&!empty;
     };
     select.addEventListener('change',()=>{checkbox.checked=false;update();});
     checkbox.addEventListener('change',update);
     submit.addEventListener('click',()=>busy(submit,async()=>{
       try{
-        await api(`/api/people/${encodeURIComponent(person)}/voice-training`,{provider:'volcengine',slot:select.value,overwrite:checkbox.checked});
         dialog.close();
-        await refresh();
+        await draft.submit(select.value, checkbox.checked);
       }catch(error){body.querySelector('[role="alert"]').textContent=error.message;}
     }));
     update();
@@ -593,93 +592,192 @@ async function showVoiceSlots(opener, person) {
 function personVoicePlatform(person) {
   return person.voice_provider||(person.speaker?'volcengine':state.config.voice.provider);
 }
-function voiceUploadControl(person, label, provider='') {
-  return `<input type="file" id="person-voice-file" data-person="${E(person.id)}" data-provider="${provider}" accept=".wav,.mp3,.m4a,.aac,.flac,.ogg" hidden><button type="button" class="secondary" data-action="pick-voice-sample">${icon('plus')} ${label}</button>`;
+const personVoiceDrafts = new WeakMap();
+const activeVoiceStates = ['queued', 'checking', 'submitting', 'training'];
+function personVoiceChoice(form) {
+  const provider = form.elements.person_voice_provider.value;
+  const model = provider === 'aliyun' ? form.elements.person_aliyun_model.value : '';
+  return {provider, model, key:model ? provider + ':' + model : provider};
 }
 function voiceMissingSampleNotice(options, targetLabel) {
-  const boundLabel = voicePlatforms[options.boundProvider] || '原平台';
-  return `<div class="person-voice-notice" role="status">
-    <strong>暂未检测到本地录音样本，需先准备录音才能复刻</strong>
-    <p>${options.canGenerateFromBound
-      ? `该数字人当前仅绑定了已有${E(boundLabel)}音色，本地未保存原始录音。请上传 10–20 秒单人录音（推荐），或点击下方「用当前${E(boundLabel)}音色生成参考录音」一键提取后再点「复刻」。`
-      : `请先上传一段 10–20 秒清晰单人朗读录音（最长 60 秒），上传完成后「复刻」按钮会自动可用并提交给${E(targetLabel)}。`}</p>
-  </div>`;
+  return options?.canGenerateFromBound
+    ? '可上传单人录音，或从当前音色生成 ' + targetLabel + ' 的参考录音。'
+    : '请先上传一段清晰的单人录音。';
 }
-function minimaxVoiceSwitch(person, voice) {
-  const options=voice.minimaxSwitch;
-  const issue=['failed','paused'].includes(voice.state);
-  const boundLabel=voicePlatforms[options.boundProvider]||'火山语音';
-  const readyToClone=Boolean(options.canStart&&options.hasSample);
-  const disabledTip=!options.canStart?'当前有复刻任务正在处理，请等待结果返回':'请先上传录音或用当前音色生成参考录音后再复刻';
-  return `<div class="person-voice">
-    <p class="form-help">当前使用火山音色。MiniMax 复刻成功后会自动切换。</p>
-    ${options.started&&voice.message?`<p class="${issue?'inline-error':'form-help'}" role="status">${E(voice.message)}</p>`:''}
-    ${options.canUpload&&!options.hasSample?voiceMissingSampleNotice(options,'MiniMax'):''}
-    ${options.canUpload&&options.hasSample?'<p class="form-help">已准备好本地录音样本，可直接复刻，也可以更换录音。</p>':''}
-    ${!state.config.voice.minimaxConfigured?'<p class="form-help">复刻前请到<a href="#settings">设置</a>保存 MiniMax API Key。</p>':''}
-    <div class="person-voice-actions">
-      ${options.canUpload?voiceUploadControl(person,options.hasSample?'更换录音':'上传录音','minimax'):''}
-      ${options.canUpload&&options.canGenerateFromBound&&!options.hasSample?`<button type="button" class="secondary" data-action="generate-voice-sample" data-id="${E(person.id)}" data-provider="minimax">用当前${E(boundLabel)}音色生成参考录音</button>`:''}
-      <button type="button" class="secondary" data-action="start-voice-training" data-id="${E(person.id)}" data-provider="minimax"
-        ${readyToClone?'':`disabled title="${E(disabledTip)}"`}>复刻</button>
-    </div>
-    ${readyToClone?'<p class="form-help">点击「复刻」会把录音发送给 MiniMax。</p>':''}
-  </div>`;
+function currentPersonVoice(form, key) {
+  const draft = personVoiceDrafts.get(form);
+  const person = state.config.people.find(item => item.id === form.elements.id?.value);
+  return draft.results.get(key)?.voice || person?.voiceProfiles?.[key];
 }
-function aliyunPersonVoice(person, voice, selectedModel) {
-  const options=voice.aliyunClone;
-  const issue=['failed','paused'].includes(voice.state);
-  const model=options.resuming?options.model:selectedModel;
-  const boundLabel=voicePlatforms[options.boundProvider]||'原平台';
-  const showStatus=options.started||(voice.state==='ready'&&voice.attemptProvider==='aliyun');
-  const readyToClone=Boolean(options.canStart&&(options.hasSample||options.resuming));
-  const disabledTip=!options.canStart?'当前有复刻任务正在处理，请等待结果返回':'请先上传录音或用当前音色生成参考录音后再复刻';
-  return `<div class="person-voice">
-    ${person.speaker?'<p class="form-help">新音色复刻成功后会自动换绑。</p>':''}
-    ${showStatus&&voice.message?`<p class="${issue?'inline-error':'form-help'}" role="status">${E(voice.message)}</p>`:''}
-    ${options.resuming?`<p class="form-help">正在处理的模型为 ${E(aliyunModels[model])}。</p>`:''}
-    ${options.canUpload&&!options.hasSample&&!options.resuming?voiceMissingSampleNotice(options,'阿里百炼'):''}
-    ${options.canUpload&&options.hasSample?'<p class="form-help">可用已保存的录音，也可以更换。建议 10–20 秒清晰单人朗读，最长 60 秒。</p>':''}
-    ${!state.config.voice.aliyunConfigured?'<p class="form-help">请先在<a href="#settings">设置</a>填写百炼 API Key 和北京区业务空间 ID。</p>':''}
-    <div class="person-voice-actions">
-      ${options.canUpload?voiceUploadControl(person,options.hasSample?'更换录音':'上传录音','aliyun'):''}
-      ${options.canUpload&&options.canGenerateFromBound&&!options.hasSample&&!options.resuming?`<button type="button" class="secondary" data-action="generate-voice-sample" data-id="${E(person.id)}" data-provider="aliyun">用当前${E(boundLabel)}音色生成参考录音</button>`:''}
-      <button type="button" class="secondary" data-action="start-voice-training" data-id="${E(person.id)}" data-provider="aliyun"
-        data-model="${E(model)}" ${readyToClone?'':`disabled title="${E(disabledTip)}"`}>复刻</button>
-    </div>
-    ${options.canStart&&options.hasSample&&!options.resuming?'<p class="form-help">点击「复刻」会把录音发送给阿里百炼。</p>':''}
-  </div>`;
+function personVoiceFile(form) {
+  return form.elements.recording?.files[0] || form.querySelector('#person-voice-file')?.files[0];
 }
-function personVoice(person, editor=false, provider=personVoicePlatform(person), model=person.aliyun_model||state.config.voice.aliyunModel) {
-  const voice=person.voiceTraining;
-  if(!voice)return '';
-  if(editor&&provider==='aliyun'&&voice.aliyunClone)return aliyunPersonVoice(person,voice,model);
-  if(editor&&person.speaker&&provider!==boundVoicePlatform(person)){
-    if(provider==='minimax'&&voice.minimaxSwitch)return minimaxVoiceSwitch(person,voice);
-    return `<p class="form-help">当前绑定的是 ${voicePlatforms[boundVoicePlatform(person)]} 音色。填入所选平台的音色 ID 并保存，即可切换。</p>`;
+function canResumeSavedVoice(person, choice) {
+  const voice = person?.voiceTraining;
+  if (choice.provider === 'aliyun') {
+    return voice?.aliyunClone?.resuming && voice.aliyunClone.model === choice.model;
   }
-  const id=person.custom_speaker_id||person.speaker;
-  const active=['queued','checking','submitting','training'].includes(voice.state);
-  const canStart=(voice.canStart||voice.hasReplacement)&&!active;
-  const platform=voice.needsSlot?provider:voice.attemptProvider||provider;
-  const label=voicePlatforms[platform];
-  const permission=voice.needsPermission&&(!voice.needsSlot||voice.attemptProvider===platform);
-  const text=(voice.replacePostpaid?`上次用了火山后付费。点「复刻」可用${platform==='volcengine'?'已购买的火山槽位':' MiniMax'}重新复刻。`:permission||!voice.needsPermission?voice.message:'')||(!id&&(
-    voice.canQuery?'上次复刻还没完成，点「复刻」继续。':voice.hasSample?'录音已保存，可以复刻。':'请上传录音或填写已有音色 ID。'));
-  return `<div class="person-voice">
-    ${id&&!editor?`<p class="form-help">${voicePlatforms[boundVoicePlatform(person)]}音色 ${person.aliyun_model?`· ${E(aliyunModels[person.aliyun_model])} `:''}<code>${E(id)}</code></p>`:''}
-    ${text?`<p class="${['failed','paused'].includes(voice.state)?'inline-error':'form-help'}" role="status">${E(text)}</p>`:''}
-    ${permission&&platform==='volcengine'?'<p class="form-help"><a href="https://console.volcengine.com/speech/new/overview?projectName=default" target="_blank" rel="noreferrer">打开火山语音控制台</a></p>':''}
-    ${editor&&voice.demoAudio?`<audio controls preload="none" aria-label="试听复刻音色" src="${E(voice.demoAudio)}"></audio>`:''}
-    ${editor&&voice.hasReplacement?'<p class="form-help">新录音已保存。点「复刻」会沿用原来的音色 ID。</p>':''}
-    <div class="person-voice-actions">
-      ${editor&&voice.canUpload?voiceUploadControl(person,voice.hasSample||voice.canRetrain?'更换录音':'上传录音'):''}
-      ${canStart?`<button type="button" class="secondary" data-action="start-voice-training" data-id="${E(person.id)}" data-retrain="${Boolean(voice.hasReplacement)}" data-provider="${platform}">复刻</button>`:''}
-    </div>
-    ${editor&&voice.canRetrain?'<p class="form-help">首次用这个音色点「测试语音连接」也会收音色费，之后就不能重练。</p>':''}
-    ${editor&&canStart&&!voiceConfigured(state.config,platform)?`<p class="form-help">请先到<a href="#settings">设置</a>保存 ${label} 的 API Key。</p>`:''}
-    ${editor&&canStart&&voice.needsSlot?`<p class="form-help">${platform==='volcengine'?'点「复刻」可选择音色槽位，默认用空位。':'点「复刻」会把录音发给 MiniMax，创建一个新音色。'}</p>`:''}
-  </div>`;
+  return voice?.canQuery && voice.attemptProvider === choice.provider;
+}
+function paintPersonVoice(form) {
+  const draft = personVoiceDrafts.get(form);
+  if (!draft) return;
+  const person = state.config.people.find(item => item.id === form.elements.id?.value);
+  const choice = personVoiceChoice(form);
+  const {provider, key} = choice;
+  const binding = currentPersonVoice(form, key);
+  const status = draft.attempts.get(key);
+  const legacy = person?.voiceTraining;
+  const canResume = status?.resumable || canResumeSavedVoice(person, choice);
+  const reference = provider === 'aliyun' ? legacy?.aliyunClone : provider === 'minimax' ? legacy?.minimaxSwitch : null;
+  const hasSample = personVoiceFile(form) || legacy?.hasSample || reference?.hasSample;
+  const legacyActive = activeVoiceStates.includes(legacy?.state);
+  const working = Boolean(draft.active || legacyActive);
+  const configured = provider === 'volcengine' && person
+    ? person.volcengineCloneConfigured
+    : voiceConfigured(state.config, provider);
+  form.querySelector('[data-person-platform="' + provider + '"] [name="speaker"]').value =
+    binding?.custom_speaker_id || binding?.speaker || '';
+  const clone = form.querySelector('[data-action="start-voice-training"]');
+  clone.disabled = Boolean(working || draft.saving || (!hasSample && !canResume) || !configured);
+  if (working) clone.setAttribute('aria-busy', 'true');
+  else clone.removeAttribute('aria-busy');
+  clone.textContent = working ? '复刻中…' : '复刻';
+  const upload = form.querySelector('[data-action="pick-voice-sample"]');
+  if (upload) {
+    upload.disabled = working || draft.saving;
+    upload.textContent = hasSample ? '更换录音' : '上传录音';
+  }
+  const generate = form.querySelector('[data-action="generate-voice-sample"]');
+  if (generate) {
+    generate.dataset.provider = provider;
+    generate.closest('[data-voice-reference]').hidden = Boolean(hasSample || !reference?.canGenerateFromBound);
+    generate.textContent = '用当前' + (voicePlatforms[reference?.boundProvider] || '') + '音色生成参考录音';
+  }
+  const output = form.querySelector('#person-voice-status');
+  output.className = ['failed', 'paused'].includes(status?.state) && !working ? 'inline-error' : 'form-help';
+  output.textContent = draft.active
+    ? (status?.id === draft.active.id ? status.message : '正在复刻' + voicePlatforms[draft.active.provider] + '音色…')
+    : legacyActive ? legacy.message || '正在处理音色复刻…'
+    : status?.message || (canResume ? legacy?.message || '点击「复刻」继续处理上次的请求。' : '')
+      || (!configured ? '请先到工作台设置配置' + voicePlatforms[provider] + '。'
+      : !hasSample ? voiceMissingSampleNotice(reference, voicePlatforms[provider]) : '');
+  const player = form.querySelector('#person-clone-demo');
+  const demo = draft.results.get(key)?.demoAudio ||
+    (!draft.results.has(key) && provider === boundVoicePlatform(person || {}) && legacy?.demoAudio);
+  if (demo) {
+    if (player.getAttribute('src') !== demo) player.src = demo;
+  } else if (player.hasAttribute('src')) {
+    player.pause();
+    player.removeAttribute('src');
+  }
+  player.hidden = !demo;
+  const missing = !form.elements.name.value.trim() ||
+    (form.elements.photo && (!form.elements.photo.files.length || !form.elements.recording.files.length));
+  form.querySelector('[type=submit]').disabled = Boolean(!binding || working || draft.saving || missing);
+  form.querySelector('#person-save-help').textContent = working ? '复刻完成后可以保存。'
+    : !binding ? '请先完成当前平台的音色复刻。'
+    : missing ? '请补齐人物名称、图片和录音。' : '';
+}
+function setPersonVoiceResult(form, result) {
+  const draft = personVoiceDrafts.get(form);
+  draft.attempts.set(result.key, result);
+  if (result.voice) draft.results.set(result.key, result);
+  if (!activeVoiceStates.includes(result.state)) draft.active = null;
+  paintPersonVoice(form);
+}
+async function trackPersonVoice(form, request) {
+  const draft = personVoiceDrafts.get(form);
+  if (draft.active) return;
+  draft.active = request;
+  draft.attempts.set(request.key, {...request, state:'queued', message:'正在提交录音…'});
+  paintPersonVoice(form);
+  const path = '/api/people/voice-drafts/' + request.id;
+  let pending = true;
+  while (form.isConnected && draft.active === request) {
+    try {
+      let result;
+      if (pending) {
+        try {
+          result = request.resume
+            ? await api(path, {})
+            : await api('/api/people/voice-drafts?' + request.query, undefined, {
+                method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:request.file || null
+              });
+        } catch (error) {
+          if (error.status && error.status < 500) throw error;
+          try {
+            result = await api(path);
+          } catch (probe) {
+            if (!request.resume && probe.status === 400) throw error;
+            throw probe;
+          }
+        }
+        pending = false;
+      } else {
+        result = await api(path);
+      }
+      if (!form.isConnected) return;
+      setPersonVoiceResult(form, result);
+    } catch (error) {
+      if (!form.isConnected) return;
+      if (error.status && error.status < 500 && error.status !== 429) {
+        setPersonVoiceResult(form, {...request, state:'failed', message:error.message});
+        return;
+      }
+      draft.attempts.set(request.key, {...request, state:'training', message:'连接暂时中断，正在重新查询复刻状态…'});
+      paintPersonVoice(form);
+    }
+    if (draft.active === request) await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+}
+function confirmPersonVoice(button) {
+  return new Promise(resolve => {
+    const dialog = managementDialog('再次复刻音色', button);
+    dialog.querySelector('.management-dialog-content').innerHTML =
+      '<p>当前已有音色，确定要再次复刻吗？</p>' +
+      '<form method="dialog" class="acceptance-actions"><button class="secondary" value="cancel" autofocus>取消</button>' +
+      '<button class="primary" value="confirm">再次复刻</button></form>';
+    dialog.querySelector('[value="cancel"]').focus();
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), {once:true});
+  });
+}
+async function startPersonVoice(button) {
+  const form = button.form;
+  const draft = personVoiceDrafts.get(form);
+  if (draft.active) return;
+  const target = personVoiceChoice(form);
+  const personId = form.elements.id?.value;
+  const person = state.config.people.find(item => item.id === personId);
+  const existing = Boolean(currentPersonVoice(form, target.key));
+  const last = draft.attempts.get(target.key);
+  if (last?.resumable) return trackPersonVoice(form, {...target, id:last.id, resume:true});
+  if (canResumeSavedVoice(person, target)) {
+    await busy(button, async () => {
+      const result = await api('/api/people/' + encodeURIComponent(personId) + '/voice-training', {
+        provider:target.provider, model:target.model, retrain:Boolean(person.voiceTraining.hasReplacement),
+      });
+      applyVoiceTrainingUpdate(personId, result);
+      await refresh(true, true);
+    });
+    if (form.isConnected) paintPersonVoice(form);
+    return;
+  }
+  if (existing && !await confirmPersonVoice(button)) return;
+  if (!form.isConnected) return;
+  const id = 'voice-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  const file = personVoiceFile(form);
+  const submit = (slot = '', overwrite = false) => {
+    const query = new URLSearchParams({id, provider:target.provider, model:target.model,
+      name:file?.name || '', replace:String(existing), slot, overwrite:String(overwrite)});
+    if (personId) query.set('person', personId);
+    return trackPersonVoice(form, {...target, id, query, file});
+  };
+  if (target.provider === 'volcengine' && (person?.voiceCloneMode || state.config.connection.cloneMode) !== 'postpaid') {
+    await showVoiceSlots(button, {personId, submit});
+  } else {
+    await submit();
+  }
 }
 function personReadiness(person) {
   const status=person.voiceTraining?.state;
@@ -750,66 +848,24 @@ function bindVoicePreview(editing) {
   }));
 }
 function paintVoiceUpdates(previousPeople) {
-  const previous=new Map(previousPeople.map(person=>[person.id,person]));
-  for(const person of state.config.people){
-    const prior=previous.get(person.id);
-    if(prior&&JSON.stringify([prior.voiceTraining,voicePreviewBinding(prior)])===JSON.stringify([person.voiceTraining,voicePreviewBinding(person)]))continue;
-    const suffix=CSS.escape(person.id);
-    const voice=$(`[data-person-voice="${suffix}"]`);
-    const badgeSlot=$(`[data-person-ready="${suffix}"]`);
-    if(voice)voice.innerHTML=personVoice(person);
-    if(badgeSlot)badgeSlot.innerHTML=personReadiness(person);
-    if(person.id!==editPerson||!$('#person-voice-editor'))continue;
-    syncVoicePreview(person,prior);
-    for(const field of $('#person-form').querySelectorAll('[data-person-platform]')){
-      const platform=field.dataset.personPlatform;
-      const input=field.querySelector('[name="speaker"]');
-      const oldValue=prior&&boundVoicePlatform(prior)===platform?prior.speaker||'':'';
-      if(input.value===oldValue)input.value=boundVoicePlatform(person)===platform?person.speaker||'':'';
-    }
-    const custom=$('#custom-speaker'), provider=$('#person-voice-provider');
-    if(custom.value===(prior?.custom_speaker_id||''))custom.value=person.custom_speaker_id||'';
-    if(prior&&provider.value===personVoicePlatform(prior)){
-      provider.value=personVoicePlatform(person);
-      provider.dispatchEvent(new Event('input',{bubbles:true}));
-    }
-    const model=$('#person-aliyun-model');
-    if(person.aliyun_model&&person.aliyun_model!==prior?.aliyun_model){
-      model.value=person.aliyun_model;
-      model.dispatchEvent(new Event('input',{bubbles:true}));
-    }
-    const dialect=$('#person-voice-dialect');
-    if(dialect&&(person.voice_dialect||'')!==(prior?.voice_dialect||'')&&dialect.value===(prior?.voice_dialect||'')){
-      dialect.value=person.voice_dialect||'';
-      dialect.dispatchEvent(new Event('input',{bubbles:true}));
-    }
-    syncPersonVoice($('#person-form'),person);
+  const previous = new Map(previousPeople.map(person => [person.id, person]));
+  for (const person of state.config.people) {
+    const prior = previous.get(person.id);
+    const badgeSlot = $('[data-person-ready="' + CSS.escape(person.id) + '"]');
+    if (badgeSlot) badgeSlot.innerHTML = personReadiness(person);
+    const form = $('#person-form');
+    if (person.id !== editPerson || !form) continue;
+    syncVoicePreview(person, prior);
+    paintPersonVoice(form);
   }
 }
 function applyVoiceTrainingUpdate(ident, result) {
-  const person=state?.config?.people?.find(p=>p.id===ident);
-  if(person&&result){
-    person.voiceTraining=result;
-    const form=$('#person-form');
-    if(editPerson===ident&&form)syncPersonVoice(form,person);
+  const person = state?.config?.people?.find(p => p.id === ident);
+  if (person && result) {
+    person.voiceTraining = result;
+    const form = $('#person-form');
+    if (editPerson === ident && form) paintPersonVoice(form);
   }
-}
-async function uploadPersonVoice(input) {
-  const file=input.files[0];if(!file)return;
-  const ident=input.dataset.person;
-  const query=new URLSearchParams({name:file.name});
-  if(input.dataset.provider)query.set('provider',input.dataset.provider);
-  const button=input.nextElementSibling;
-  await busy(button,async()=>{
-    try {
-      const response=await fetch(`/api/people/${encodeURIComponent(ident)}/voice-sample?${query}`,{
-        method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
-      const result=await response.json();if(!response.ok)throw new Error(result.error);
-      applyVoiceTrainingUpdate(ident,result);
-      await refresh(true,true);notify('录音已保存，现在可以点击「复刻」');
-    } catch(error) {notify(error.message,true);}
-    finally {input.value='';}
-  });
 }
 function formatTrackDuration(seconds) {
   const n = Math.round(seconds || 0), h = Math.floor(n / 3600), m = Math.floor(n / 60) % 60;
@@ -880,8 +936,6 @@ function renderPersonMusicPreview(trackId) {
 function personEditor() {
   const p = state.config.people.find(person=>person.id===editPerson);
   const provider=p?personVoicePlatform(p):state.config.voice.provider;
-  const speaker=platform=>p&&boundVoicePlatform(p)===platform?p.speaker||'':'';
-  const showCustom=provider==='volcengine'&&(p?.speaker==='custom_speaker_id'||Boolean(p?.custom_speaker_id));
   const boundMusicId = p?.music_track_id || '';
   const closingHook = p?.closing_hook || '';
   const xhsId = p?.xiaohongshu_account_id ?? p?.platform_accounts?.xiaohongshu ?? '';
@@ -928,25 +982,20 @@ function personEditor() {
                 </div>
               </div>
               <fieldset class="form-group provider-fields" data-person-platform="volcengine" ${provider==='volcengine'?'':'hidden disabled'}>
-                <div class="form-group"><label class="field-label" for="person-speaker">火山音色 ID<span class="optional">已有音色才填</span></label>
-                  <input class="input" id="person-speaker" name="speaker" value="${E(speaker('volcengine'))}" placeholder="例如：S_xxxxxxxx">
-                </div>
-                <div class="form-group" id="person-custom-fields" ${showCustom?'':'hidden'}>
-                  <label class="field-label" for="custom-speaker">火山自定义音色 ID</label>
-                  <input class="input" id="custom-speaker" name="custom_speaker_id" value="${E(p?.custom_speaker_id)}" ${showCustom?'':'disabled'}>
-                </div>
+                <label class="field-label" for="person-speaker">火山音色 ID</label>
+                <input class="input" id="person-speaker" name="speaker" readonly placeholder="复刻成功后自动填入">
               </fieldset>
               <fieldset class="form-group provider-fields" data-person-platform="minimax" ${provider==='minimax'?'':'hidden disabled'}>
-                <label class="field-label" for="person-minimax-speaker">MiniMax Voice ID<span class="optional">已有音色才填</span></label>
-                <input class="input" id="person-minimax-speaker" name="speaker" value="${E(speaker('minimax'))}">
+                <label class="field-label" for="person-minimax-speaker">MiniMax Voice ID</label>
+                <input class="input" id="person-minimax-speaker" name="speaker" readonly placeholder="复刻成功后自动填入">
               </fieldset>
               <fieldset class="form-group provider-fields" data-person-platform="aliyun" ${provider==='aliyun'?'':'hidden disabled'}>
                 <div class="form-group">
                   <label class="field-label" for="person-aliyun-model">百炼语音模型</label>
                   <select id="person-aliyun-model" name="person_aliyun_model">${aliyunModelOptions(p?.aliyun_model||state.config.voice.aliyunModel)}</select>
                 </div>
-                <label class="field-label" for="person-aliyun-speaker">百炼音色 ID<span class="optional">已有音色才填</span></label>
-                <input class="input" id="person-aliyun-speaker" name="speaker" value="${E(speaker('aliyun'))}">
+                <label class="field-label" for="person-aliyun-speaker">百炼音色 ID</label>
+                <input class="input" id="person-aliyun-speaker" name="speaker" readonly placeholder="复刻成功后自动填入">
               </fieldset>
               <div class="form-group">
                 <label class="field-label" for="person-voice-dialect">配音方言<span class="optional">默认普通话</span></label>
@@ -954,7 +1003,17 @@ function personEditor() {
                 <p id="person-dialect-help" class="form-help">${E(dialectHintFor(provider, p?.aliyun_model||state.config.voice.aliyunModel))}</p>
                 <p id="person-dialect-reset-note" class="form-help" role="status" hidden></p>
               </div>
-              <div id="person-voice-editor" class="form-group">${p?personVoice(p,true,provider):'<p class="form-help">没有音色可留空，保存人物后点击「复刻」，音色会自动绑定。</p>'}</div>
+              <div id="person-voice-editor" class="form-group">
+                <div class="person-voice-actions">
+                  ${p?`<input type="file" id="person-voice-file" accept=".wav,.mp3,.m4a,.aac,.flac,.ogg" hidden>
+                  <button type="button" class="secondary" data-action="pick-voice-sample">更换录音</button>
+                  <span data-voice-reference hidden><button type="button" class="secondary" data-action="generate-voice-sample" data-id="${E(p.id)}">生成参考录音</button></span>`:''}
+                  <button type="button" class="secondary" data-action="start-voice-training">复刻</button>
+                </div>
+                <p id="person-voice-status" class="form-help" role="status"></p>
+                <audio id="person-clone-demo" controls preload="none" aria-label="试听复刻音色" hidden></audio>
+                ${p?`<p id="person-selected-recording" class="form-help" hidden></p>`:''}
+              </div>
               ${p?`<details id="voice-preview" class="form-group" ${p.speaker?'':'hidden'}>
                 <summary class="field-label">试听音色</summary>
                 <label class="field-label" for="voice-preview-text">试听文案 <span class="optional">选填</span></label>
@@ -1025,7 +1084,10 @@ function personEditor() {
         </div>
       </div>
       <div class="person-modal-foot">
-        <div id="person-error" class="inline-error error-slot" role="alert"></div>
+        <div class="person-save-messages">
+          <div id="person-error" class="inline-error error-slot" role="alert"></div>
+          <p id="person-save-help" class="form-help" role="status"></p>
+        </div>
         <div class="person-modal-foot-actions">
           <button type="button" class="secondary" data-action="close-editor">取消</button>
           <button class="primary" type="submit">${icon('save')} 保存人物资料</button>
@@ -1085,14 +1147,11 @@ function openPersonEditor(personId, opener = null) {
   bindPerson();
   window.applyPagePermissions?.();
 }
-function syncPersonVoice(form, person) {
+function syncPersonVoice(form) {
   const provider=form.elements.person_voice_provider.value;
   for(const fields of form.querySelectorAll('[data-person-platform]')){
     toggleProviderFields(fields,fields.dataset.personPlatform===provider);
   }
-  const speaker=$('#person-speaker').value.trim();
-  const showCustom=provider==='volcengine'&&(speaker==='custom_speaker_id'||Boolean(person?.custom_speaker_id&&speaker===person.speaker));
-  $('#person-custom-fields').hidden=$('#custom-speaker').disabled=!showCustom;
   const aliModel=form.elements.person_aliyun_model.value;
   const dialectSelect=form.elements.voice_dialect;
   if(dialectSelect){
@@ -1112,14 +1171,13 @@ function syncPersonVoice(form, person) {
     }
     dialectSelect.dispatchEvent(new Event('input',{bubbles:true}));
   }
-  if(person){
-    $('#person-voice-editor').innerHTML=personVoice(person,true,provider,aliModel);
-    window.applyPagePermissions?.();
-  }
+  paintPersonVoice(form);
 }
 function bindPerson() {
   const form = $('#person-form');
   if (!form) return;
+  const draft = {results:new Map(), attempts:new Map(), active:null, saving:false};
+  personVoiceDrafts.set(form, draft);
   const dialogRoot = form.closest('.person-editor-dialog') || form;
   const scrollArea = dialogRoot.querySelector('.person-modal-content');
   const navButtons = [...dialogRoot.querySelectorAll('[data-module-jump]')];
@@ -1151,24 +1209,24 @@ function bindPerson() {
   }
   const editing=()=>state.config.people.find(person=>person.id===editPerson);
   bindVoicePreview(editing);
-  form.elements.person_voice_provider.addEventListener('change',()=>syncPersonVoice(form,editing()));
+  form.elements.person_voice_provider.addEventListener('change',()=>syncPersonVoice(form));
+  form.elements.person_aliyun_model.addEventListener('change',()=>syncPersonVoice(form));
   form.elements.voice_dialect?.addEventListener('change',()=>{
     const resetNote=$('#person-dialect-reset-note');
     if(resetNote){resetNote.textContent='';resetNote.hidden=true;}
   });
-  const aliSpeaker=$('#person-aliyun-speaker');
-  const aliDrafts=new Map([[$('#person-aliyun-model').value,aliSpeaker.value]]);
-  aliSpeaker.addEventListener('input',()=>aliDrafts.set($('#person-aliyun-model').value,aliSpeaker.value));
-  $('#person-aliyun-model').addEventListener('change',event=>{
-    const person=editing(), model=event.target.value;
-    aliSpeaker.value=aliDrafts.get(model)||(person?.voice_provider==='aliyun'&&person.aliyun_model===model?person.speaker:'')||'';
-    syncPersonVoice(form,person);
+  form.elements.name.addEventListener('input',()=>paintPersonVoice(form));
+  for (const input of [form.elements.photo, form.elements.recording]) {
+    input?.addEventListener('change',()=>paintPersonVoice(form));
+  }
+  form.querySelector('#person-voice-file')?.addEventListener('change', event=>{
+    const note=form.querySelector('#person-selected-recording');
+    const file=event.target.files[0];
+    note.hidden=!file;
+    note.textContent=file?'已选择录音 · '+file.name:'';
+    paintPersonVoice(form);
   });
-  $('#person-speaker').addEventListener('input',()=>{
-    const person=editing(), speaker=$('#person-speaker').value.trim();
-    const show=speaker==='custom_speaker_id'||Boolean(person?.custom_speaker_id&&speaker===person.speaker);
-    $('#person-custom-fields').hidden=$('#custom-speaker').disabled=!show;
-  });
+  paintPersonVoice(form);
   const musicSelect = $('#person-music-track');
   const musicPreview = $('#person-music-preview');
   const musicUploadBtn = form.querySelector('[data-action="upload-person-music"]');
@@ -1229,6 +1287,8 @@ function bindPerson() {
   window.mountPersonPublishBindings?.(form, editing());
   form.addEventListener('submit', async event => {
     event.preventDefault();
+    const button = form.querySelector('[type=submit]');
+    if (button.disabled) return;
     const errorSlot = form.querySelector('#person-error');
     errorSlot.textContent = '';
     if (hookInput && /[（()）]/.test(hookInput.value)) {
@@ -1241,38 +1301,29 @@ function bindPerson() {
       musicSelect.focus();
       return;
     }
-    const button = form.querySelector('[type=submit]');
-    await busy(button, async () => {
-      const data = new FormData(form);
-      try {
+    try {
+      await busy(button, async () => {
+        const data = new FormData(form);
+        data.set('voice_drafts', JSON.stringify([...draft.results.values()].map(result => result.id)));
+        draft.saving = true;
+        paintPersonVoice(form);
         if (data.has('id')) {
           await api('/api/people', {...Object.fromEntries(data), default:form.elements.default.checked});
-          await refresh(false, true);
-          closePersonEditor(true);
-          if (route === 'people') renderPeople();
-          notify('人物资料已保存');
         } else {
-          const label = button.innerHTML;
-          button.textContent = '正在上传并保存…';
-          let createdId;
-          try {
-            const response = await fetch('/api/people', {method:'POST', body:data});
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error);
-            createdId = result.id;
-          } finally {
-            button.innerHTML = label;
-          }
-          await refresh(false, true);
-          editPerson = createdId;
-          if (route === 'people') renderPeople();
-          openPersonEditor(createdId);
-          notify('人物资料已保存，现在可以点击「复刻」或继续完善配置');
+          await api('/api/people', undefined, {method:'POST', body:data});
         }
-      } catch (error) {
-        errorSlot.textContent = error.message;
-      }
-    });
+        if (form.isConnected) closePersonEditor(true);
+        await refresh(false, true);
+        if (route === 'people') renderPeople();
+        notify('人物资料已保存');
+      });
+    } catch (error) {
+      if (form.isConnected) errorSlot.textContent = error.message;
+      else notify(error.message, true);
+    } finally {
+      draft.saving = false;
+      if (form.isConnected) paintPersonVoice(form);
+    }
   });
 }
 function renderWorks() {
@@ -1390,18 +1441,7 @@ document.addEventListener('click', async e=>{
       notify('已用当前音色生成参考录音，现在可以直接点击「复刻」');
     });
     if(action==='view-voice-slots')await showVoiceSlots(button);
-    if(action==='start-voice-training')await busy(button,async()=>{
-      const person=state.config.people.find(p=>p.id===button.dataset.id);
-      const retrain=button.dataset.retrain==='true', provider=button.dataset.provider;
-      if(!retrain&&person?.voiceTraining.needsSlot&&provider==='volcengine'){
-        await showVoiceSlots(button,person.id);
-      }else{
-        const result=await api(`/api/people/${encodeURIComponent(button.dataset.id)}/voice-training`,
-          {retrain,provider,model:button.dataset.model});
-        applyVoiceTrainingUpdate(button.dataset.id,result);
-        await refresh(true,true);
-      }
-    });
+    if(action==='start-voice-training'&&!button.disabled)await startPersonVoice(button);
     if(action==='filter'){worksFilter=button.dataset.filter;renderWorks();}
     if(action==='start-task')await busy(button,async()=>{await api(`/api/tasks/${button.dataset.id}/start`,{});await refresh(false);renderTask();});
     if(action==='cancel-task')await busy(button,async()=>{await api(`/api/tasks/${button.dataset.id}/cancel`,{});await refresh(false);renderTask();notify('停止请求已提交，已有制作文件会保留');});
@@ -1409,7 +1449,6 @@ document.addEventListener('click', async e=>{
   }catch(err){notify(err.message,true);}
 });
 $('#folder-upload').addEventListener('change',e=>importFolder(e.target.files));
-document.addEventListener('change',e=>{if(e.target.id==='person-voice-file')uploadPersonVoice(e.target);});
 window.addEventListener('hashchange',()=>{closePersonEditor(false);clearVoicePreview();render();window.scrollTo({top:0});});
 async function refresh(paint=true) {
   const old=state;state=await api('/api/state');

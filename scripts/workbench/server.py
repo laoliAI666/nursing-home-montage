@@ -372,7 +372,7 @@ class App:
                 return '还有视频任务在排队或制作中，请等任务处理完再退出。'
             if any(job.get('status') in ('queued', 'running') for job in self.archive.pending()):
                 return '正在清理任务文件，请等清理完成后再退出。'
-            if any(self.voice_training.active(ident) for ident in self.pc.load()['people']):
+            if any(self.voice_training.active(ident) for ident in self.voice_training.training_ids(self.pc.load())):
                 return '正在复刻音色，请等复刻处理完再退出。'
             if self.material_prep.active_any():
                 return '正在后台整理机构素材，请等整理完成后再退出。'
@@ -473,6 +473,8 @@ class App:
         return directory
 
     def config(self, *, actor=None):
+        from voice_training import voice_profiles
+
         cfg = self.pc.load()
         c = cfg["connections"].get("main", {})
         keys = self.pc.connection_keys(c)
@@ -485,6 +487,13 @@ class App:
                 accounts = person_platform_accounts(p)
                 bindings = person_platform_bindings(p)
                 people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model")} | {"id": ident, "ready": bool(p.get("speaker") and self.pc.asset_path(p.get("portrait")) and self.pc.asset_path(p.get("portrait")).is_file()), "hasPortrait": bool(p.get("portrait")), "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
+                people[-1]['voiceProfiles'] = {
+                    key: {name: profile.get(name) for name in ('speaker', 'custom_speaker_id')}
+                    for key, profile in voice_profiles(p).items()
+                }
+                voice_connection = cfg['connections'].get(p.get('connection') or 'main', {})
+                people[-1]['voiceCloneMode'] = voice_connection.get('clone_mode') or self.voice_training.default_mode
+                people[-1]['volcengineCloneConfigured'] = bool(self.pc.connection_keys(voice_connection)[0])
         raw_storage = c.get("storage") or {}
         if can_settings:
             storage = self.pc.storage_settings(raw_storage, deploy_mode=self.deploy_mode)
@@ -822,7 +831,7 @@ class App:
                 write(self.data / "preferences.json", {"onboarded": bool(values["onboarded"])})
         return self.config(actor=actor)
 
-    def save_person(self, values):
+    def save_person(self, values, *, actor_id=None):
         with self.transaction():
             ident = values.get("id")
             if not ident:
@@ -830,13 +839,29 @@ class App:
             cfg = self.pc.load()
             if ident not in cfg["people"]:
                 raise ValueError("人物不存在")
-            if values.get('speaker') and self.voice_training.active(ident):
+            if (actor_id is not None or values.get('speaker')) and self.voice_training.active(ident):
                 raise ValueError('音色复刻进行中，请等结果返回后再修改音色 ID。')
-            self.apply_person_fields(cfg, cfg['people'][ident], values)
-            self.pc.write(self.pc.directory() / "project.json", cfg)
+            person = cfg['people'][ident]
+            binding = sample = destination = None
+            if actor_id is not None:
+                values, binding, sample = self.voice_training.prepare_save(cfg, person, values, actor_id)
+            self.apply_person_fields(cfg, person, values, binding=binding)
+            try:
+                if sample:
+                    folder = self.voice_training.folder(ident)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    destination = folder / ('sample-' + uuid.uuid4().hex[:12] + '.wav')
+                    shutil.copyfile(self.pc.asset_path(sample), destination)
+                    person['sample'] = str(destination.relative_to(self.pc.directory().resolve()))
+                    person.pop('sample_source', None)
+                self.pc.write(self.pc.directory() / "project.json", cfg)
+            except Exception:
+                if destination:
+                    destination.unlink(missing_ok=True)
+                raise
         return {"id": ident, "config": self.config()}
 
-    def apply_person_fields(self, cfg, person, values):
+    def apply_person_fields(self, cfg, person, values, *, binding=None):
         name = str(values.get('name', person.get('name', ''))).strip()
         if not name:
             raise ValueError('请填写人物名称。')
@@ -865,7 +890,8 @@ class App:
                 existing = person.get('voice_provider') == 'aliyun' and speaker == person.get('speaker')
                 if existing and person.get('aliyun_model') != ali_model:
                     raise ValueError('更换百炼模型时，请填入该模型的音色 ID，或点「复刻」创建新音色。')
-                workspace = workspace_id((person.get('aliyun_workspace') if existing else None)
+                workspace = workspace_id((binding or {}).get('aliyun_workspace')
+                                         or (person.get('aliyun_workspace') if existing else None)
                                          or cfg['connections'].get('aliyun', {}).get('workspace'))
         if speaker:
             if provider != 'volcengine' and speaker == 'custom_speaker_id':
@@ -876,7 +902,8 @@ class App:
             if any((p.get('speaker'), p.get('custom_speaker_id'), p['connection'], p.get('voice_provider') or 'volcengine') ==
                    (speaker, custom, person['connection'], provider) for p in others):
                 raise ValueError('该平台的音色已绑定其他人物。')
-            if provider == 'volcengine' and speaker != person.get('speaker') and speaker in self.voice_training.reserved_slots(cfg, person['id']):
+            if (binding is None and provider == 'volcengine' and speaker != person.get('speaker')
+                    and speaker in self.voice_training.reserved_slots(cfg, person['id'])):
                 raise ValueError('这个音色槽位正在复刻中。')
             person.update(speaker=speaker, custom_speaker_id=custom, status='ready', voice_provider=provider)
             if provider == 'aliyun':
@@ -1692,6 +1719,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, mstate)
             if url.path == "/api/state":
                 return self.reply(200, self._state_for_actor(actor))
+            match = re.fullmatch(r'/api/people/voice-drafts/(voice-[0-9a-f]{32})', url.path)
+            if match:
+                self.require_perm(actor, "people.voice_clone")
+                return self.reply(200, self.app.voice_training.draft_status(match[1], actor.user_id))
             if url.path == "/api/update/status":
                 self.require_perm(actor, "system.upgrade", message="仅超级管理员可查看和管理版本升级。")
                 return self.reply(200, self.app.updater.full_status(include_blockers=True))
@@ -1902,6 +1933,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/people' and self.headers.get('Content-Type', '').split(';')[0] == 'multipart/form-data':
                 self.require_perm(actor, "people.create")
                 return self.upload_person(actor, ip=ip)
+            if url.path == '/api/people/voice-drafts':
+                self.require_perm(actor, "people.voice_clone")
+                return self.start_voice_draft(actor, parse_qs(url.query), ip)
             match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/voice-sample', url.path)
             if match:
                 self.require_any_perm(actor, "people.update", "people.voice_clone", message="没有上传数字人录音样本的权限。")
@@ -2246,7 +2280,11 @@ class Handler(BaseHTTPRequestHandler):
             # People & Voice
             if url.path == "/api/people":
                 self.require_perm(actor, "people.update")
-                return self.reply(200, self.app.save_person(v))
+                return self.reply(200, self.app.save_person(v, actor_id=actor.user_id))
+            match = re.fullmatch(r'/api/people/voice-drafts/(voice-[0-9a-f]{32})', url.path)
+            if match:
+                self.require_perm(actor, "people.voice_clone")
+                return self.reply(202, self.app.voice_training.resume_draft(match[1], actor.user_id))
             match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/voice-preview', url.path)
             if match:
                 self.require_perm(actor, "people.read")
@@ -2255,9 +2293,15 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/voice-slots':
                 self.require_any_perm(actor, "people.voice_clone", "settings.update")
                 ident = v.get('person')
+                cfg = self.app.pc.load()
+                project = v.get('project')
                 if ident is not None:
-                    self.app.voice_training.load_person(ident)
-                return self.reply(200, {'slots': self.app.voice_training.available_slots(ident, v.get('project'))})
+                    cfg, person = self.app.voice_training.load_person(ident)
+                    if v.get('draft') is True:
+                        project = cfg['connections'].get(person.get('connection') or 'main', {}).get('voice_project', 'default')
+                elif v.get('draft') is True:
+                    project = cfg['connections'].get('main', {}).get('voice_project', 'default')
+                return self.reply(200, {'slots': self.app.voice_training.available_slots(ident, project, draft=v.get('draft') is True)})
             match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/voice-sample-from-bound', url.path)
             if match:
                 self.require_perm(actor, "people.voice_clone")
@@ -2351,10 +2395,31 @@ class Handler(BaseHTTPRequestHandler):
         if len(body) != length:
             raise ValueError('上传中断，请重新保存。')
         values, photo, recording = read_form(self.headers['Content-Type'], body)
-        ident = create_person(self.app, values, photo, recording, run_command)
+        ident = create_person(self.app, values, photo, recording, run_command, actor_id=actor.user_id if actor else None)
         if actor:
             self.app.auth.log_audit(actor, action="people.create", resource_type="person", resource_id=ident, summary=f"新建数字人「{values.get('name', ident)}」", ip=ip)
         return self.reply(201, {'id': ident, 'config': self.app.config(actor=actor)})
+
+    def start_voice_draft(self, actor, query, ip):
+        from voice_training import MAX_AUDIO_BYTES
+
+        def field(name):
+            return query.get(name, [None])[0]
+
+        target = field('person')
+        self.require_perm(actor, "people.update" if target else "people.create")
+        length = int(self.headers.get('Content-Length', 0))
+        if self.headers.get('Content-Type', '').split(';')[0] != 'application/octet-stream' or not 0 <= length <= MAX_AUDIO_BYTES:
+            raise ValueError('请选择不超过 10 MB 的录音。')
+        data = self.rfile.read(length) if length else b''
+        if len(data) != length:
+            raise ValueError('录音上传中断，请重试。')
+        result = self.app.voice_training.start_draft(
+            field('id'), actor.user_id, target, field('provider'), field('model'), field('name') or '', data,
+            speaker=field('slot'), overwrite=field('overwrite') == 'true', replace=field('replace') == 'true')
+        self.app.auth.log_audit(actor, action="people.voice_clone", resource_type="person", resource_id=target or result['id'],
+                                summary="发起数字人音色复刻", ip=ip)
+        return self.reply(202, result)
 
     def upload_voice_sample(self, ident, q):
         from voice_training import MAX_AUDIO_BYTES

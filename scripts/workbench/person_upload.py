@@ -7,13 +7,13 @@ import shutil
 import tempfile
 import uuid
 
-from voice_training import AUDIO_FORMATS, MAX_AUDIO_BYTES
+from voice_training import AUDIO_FORMATS, MAX_AUDIO_BYTES, voice_draft_tokens
 
 
 IMAGE_FORMATS = {'.jpg': 'jpeg_pipe', '.jpeg': 'jpeg_pipe', '.png': 'png_pipe', '.webp': 'webp_pipe'}
 MAX_IMAGE_BYTES = 20_000_000
 MAX_UPLOAD_BYTES = MAX_IMAGE_BYTES + MAX_AUDIO_BYTES + 65_536
-TEXT_FIELDS = {'name', 'social_media_name', 'speaker', 'custom_speaker_id', 'person_voice_provider', 'person_aliyun_model', 'voice_dialect', 'speech_rate', 'default', 'music_track_id', 'closing_hook', 'xiaohongshu_account_id', 'douyin_account_id', 'channels_account_id', 'kuaishou_account_id', 'xiaohongshu_binding', 'douyin_binding', 'channels_binding', 'kuaishou_binding', 'platform_bindings', 'cover_template_id', 'video_style_id'}
+TEXT_FIELDS = {'name', 'social_media_name', 'speaker', 'custom_speaker_id', 'person_voice_provider', 'person_aliyun_model', 'voice_drafts', 'voice_dialect', 'speech_rate', 'default', 'music_track_id', 'closing_hook', 'xiaohongshu_account_id', 'douyin_account_id', 'channels_account_id', 'kuaishou_account_id', 'xiaohongshu_binding', 'douyin_binding', 'channels_binding', 'kuaishou_binding', 'platform_bindings', 'cover_template_id', 'video_style_id'}
 
 
 def read_form(content_type, body):
@@ -29,7 +29,7 @@ def read_form(content_type, body):
             raise ValueError('人物资料上传格式不正确。')
         data = part.get_payload(decode=True) or b''
         if field in TEXT_FIELDS:
-            limit = 2048 if field == 'closing_hook' else 1024
+            limit = 2048 if field in ('closing_hook', 'voice_drafts') else 1024
             if part.get_filename() or len(data) > limit:
                 raise ValueError('人物资料字段格式不正确。')
             parts[field] = data.decode('utf-8')
@@ -47,7 +47,7 @@ def read_form(content_type, body):
     return parts, (photo_suffix, photo), (audio_suffix, recording)
 
 
-def create_person(app, values, photo, recording, run):
+def create_person(app, values, photo, recording, run, *, actor_id=None):
     if not values.get('name', '').strip():
         raise ValueError('请填写人物名称。')
     ident = 'p-' + uuid.uuid4().hex[:12]
@@ -81,12 +81,21 @@ def create_person(app, values, photo, recording, run):
                           and p.get('name') == values['name'].strip()[:60]
                           and (not values.get('social_media_name', '').strip()
                                or p.get('social_media_name') == values['social_media_name'].strip())), None)
-            if retry:
+            if retry and actor_id is None:
                 return retry['id']
             cfg['connections'].setdefault('main', {'provider': 'volcengine'})
             person = {'id': ident, 'connection': 'main', 'speaker': None, 'status': 'needs_voice',
                       'source_hash': fingerprint, **files}
-            app.apply_person_fields(cfg, person, values)
+            binding = None
+            if actor_id is not None:
+                if retry:
+                    saved = {profile.get('revision') for profile in retry.get('voice_profiles', {}).values()}
+                    tokens = voice_draft_tokens(values)
+                    if tokens and all(token in saved and app.voice_training.draft_for_user(token, actor_id)['person'] is None
+                                      for token in tokens):
+                        return retry['id']
+                values, binding, _ = app.voice_training.prepare_save(cfg, person, values, actor_id, creating=True)
+            app.apply_person_fields(cfg, person, values, binding=binding)
             cfg['people'][ident] = person
             staging.rename(folder)
             try:

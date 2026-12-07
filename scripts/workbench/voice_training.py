@@ -1,6 +1,8 @@
 """Background voice registration and polling for the local workbench."""
 import base64
+import json
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -19,6 +21,8 @@ AUDIO_FORMATS = {'.wav': 'wav', '.mp3': 'mp3', '.m4a': 'mov', '.aac': 'aac', '.f
 ACTIVE = {'queued', 'checking', 'submitting', 'training'}
 UNSENT = {'prepared', 'workbench_queued'}
 PERSON_ID = r'[A-Za-z0-9_-]{1,80}'
+DRAFT_ID = r'voice-[0-9a-f]{32}'
+DRAFT_LIFETIME = 24 * 60 * 60
 BOUND_VOICE_SAMPLE_TEXT = (
     '大家好，今天带大家实地看看这家养老公寓的居住环境、日常餐饮和专业照护服务。'
     '这里阳光充足，房间宽敞安静，院子里有散步花园和活动室，长辈住在这里既舒心又安心。'
@@ -36,6 +40,35 @@ def managed_postpaid(person, record):
 
 def voice_binding(person):
     return {field: person.get(field) for field in ('speaker', 'custom_speaker_id', 'voice_provider', 'connection', 'aliyun_model', 'aliyun_workspace')}
+
+
+def voice_key(provider, model=None):
+    if provider == 'aliyun':
+        return f'aliyun:{aliyun_voice.model_id(model)}'
+    if provider in ('minimax', 'volcengine'):
+        return provider
+    raise ValueError('请选择支持的语音平台。')
+
+
+def voice_profiles(person):
+    profiles = dict(person.get('voice_profiles') or {})
+    if person.get('speaker'):
+        key = voice_key(person.get('voice_provider') or 'volcengine', person.get('aliyun_model'))
+        binding = {k: person.get(k) for k in ('speaker', 'custom_speaker_id', 'aliyun_workspace')}
+        if any(profiles.get(key, {}).get(k) != v for k, v in binding.items()):
+            profiles[key] = binding
+    return profiles
+
+
+def voice_draft_tokens(values):
+    tokens = values.get('voice_drafts', [])
+    if isinstance(tokens, str):
+        tokens = json.loads(tokens)
+    if (not isinstance(tokens, list) or len(tokens) > 32
+            or any(not isinstance(token, str) or not re.fullmatch(DRAFT_ID, token) for token in tokens)
+            or len(set(tokens)) != len(tokens)):
+        raise ValueError('复刻记录格式不正确。')
+    return tokens
 
 
 def matches_binding(person, snapshot):
@@ -71,12 +104,23 @@ class VoiceTraining:
     def __init__(self, app, read, write, run):
         self.app, self.pc, self.read, self.write, self.run = app, app.pc, read, write, run
         self.worker = None
+        self.next_draft_cleanup = 0
+
+    def draft_ids(self):
+        directory = self.pc.directory() / 'voice-drafts'
+        return [p.name for p in directory.glob('voice-*') if re.fullmatch(DRAFT_ID, p.name) and p.is_dir()]
+
+    def draft_path(self, ident):
+        if not isinstance(ident, str) or not re.fullmatch(DRAFT_ID, ident):
+            raise ValueError('复刻记录无效。')
+        return self.folder(ident) / 'draft.json'
 
     def folder(self, ident):
         if not re.fullmatch(PERSON_ID, ident):
             raise ValueError('数字人标识无效。')
         root = self.pc.directory().resolve()
-        folder = (root / 'people' / ident).resolve()
+        parent = 'voice-drafts' if re.fullmatch(DRAFT_ID, ident) else 'people'
+        folder = (root / parent / ident).resolve()
         if not folder.is_relative_to(root):
             raise ValueError('人物目录不在当前项目中。')
         return folder
@@ -182,13 +226,123 @@ class VoiceTraining:
     def active(self, ident):
         return self.read(self.path(ident), {}).get('workbench', {}).get('state') in ACTIVE
 
-    def load_person(self, ident):
+    def load_person(self, ident, *, draft=False):
         self.folder(ident)
         cfg = self.pc.load()
+        if draft:
+            meta = self.read(self.draft_path(ident), {})
+            if meta:
+                person = {'id': ident, 'connection': meta['connection'], 'sample': meta['sample']}
+                return cfg, person
         person = cfg['people'].get(ident)
         if not person:
             raise ValueError('找不到该数字人。')
         return cfg, person
+
+    def draft_for_user(self, ident, actor_id):
+        meta = self.read(self.draft_path(ident), {})
+        if not meta or meta['owner'] != actor_id:
+            raise ValueError('复刻记录不存在，请在当前表单重新复刻。')
+        return meta
+
+    def draft_status(self, ident, actor_id):
+        meta = self.draft_for_user(ident, actor_id)
+        record = self.read(self.path(ident), {})
+        state = record.get('workbench', {})
+        demo = record.get('demo', {})
+        return {'id': ident, 'key': meta['key'], 'state': state.get('state', 'failed'),
+                'message': state.get('message', '复刻未开始，可以重试。'),
+                'resumable': state.get('state') == 'paused',
+                'voice': record.get('result') if record.get('phase') == 'ready' else None,
+                'demoAudio': demo.get('url', '') if demo.get('expiresAt', 0) > time.time() else ''}
+
+    def start_draft(self, ident, actor_id, person_id, provider, model, name, data,
+                    speaker=None, overwrite=False, replace=False):
+        path = self.draft_path(ident)
+        if path.is_file():
+            return self.draft_status(ident, actor_id)
+        cfg = self.pc.load()
+        person = self.load_person(person_id)[1] if person_id else {}
+        if provider == 'aliyun':
+            model = model or cfg.get('settings', {}).get('aliyun_model')
+        key = voice_key(provider, model)
+        baseline = voice_profiles(person).get(key)
+        if baseline and not replace:
+            raise ValueError('当前已有音色，请确认再次复刻。')
+        connection = person.get('connection') or 'main'
+        voice_conn = cfg['connections'].get(connection, {})
+        use_slots = provider == 'volcengine' and (voice_conn.get('clone_mode') or self.default_mode) != 'postpaid'
+        slots = self.available_slots(project=voice_conn.get('voice_project', 'default'), draft=True) if use_slots else None
+        with tempfile.TemporaryDirectory(prefix='voice-', dir=self.app.data) as directory:
+            uploaded = Path(directory) / 'sample.wav'
+            if data:
+                suffix = Path(name).suffix.lower()
+                if suffix not in AUDIO_FORMATS or len(data) > MAX_AUDIO_BYTES:
+                    raise ValueError('请选择不超过 10 MB 的 WAV、MP3、M4A、AAC、FLAC 或 OGG 录音。')
+                source = uploaded.with_name('upload' + suffix)
+                source.write_bytes(data)
+                self.normalize_sample(source, uploaded)
+            else:
+                record = self.read(self.path(person_id), {}) if person_id else {}
+                staged_sample = record.get({'aliyun': 'aliyunSample', 'minimax': 'minimaxSample'}.get(provider))
+                sample = self.sample({'sample': staged_sample or person.get('sample')})
+                shutil.copyfile(sample, uploaded)
+            with self.app.transaction():
+                if path.is_file():
+                    return self.draft_status(ident, actor_id)
+                if person_id:
+                    current = self.load_person(person_id)[1]
+                    if self.active(person_id) or voice_profiles(current).get(key) != baseline:
+                        raise ValueError('音色状态已变化，请重新打开人物资料后再试。')
+                folder = self.folder(ident)
+                try:
+                    folder.mkdir(parents=True)
+                    sample = folder / 'sample.wav'
+                    shutil.move(uploaded, sample)
+                    self.write(path, {'owner': actor_id, 'person': person_id, 'key': key,
+                                      'provider': provider, 'model': model, 'connection': connection,
+                                      'sample': str(sample.relative_to(self.pc.directory().resolve())),
+                                      'newSample': bool(data), 'baseline': baseline, 'created': time.time()})
+                    self.start(ident, slots, speaker, overwrite, provider, model, draft=True)
+                except Exception:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    raise
+        return self.draft_status(ident, actor_id)
+
+    def resume_draft(self, ident, actor_id):
+        with self.app.transaction():
+            meta = self.draft_for_user(ident, actor_id)
+            if self.draft_status(ident, actor_id)['resumable']:
+                self.start(ident, requested=meta['provider'], model=meta['model'], draft=True)
+            return self.draft_status(ident, actor_id)
+
+    def prepare_save(self, cfg, person, values, actor_id, *, creating=False):
+        provider = values.get('person_voice_provider') or person.get('voice_provider') or 'volcengine'
+        model = values.get('person_aliyun_model') or person.get('aliyun_model') or cfg.get('settings', {}).get('aliyun_model')
+        selected = voice_key(provider, model)
+        profiles = voice_profiles(person)
+        samples = {}
+        for ident in voice_draft_tokens(values):
+            draft = self.draft_for_user(ident, actor_id)
+            result = self.draft_status(ident, actor_id)['voice']
+            key = draft['key']
+            if draft['person'] != (None if creating else person['id']) or not result:
+                raise ValueError('复刻尚未完成，请在当前人物表单重新检查。')
+            if key in samples or (profiles.get(key) != draft['baseline'] and profiles.get(key, {}).get('revision') != ident):
+                raise ValueError('音色已被更新，请重新打开人物资料后再试。')
+            if key == 'volcengine' and result.get('speaker') != 'custom_speaker_id':
+                owner = self.slot_owners(cfg).get(result['speaker'])
+                if owner and owner != person['id']:
+                    raise ValueError('这个音色槽位已绑定其他数字人。')
+            profiles[key] = {**result, 'revision': ident}
+            samples[key] = draft['sample'] if draft['newSample'] else None
+        current = profiles.get(selected)
+        if not current or not current.get('speaker'):
+            raise ValueError('请先完成当前平台的音色复刻。')
+        person['voice_profiles'] = profiles
+        return ({**values, 'speaker': current['speaker'], 'person_voice_provider': provider,
+                 'custom_speaker_id': current.get('custom_speaker_id')},
+                current, samples.get(selected))
 
     def sample(self, person):
         path = self.pc.asset_path(person.get('sample'))
@@ -297,7 +451,7 @@ class VoiceTraining:
             return {'speaker_id': 'custom_speaker_id', 'custom_speaker_id': 'montage_' + uuid.uuid4().hex}
         if mode != 'prepaid':
             raise ValueError('请先在设置 → 制作服务中选择复刻方式。')
-        used = {p.get('speaker') for p in cfg['people'].values()}
+        used = self.reserved_slots(cfg, person['id']) | self.slot_owners(cfg).keys()
         for other in cfg['people']:
             if other != person['id']:
                 used.add(self.read(self.path(other), {}).get('speaker_id'))
@@ -306,33 +460,45 @@ class VoiceTraining:
             raise ValueError('当前没有空闲预付费音色槽位，请在制作服务中填写未占用的槽位 ID。')
         return {'speaker_id': speaker}
 
-    def available_slots(self, ident=None, project=None):
+    def slot_owners(self, cfg):
+        owners = {}
+        for ident, person in cfg['people'].items():
+            speaker = voice_profiles(person).get('volcengine', {}).get('speaker')
+            if speaker and speaker != 'custom_speaker_id':
+                owners[speaker] = ident
+        return owners
+
+    def available_slots(self, ident=None, project=None, *, draft=False):
         from service_checks import check
         slots = check(self.app, {'kind': 'voice_slots', 'project': project})['slots']
         cfg = self.pc.load()
-        owners = {person['speaker']: person['name'] for person in cfg['people'].values()
-                  if person.get('speaker') and (person.get('voice_provider') or 'volcengine') == 'volcengine'}
+        owners = self.slot_owners(cfg)
         busy = self.reserved_slots(cfg, ident)
-        return [{**slot, 'owner': owners.get(slot['id']), 'empty': slot['empty'] and slot['id'] not in owners,
-                 'selectable': slot['selectable'] and slot['id'] not in busy,
+        return [{**slot, 'owner': cfg['people'].get(owners.get(slot['id']), {}).get('name'),
+                 'empty': slot['empty'] and slot['id'] not in owners,
+                 'selectable': slot['selectable'] and slot['id'] not in busy and not (draft and slot['id'] in owners),
                  'status': '本机复刻中' if slot['id'] in busy else slot['status']} for slot in slots]
 
     def reserved_slots(self, cfg, ident):
         reserved = set()
-        for other in cfg['people']:
+        for other in self.training_ids(cfg):
             if other == ident:
                 continue
             record = self.read(self.path(other), {})
-            if self.active(other) or (record.get('phase') in ('submission_unknown', 'submitted')
-                                      and record.get('workbench', {}).get('state') == 'paused'):
+            state = record.get('workbench', {}).get('state')
+            phase = record.get('phase')
+            if (state in ACTIVE or (phase in ('submission_unknown', 'submitted') and state == 'paused')
+                    or (phase == 'ready' and re.fullmatch(DRAFT_ID, other)
+                        and self.read(self.draft_path(other), {}).get('created', 0) + DRAFT_LIFETIME >= time.time())):
                 reserved.add(record.get('speaker_id'))
         return reserved
 
-    def select_slot(self, cfg, ident, slots, speaker, overwrite):
+    def select_slot(self, cfg, ident, slots, speaker, overwrite, *, draft=False):
         reserved = self.reserved_slots(cfg, ident)
-        owners = {p['speaker']: p['id'] for p in cfg['people'].values()
-                  if p.get('speaker') and (p.get('voice_provider') or 'volcengine') == 'volcengine'}
-        options = [slot for slot in slots if slot['selectable'] and slot['id'] not in reserved]
+        owners = self.slot_owners(cfg)
+        protected = {slot for slot, owner in owners.items()
+                     if draft or cfg['people'][owner].get('speaker') != slot}
+        options = [slot for slot in slots if slot['selectable'] and slot['id'] not in reserved | protected]
         if speaker:
             choice = next((slot for slot in options if slot['id'] == speaker), None)
             if choice is None:
@@ -404,9 +570,9 @@ class VoiceTraining:
         self.write(path, record)
         return self.public(person)
 
-    def start(self, ident, slots=None, speaker=None, overwrite=False, requested=None, model=None):
+    def start(self, ident, slots=None, speaker=None, overwrite=False, requested=None, model=None, *, draft=False):
         with self.app.transaction():
-            cfg, person = self.load_person(ident)
+            cfg, person = self.load_person(ident, draft=draft)
             if self.active(ident):
                 return self.public(person)
             path = self.path(ident)
@@ -437,7 +603,7 @@ class VoiceTraining:
                 if slots is not None:
                     if not self.public(person)['needsSlot'] or provider != 'volcengine':
                         raise ValueError('已经有复刻任务在处理，请等结果返回。')
-                    identity = self.select_slot(cfg, ident, slots, speaker, overwrite)
+                    identity = self.select_slot(cfg, ident, slots, speaker, overwrite, draft=draft)
                     if record.get('speaker_id') == 'custom_speaker_id':
                         self.write(path.with_name('voice-training-previous-postpaid.json'), record)
                     record = {**identity, 'phase': 'workbench_queued', 'connection': person.get('connection')}
@@ -483,13 +649,27 @@ class VoiceTraining:
             self.write(path, record)
             return self.public(person)
 
+    def training_ids(self, cfg):
+        return [*cfg['people'], *self.draft_ids()]
+
+    def prune_drafts(self, now):
+        if now < self.next_draft_cleanup:
+            return
+        self.next_draft_cleanup = now + 3600
+        for ident in self.draft_ids():
+            path = self.draft_path(ident)
+            created = self.read(path, {}).get('created', path.parent.stat().st_mtime)
+            if created + DRAFT_LIFETIME < now and not self.active(ident):
+                shutil.rmtree(path.parent)
+
     def tick(self):
         if self.worker and self.worker.is_alive():
             return
         now = time.time()
         with self.app.transaction():
             due = []
-            for ident in self.pc.load()['people']:
+            self.prune_drafts(now)
+            for ident in self.training_ids(self.pc.load()):
                 path = self.path(ident)
                 record = self.read(path, {})
                 state = record.get('workbench', {})
@@ -508,7 +688,7 @@ class VoiceTraining:
         state = record['workbench']
         submitting = False
         try:
-            cfg, person = self.load_person(ident)
+            cfg, person = self.load_person(ident, draft=bool(re.fullmatch(DRAFT_ID, ident)))
             is_minimax = record.get('provider') == 'minimax'
             is_aliyun = record.get('provider') == 'aliyun'
             phase = record['phase']
@@ -713,6 +893,13 @@ class VoiceTraining:
         with self.app.transaction():
             if self.read(path, {}).get('workbench', {}).get('ticket') != ticket:
                 return
+            if re.fullmatch(DRAFT_ID, ident):
+                record['result'] = {'speaker': identity['speaker_id'],
+                                    'custom_speaker_id': identity.get('custom_speaker_id'),
+                                    'aliyun_workspace': record.get('workspace')}
+                record['phase'] = 'ready'
+                self.finish(path, record, ticket, 'ready', '复刻完成，音色 ID 已自动填写。')
+                return
             cfg, person = self.load_person(ident)
             if record.get('retraining'):
                 person['sample'] = record['replacementSample']
@@ -727,6 +914,7 @@ class VoiceTraining:
                     if (prior and not matches_binding(person, prior)) or (not prior and person.get('speaker')):
                         self.finish(path, record, ticket, 'failed', '人物音色已变化，请检查当前绑定。')
                         return
+                    person['voice_profiles'] = voice_profiles(person)
                     person.update(speaker=voice_id, custom_speaker_id=None, status='ready', voice_provider='aliyun',
                                   aliyun_model=record['model'], aliyun_workspace=record['workspace'])
                     from voice_dialects import supported_dialects
@@ -745,6 +933,7 @@ class VoiceTraining:
                     if not matches_binding(person, record['previousBinding']):
                         self.finish(path, record, ticket, 'failed', '人物音色已变化，请检查当前绑定。')
                         return
+                    person['voice_profiles'] = voice_profiles(person)
                     person.update(speaker=voice_id, custom_speaker_id=None, status='ready', voice_provider='minimax')
                     person.pop('aliyun_model', None)
                     person.pop('aliyun_workspace', None)
@@ -762,6 +951,7 @@ class VoiceTraining:
                 if not person.get('speaker') and (record.get('slotOwner') or record.get('provider') == 'minimax'):
                     owner = cfg['people'].get(record.get('slotOwner'))
                     if owner and owner['id'] != ident and owner.get('speaker') == identity['speaker_id']:
+                        owner.get('voice_profiles', {}).pop('volcengine', None)
                         owner.update(speaker=None, custom_speaker_id=None, status='needs_voice')
                         owner.pop('voice_provider', None)
                         old_path = self.path(owner['id'])
