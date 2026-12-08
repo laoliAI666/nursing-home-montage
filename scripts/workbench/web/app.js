@@ -91,6 +91,7 @@ function updateChrome() {
   $('#page-label').textContent = route==='settings'&&location.hash==='#settings/music'?'配乐管理':labels[route] || labels.create;
 }
 const voicePlatforms={volcengine:'火山语音',minimax:'MiniMax',aliyun:'阿里百炼'};
+const volcengineModels={'doubao-seed-tts-3.0':'豆包语音合成 3.0（支持跨方言）','seed-tts-2.0':'豆包语音合成 2.0（仅原音语种）'};
 const aliyunModels={'qwen-audio-3.1-tts-plus':'千问 Qwen-Audio 3.1 TTS Plus','cosyvoice-v3.5-flash':'CosyVoice 3.5 Flash'};
 const fallbackDialectCatalog={
   defaultLabel:'普通话（默认）',
@@ -103,13 +104,15 @@ const fallbackDialectCatalog={
   support:{
     aliyun:{'qwen-audio-3.1-tts-plus':['yue','changsha','chongqing','shaanxi'],'cosyvoice-v3.5-flash':['yue','changsha','shaanxi']},
     minimax:{'speech-2.8-hd':['yue'],'speech-2.8-turbo':['yue']},
-    volcengine:[],
+    volcengine:{'doubao-seed-tts-3.0':['yue','changsha','chongqing','shaanxi'],'seed-tts-2.0':[]},
   },
   hints:{
     'aliyun:qwen-audio-3.1-tts-plus':'当前模型支持全部 4 种方言（广东话、长沙话、重庆话、陕西话），保存后可用于试听与配音；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
     'aliyun:cosyvoice-v3.5-flash':'当前模型支持广东话、长沙话（按湖南话合成）、陕西话；暂不支持重庆话（已置灰）；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
     minimax:'MiniMax 当前仅原生支持广东话（粤语）；长沙话、重庆话、陕西话暂不支持（已置灰）；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
-    volcengine:'火山语音复刻暂不支持通过参数切换方言（以上 4 种已置灰）；如需方言请切换至阿里百炼，或直接上传方言录音复刻。',
+    'volcengine:doubao-seed-tts-3.0':'当前模型支持全部 4 种方言（广东话、长沙话、重庆话按四川话合成、陕西话），保存后可用于试听与配音；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
+    'volcengine:seed-tts-2.0':'豆包 2.0 复刻暂不支持通过参数切换方言（以上 4 种已置灰）；如需方言请切换至「豆包语音合成 3.0」或阿里百炼，或直接上传方言录音复刻。',
+    volcengine:'豆包 2.0 复刻暂不支持通过参数切换方言（以上 4 种已置灰）；如需方言请切换至「豆包语音合成 3.0」或阿里百炼，或直接上传方言录音复刻。',
   },
 };
 function dialectCatalog() {return state.config?.voice?.dialects||fallbackDialectCatalog;}
@@ -120,7 +123,12 @@ function supportedDialectsFor(provider, model) {
     const m=model||state.config?.voice?.minimaxModel||'speech-2.8-hd';
     return s.minimax?.[m]||['yue'];
   }
-  return s.volcengine||[];
+  if(provider==='volcengine'){
+    if(Array.isArray(s.volcengine))return s.volcengine;
+    const m=model||state.config?.voice?.volcengineModel||'doubao-seed-tts-3.0';
+    return s.volcengine?.[m]||[];
+  }
+  return [];
 }
 function dialectLabel(code, short=false) {
   if(!code)return short?'普通话':(dialectCatalog().defaultLabel||'普通话（默认）');
@@ -130,6 +138,7 @@ function dialectLabel(code, short=false) {
 function dialectHintFor(provider, model) {
   const hints=dialectCatalog().hints||{};
   if(provider==='aliyun')return hints[`aliyun:${model}`]||'';
+  if(provider==='volcengine')return hints[`volcengine:${model}`]||hints.volcengine||'';
   return hints[provider]||'';
 }
 function dialectOptionsHtml(selected, provider, model) {
@@ -143,6 +152,9 @@ function dialectOptionsHtml(selected, provider, model) {
     return `<option value="${E(item.id)}" ${current===item.id?'selected':''} ${ok?'':'disabled'}>${E(text)}</option>`;
   }).join('');
   return base+items;
+}
+function volcengineModelOptions(selected) {
+  return Object.entries(volcengineModels).map(([id,label])=>`<option value="${id}" ${id===selected?'selected':''}>${label}</option>`).join('');
 }
 function aliyunModelOptions(selected) {
   return Object.entries(aliyunModels).map(([id,label])=>`<option value="${id}" ${id===selected?'selected':''}>${label}</option>`).join('');
@@ -309,6 +321,11 @@ function productionServiceSettings(config) {
         <fieldset class="provider-fields" data-speech-provider="volcengine" ${fire?'':'hidden disabled'}>
         ${credentialField('api_key','火山语音 API Key',conn.speech,'填写火山语音 API Key',undefined,
           `<p class="form-help" id="fire-speech-key-guide">${credentialLink(volcengineSpeechKeyUrl(config.voice.project),'获取该项目的火山语音 API Key')}</p>`)}
+        <div class="form-group">
+          <label class="field-label" for="volcengine-model">默认火山语音模型</label>
+          <select name="volcengine_model" id="volcengine-model">${volcengineModelOptions(config.voice.volcengineModel||'doubao-seed-tts-3.0')}</select>
+          <p class="form-help">新复刻默认用这个模型，也可以在数字人页另选。使用 3.0 需在火山控制台开通「豆包语音合成模型 3.0」。</p>
+        </div>
         <div class="form-group">
           <label class="field-label" for="voice-project">火山项目</label>
           <input class="input" name="voice_project" id="voice-project" value="${E(config.voice.project)}" placeholder="default">
@@ -592,12 +609,24 @@ async function showVoiceSlots(opener, draft) {
 function personVoicePlatform(person) {
   return person.voice_provider||(person.speaker?'volcengine':state.config.voice.provider);
 }
+function personVolcengineModel(person) {
+  if (person?.volcengine_model) return person.volcengine_model;
+  if (person?.speaker && boundVoicePlatform(person) === 'volcengine') return 'seed-tts-2.0';
+  return state.config?.voice?.volcengineModel || 'doubao-seed-tts-3.0';
+}
 const personVoiceDrafts = new WeakMap();
 const activeVoiceStates = ['queued', 'checking', 'submitting', 'training'];
 function personVoiceChoice(form) {
   const provider = form.elements.person_voice_provider.value;
-  const model = provider === 'aliyun' ? form.elements.person_aliyun_model.value : '';
-  return {provider, model, key:model ? provider + ':' + model : provider};
+  if (provider === 'aliyun') {
+    const model = form.elements.person_aliyun_model.value;
+    return {provider, model, key:'aliyun:' + model};
+  }
+  if (provider === 'volcengine') {
+    const model = form.elements.person_volcengine_model.value;
+    return {provider, model, key:model === 'doubao-seed-tts-3.0' ? 'volcengine:doubao-seed-tts-3.0' : 'volcengine'};
+  }
+  return {provider, model:'', key:provider};
 }
 function voiceMissingSampleNotice(options, targetLabel) {
   return options?.canGenerateFromBound
@@ -617,6 +646,9 @@ function canResumeSavedVoice(person, choice) {
   if (choice.provider === 'aliyun') {
     return voice?.aliyunClone?.resuming && voice.aliyunClone.model === choice.model;
   }
+  if (choice.provider === 'volcengine') {
+    return voice?.canQuery && voice.attemptProvider === 'volcengine' && (!voice.attemptModel || voice.attemptModel === choice.model);
+  }
   return voice?.canQuery && voice.attemptProvider === choice.provider;
 }
 function paintPersonVoice(form) {
@@ -629,7 +661,9 @@ function paintPersonVoice(form) {
   const status = draft.attempts.get(key);
   const legacy = person?.voiceTraining;
   const canResume = status?.resumable || canResumeSavedVoice(person, choice);
-  const reference = provider === 'aliyun' ? legacy?.aliyunClone : provider === 'minimax' ? legacy?.minimaxSwitch : null;
+  const reference = provider === 'aliyun' ? legacy?.aliyunClone
+    : provider === 'minimax' ? legacy?.minimaxSwitch
+    : provider === 'volcengine' ? legacy?.volcengineClone : null;
   const hasSample = personVoiceFile(form) || legacy?.hasSample || reference?.hasSample;
   const legacyActive = activeVoiceStates.includes(legacy?.state);
   const working = Boolean(draft.active || legacyActive);
@@ -787,12 +821,17 @@ function personReadiness(person) {
 }
 let voicePreviewUrl;
 function voicePreviewBinding(person) {
-  return person?.speaker?[boundVoicePlatform(person),person.speaker,person.custom_speaker_id??null,
-    person.aliyun_model??null,person.speech_rate??null,person.voice_dialect||'']:null;
+  if(!person?.speaker)return null;
+  const provider=boundVoicePlatform(person);
+  const model=provider==='aliyun'?(person.aliyun_model??null):provider==='volcengine'?(person.volcengine_model??null):null;
+  return [provider,person.speaker,person.custom_speaker_id??null,
+    model,person.speech_rate??null,person.voice_dialect||''];
 }
 function voicePreviewPlatformText(person) {
   if(!person?.speaker)return '';
-  const base=voicePlatforms[boundVoicePlatform(person)]||'';
+  const provider=boundVoicePlatform(person);
+  const base=provider==='volcengine'&&person.volcengine_model==='doubao-seed-tts-3.0'
+    ?'火山语音 3.0':(voicePlatforms[provider]||'');
   return person.voice_dialect?`${base} · ${dialectLabel(person.voice_dialect,true)}`:base;
 }
 function clearVoicePreview() {
@@ -982,6 +1021,10 @@ function personEditor() {
                 </div>
               </div>
               <fieldset class="form-group provider-fields" data-person-platform="volcengine" ${provider==='volcengine'?'':'hidden disabled'}>
+                <div class="form-group">
+                  <label class="field-label" for="person-volcengine-model">火山语音模型</label>
+                  <select id="person-volcengine-model" name="person_volcengine_model">${volcengineModelOptions(personVolcengineModel(p))}</select>
+                </div>
                 <label class="field-label" for="person-speaker">火山音色 ID</label>
                 <input class="input" id="person-speaker" name="speaker" readonly placeholder="复刻成功后自动填入">
               </fieldset>
@@ -999,8 +1042,8 @@ function personEditor() {
               </fieldset>
               <div class="form-group">
                 <label class="field-label" for="person-voice-dialect">配音方言<span class="optional">默认普通话</span></label>
-                <select id="person-voice-dialect" name="voice_dialect" data-search="false">${dialectOptionsHtml(p?.voice_dialect||'', provider, p?.aliyun_model||state.config.voice.aliyunModel)}</select>
-                <p id="person-dialect-help" class="form-help">${E(dialectHintFor(provider, p?.aliyun_model||state.config.voice.aliyunModel))}</p>
+                <select id="person-voice-dialect" name="voice_dialect" data-search="false">${dialectOptionsHtml(p?.voice_dialect||'', provider, provider==='aliyun'?(p?.aliyun_model||state.config.voice.aliyunModel):provider==='volcengine'?personVolcengineModel(p):'')}</select>
+                <p id="person-dialect-help" class="form-help">${E(dialectHintFor(provider, provider==='aliyun'?(p?.aliyun_model||state.config.voice.aliyunModel):provider==='volcengine'?personVolcengineModel(p):''))}</p>
                 <p id="person-dialect-reset-note" class="form-help" role="status" hidden></p>
               </div>
               <div id="person-voice-editor" class="form-group">
@@ -1152,13 +1195,14 @@ function syncPersonVoice(form) {
   for(const fields of form.querySelectorAll('[data-person-platform]')){
     toggleProviderFields(fields,fields.dataset.personPlatform===provider);
   }
-  const aliModel=form.elements.person_aliyun_model.value;
+  const activeModel=provider==='aliyun'?form.elements.person_aliyun_model.value
+    :provider==='volcengine'?form.elements.person_volcengine_model.value:'';
   const dialectSelect=form.elements.voice_dialect;
   if(dialectSelect){
     const prevDialect=dialectSelect.value;
-    dialectSelect.innerHTML=dialectOptionsHtml(prevDialect,provider,aliModel);
+    dialectSelect.innerHTML=dialectOptionsHtml(prevDialect,provider,activeModel);
     const help=$('#person-dialect-help');
-    if(help)help.textContent=dialectHintFor(provider,aliModel);
+    if(help)help.textContent=dialectHintFor(provider,activeModel);
     const resetNote=$('#person-dialect-reset-note');
     if(resetNote){
       if(prevDialect&&!dialectSelect.value){
@@ -1210,6 +1254,7 @@ function bindPerson() {
   const editing=()=>state.config.people.find(person=>person.id===editPerson);
   bindVoicePreview(editing);
   form.elements.person_voice_provider.addEventListener('change',()=>syncPersonVoice(form));
+  form.elements.person_volcengine_model.addEventListener('change',()=>syncPersonVoice(form));
   form.elements.person_aliyun_model.addEventListener('change',()=>syncPersonVoice(form));
   form.elements.voice_dialect?.addEventListener('change',()=>{
     const resetNote=$('#person-dialect-reset-note');

@@ -72,10 +72,36 @@ def synthesize(text, cfg, directory, revision=0):
         if dialect:
             result['dialect'] = dialect
         return result
+    volc_model = settings.get('volcengine_model') or ('doubao-seed-tts-3.0' if settings.get('model') == 'doubao-seed-tts-3.0' else 'seed-tts-2.0')
+    if volc_model == 'doubao-seed-tts-3.0':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
+        from volcengine_voice import MODEL_3_0, synthesize_v3
+        dialect = settings.get('dialect') or None
+        directory = Path(directory)
+        data, payload, trace = synthesize_v3(
+            text,
+            settings['speaker'],
+            settings['speech_rate'],
+            key,
+            custom_speaker_id=settings.get('custom_speaker_id'),
+            dialect=dialect,
+            pronunciation_dict=settings.get('pronunciation_dict'),
+            sample_rate=settings.get('sample_rate', 24000),
+            bit_rate=settings.get('bit_rate', 160000),
+        )
+        write_json(directory / f"tts-request-{revision}.json", payload)
+        output = directory / f"narration-{revision}.mp3"
+        output.write_bytes(data)
+        result = {'file': str(output), 'provider': 'volcengine', 'speaker': settings['speaker'],
+                  'model': MODEL_3_0, 'resource_id': MODEL_3_0, 'speech_rate': settings['speech_rate'],
+                  'logid': trace, 'revision': revision}
+        if dialect:
+            result['dialect'] = dialect
+        return result
     if settings.get('dialect'):
         sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
         from voice_dialects import validate_dialect
-        validate_dialect(settings['dialect'], 'volcengine')
+        validate_dialect(settings['dialect'], 'volcengine', volc_model)
     payload = {"user": {"uid": "project-text-to-digital-human"}, "req_params": {
         "text": text, "speaker": settings["speaker"], "model": settings["model"],
         "audio_params": {"format": "mp3", "sample_rate": settings["sample_rate"],

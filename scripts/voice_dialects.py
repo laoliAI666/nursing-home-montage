@@ -23,6 +23,29 @@ MINIMAX_MODEL_SUPPORT = {
     'speech-2.8-turbo': ('yue',),
 }
 
+VOLCENGINE_MODEL_SUPPORT = {
+    'doubao-seed-tts-3.0': ('yue', 'changsha', 'chongqing', 'shaanxi'),
+    'seed-tts-2.0': (),
+}
+
+VOLCENGINE_LANGUAGE_CODES = {
+    'doubao-seed-tts-3.0': {
+        'yue': 'yue',
+        'changsha': 'zh-CN-x-changsha',
+        'chongqing': 'zh-CN-x-sichuan',
+        'shaanxi': 'zh-CN-x-shaanxi',
+    },
+}
+
+VOLCENGINE_DIALECT_INSTRUCTIONS = {
+    'doubao-seed-tts-3.0': {
+        'yue': '请用地道的广东话自然朗读。',
+        'changsha': '请用地道的长沙话自然朗读。',
+        'chongqing': '请用地道的四川话自然朗读。',
+        'shaanxi': '请用地道的陕西话自然朗读。',
+    },
+}
+
 ALIYUN_LANGUAGE_HINTS = {
     'qwen-audio-3.1-tts-plus': {
         'yue': ('zh-yue',),
@@ -48,7 +71,9 @@ MODEL_HINTS = {
     'aliyun:qwen-audio-3.1-tts-plus': '当前模型支持全部 4 种方言（广东话、长沙话、重庆话、陕西话），保存后可用于试听与配音；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
     'aliyun:cosyvoice-v3.5-flash': '当前模型支持广东话、长沙话（按湖南话合成）、陕西话；暂不支持重庆话（已置灰）；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
     'minimax': 'MiniMax 当前仅原生支持广东话（粤语）；长沙话、重庆话、陕西话暂不支持（已置灰）；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
-    'volcengine': '火山语音复刻暂不支持通过参数切换方言（以上 4 种已置灰）；如需方言请切换至阿里百炼，或直接上传方言录音复刻。',
+    'volcengine:doubao-seed-tts-3.0': '当前模型支持全部 4 种方言（广东话、长沙话、重庆话按四川话合成、陕西话），保存后可用于试听与配音；选广东话时 AI 写口播稿也会自动按粤语口语习惯生成。',
+    'volcengine:seed-tts-2.0': '豆包 2.0 复刻暂不支持通过参数切换方言（以上 4 种已置灰）；如需方言请切换至「豆包语音合成 3.0」或阿里百炼，或直接上传方言录音复刻。',
+    'volcengine': '豆包 2.0 复刻暂不支持通过参数切换方言（以上 4 种已置灰）；如需方言请切换至「豆包语音合成 3.0」或阿里百炼，或直接上传方言录音复刻。',
 }
 
 CANTONESE_NARRATION_GUIDANCE = (
@@ -235,6 +260,10 @@ def supported_dialects(provider, model=None):
         if model:
             return MINIMAX_MODEL_SUPPORT.get(model, ())
         return ('yue',)
+    if prov == 'volcengine':
+        if model:
+            return VOLCENGINE_MODEL_SUPPORT.get(model, ())
+        return ()
     return ()
 
 
@@ -282,6 +311,20 @@ def minimax_language_boost(dialect, model=None):
     if not code:
         return None
     return MINIMAX_LANGUAGE_BOOST[code]
+
+
+def volcengine_language_code(dialect, model):
+    code = validate_dialect(dialect, 'volcengine', model)
+    if not code:
+        return 'zh'
+    return VOLCENGINE_LANGUAGE_CODES.get(model, {}).get(code, 'zh')
+
+
+def volcengine_dialect_instruction(dialect, model):
+    code = validate_dialect(dialect, 'volcengine', model)
+    if not code:
+        return None
+    return VOLCENGINE_DIALECT_INSTRUCTIONS.get(model, {}).get(code)
 
 
 def preview_text(name, dialect=None):
@@ -335,7 +378,7 @@ def public_catalog():
         'support': {
             'aliyun': {k: list(v) for k, v in ALIYUN_MODEL_SUPPORT.items()},
             'minimax': {k: list(v) for k, v in MINIMAX_MODEL_SUPPORT.items()},
-            'volcengine': [],
+            'volcengine': {k: list(v) for k, v in VOLCENGINE_MODEL_SUPPORT.items()},
         },
         'hints': dict(MODEL_HINTS),
     }

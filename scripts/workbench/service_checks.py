@@ -199,15 +199,27 @@ def person_audio(app, cfg, person, text, fields, main_key=None):
         from minimax_voice import synthesize
         model = fields.get('minimax_model') or cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd')
         return synthesize(text, person['speaker'], model, person.get('speech_rate') or 0, key, dialect=dialect)[0]
-    if dialect:
-        from voice_dialects import validate_dialect
-        validate_dialect(dialect, 'volcengine')
+    from volcengine_voice import is_v3, person_model, synthesize_v3
+    volc_model = person_model(person, cfg)
     connection_name = person.get('connection') or 'main'
     connection = cfg['connections'].get(connection_name, {})
     key = (main_key if connection_name == 'main' and main_key is not None
            else app.pc.connection_keys(connection)[0])
     if not key:
         raise ValueError('该人物绑定的语音连接缺少 API Key。')
+    if is_v3(volc_model):
+        return synthesize_v3(
+            text,
+            person['speaker'],
+            person.get('speech_rate', 0),
+            key,
+            custom_speaker_id=person.get('custom_speaker_id'),
+            dialect=dialect,
+            timeout=25,
+        )[0]
+    if dialect:
+        from voice_dialects import validate_dialect
+        validate_dialect(dialect, 'volcengine', volc_model)
     media = json.loads((app.skill / 'modules/digital-human/config.json').read_text(encoding='utf-8'))
     defaults = json.loads((app.skill / 'preset.json').read_text(encoding='utf-8'))['voice']
     voice = {**media['tts'], **defaults, **cfg.get('settings', {}).get('voice', {}), **connection.get('tts', {})}
@@ -224,8 +236,12 @@ def preview_voice(app, ident, values):
         raise ValueError(f'试听文案最多 {PREVIEW_TEXT_LIMIT} 个字符。')
     if not person.get('speaker'):
         raise ValueError('请先复刻或绑定音色，再试听。')
-    expected = [person.get('voice_provider') or 'volcengine', person['speaker'],
-                person.get('custom_speaker_id'), person.get('aliyun_model'),
+    provider = person.get('voice_provider') or 'volcengine'
+    model_binding = (person.get('aliyun_model') if provider == 'aliyun'
+                     else person.get('volcengine_model') if provider == 'volcengine'
+                     else None)
+    expected = [provider, person['speaker'],
+                person.get('custom_speaker_id'), model_binding,
                 person.get('speech_rate'), person.get('voice_dialect') or '']
     if values.get('binding') != expected:
         raise ValueError('音色、方言或语速已更新，请刷新人物资料后再试听。')

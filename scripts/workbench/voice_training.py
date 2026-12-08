@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import voice_clone
+import volcengine_voice
 import minimax_voice
 import aliyun_voice
 
@@ -39,21 +40,34 @@ def managed_postpaid(person, record):
 
 
 def voice_binding(person):
-    return {field: person.get(field) for field in ('speaker', 'custom_speaker_id', 'voice_provider', 'connection', 'aliyun_model', 'aliyun_workspace')}
+    return {field: person.get(field) for field in ('speaker', 'custom_speaker_id', 'voice_provider', 'connection', 'aliyun_model', 'aliyun_workspace', 'volcengine_model')}
 
 
 def voice_key(provider, model=None):
     if provider == 'aliyun':
         return f'aliyun:{aliyun_voice.model_id(model)}'
-    if provider in ('minimax', 'volcengine'):
+    if provider == 'volcengine':
+        if not model:
+            return 'volcengine'
+        resolved = volcengine_voice.model_id(model)
+        return f'volcengine:{resolved}' if volcengine_voice.is_v3(resolved) else 'volcengine'
+    if provider == 'minimax':
         return provider
     raise ValueError('请选择支持的语音平台。')
+
+
+def is_volcengine_profile_key(key):
+    return key == 'volcengine' or str(key or '').startswith('volcengine:')
 
 
 def voice_profiles(person):
     profiles = dict(person.get('voice_profiles') or {})
     if person.get('speaker'):
-        key = voice_key(person.get('voice_provider') or 'volcengine', person.get('aliyun_model'))
+        provider = person.get('voice_provider') or 'volcengine'
+        model = (person.get('aliyun_model') if provider == 'aliyun'
+                 else person.get('volcengine_model') if provider == 'volcengine'
+                 else None)
+        key = voice_key(provider, model)
         binding = {k: person.get(k) for k in ('speaker', 'custom_speaker_id', 'aliyun_workspace')}
         if any(profiles.get(key, {}).get(k) != v for k, v in binding.items()):
             profiles[key] = binding
@@ -93,8 +107,12 @@ def voice_http_status(message):
 def permission_message(status, record):
     if status == 401:
         return '火山未接受当前语音 API Key。请在工作台设置里更新后，再点「复刻」。'
+    v3 = volcengine_voice.is_v3(record.get('model'))
+    model_name = '豆包语音合成模型 3.0' if v3 else '声音复刻模型 2.0'
     if record.get('speaker_id') == 'custom_speaker_id':
-        return '请在当前语音 API Key 所属的火山项目开通「声音复刻模型 2.0」和「后付费音色」，然后再点「复刻」。'
+        return f'请在当前语音 API Key 所属的火山项目开通「{model_name}」和「后付费音色」，然后再点「复刻」。'
+    if v3:
+        return '请确认当前语音 API Key 所属的火山项目已开通「豆包语音合成模型 3.0」和声音复刻，并且可以使用所选音色，然后再点「复刻」。'
     return '请确认当前语音 API Key 所属的火山项目已开通声音复刻，并且可以使用所选音色，然后再点「复刻」。'
 
 
@@ -203,6 +221,14 @@ class VoiceTraining:
                 'canGenerateFromBound': bool(bound and can_edit and bound_configured),
                 'boundProvider': bound_provider,
             }
+        volc_sample = self.pc.asset_path(record.get('volcengineSample'))
+        volc_can_upload = state_name not in ACTIVE and not ali_resuming and (not can_query or needs_slot)
+        volcengine_clone = {
+            'hasSample': has_sample or bool(volc_sample and volc_sample.is_file()),
+            'canUpload': volc_can_upload,
+            'canGenerateFromBound': bool(bound and volc_can_upload and bound_configured),
+            'boundProvider': bound_provider,
+        }
         return {
             'state': state_name,
             'message': permission_message(http_status, record) if needs_permission else message,
@@ -215,8 +241,10 @@ class VoiceTraining:
             'canQuery': can_query,
             'needsSlot': needs_slot,
             'attemptProvider': record.get('provider', 'volcengine') if phase else None,
+            'attemptModel': record.get('model') if phase else None,
             'minimaxSwitch': minimax_switch,
             'aliyunClone': aliyun_clone,
+            'volcengineClone': volcengine_clone,
             'replacePostpaid': replace_postpaid,
             'canRetrain': can_retrain,
             'hasReplacement': can_retrain and has_replacement,
@@ -264,7 +292,11 @@ class VoiceTraining:
         cfg = self.pc.load()
         person = self.load_person(person_id)[1] if person_id else {}
         if provider == 'aliyun':
-            model = model or cfg.get('settings', {}).get('aliyun_model')
+            model = model or cfg.get('settings', {}).get('aliyun_model', aliyun_voice.DEFAULT_MODEL)
+        elif provider == 'volcengine':
+            model = volcengine_voice.model_id(
+                model or cfg.get('settings', {}).get('volcengine_model', volcengine_voice.DEFAULT_MODEL)
+            )
         key = voice_key(provider, model)
         baseline = voice_profiles(person).get(key)
         if baseline and not replace:
@@ -284,7 +316,7 @@ class VoiceTraining:
                 self.normalize_sample(source, uploaded)
             else:
                 record = self.read(self.path(person_id), {}) if person_id else {}
-                staged_sample = record.get({'aliyun': 'aliyunSample', 'minimax': 'minimaxSample'}.get(provider))
+                staged_sample = record.get({'aliyun': 'aliyunSample', 'minimax': 'minimaxSample', 'volcengine': 'volcengineSample'}.get(provider))
                 sample = self.sample({'sample': staged_sample or person.get('sample')})
                 shutil.copyfile(sample, uploaded)
             with self.app.transaction():
@@ -318,7 +350,16 @@ class VoiceTraining:
 
     def prepare_save(self, cfg, person, values, actor_id, *, creating=False):
         provider = values.get('person_voice_provider') or person.get('voice_provider') or 'volcengine'
-        model = values.get('person_aliyun_model') or person.get('aliyun_model') or cfg.get('settings', {}).get('aliyun_model')
+        if provider == 'aliyun':
+            model = values.get('person_aliyun_model') or person.get('aliyun_model') or cfg.get('settings', {}).get('aliyun_model', aliyun_voice.DEFAULT_MODEL)
+        elif provider == 'volcengine':
+            model = volcengine_voice.model_id(
+                values.get('person_volcengine_model')
+                or (cfg.get('settings', {}).get('volcengine_model', volcengine_voice.DEFAULT_MODEL) if creating
+                    else volcengine_voice.person_model(person, cfg))
+            )
+        else:
+            model = None
         selected = voice_key(provider, model)
         profiles = voice_profiles(person)
         samples = {}
@@ -330,7 +371,7 @@ class VoiceTraining:
                 raise ValueError('复刻尚未完成，请在当前人物表单重新检查。')
             if key in samples or (profiles.get(key) != draft['baseline'] and profiles.get(key, {}).get('revision') != ident):
                 raise ValueError('音色已被更新，请重新打开人物资料后再试。')
-            if key == 'volcengine' and result.get('speaker') != 'custom_speaker_id':
+            if is_volcengine_profile_key(key) and result.get('speaker') != 'custom_speaker_id':
                 owner = self.slot_owners(cfg).get(result['speaker'])
                 if owner and owner != person['id']:
                     raise ValueError('这个音色槽位已绑定其他数字人。')
@@ -340,9 +381,13 @@ class VoiceTraining:
         if not current or not current.get('speaker'):
             raise ValueError('请先完成当前平台的音色复刻。')
         person['voice_profiles'] = profiles
-        return ({**values, 'speaker': current['speaker'], 'person_voice_provider': provider,
-                 'custom_speaker_id': current.get('custom_speaker_id')},
-                current, samples.get(selected))
+        merged = {**values, 'speaker': current['speaker'], 'person_voice_provider': provider,
+                  'custom_speaker_id': current.get('custom_speaker_id')}
+        if provider == 'volcengine':
+            merged['person_volcengine_model'] = model
+        elif provider == 'aliyun':
+            merged['person_aliyun_model'] = model
+        return (merged, current, samples.get(selected))
 
     def sample(self, person):
         path = self.pc.asset_path(person.get('sample'))
@@ -369,6 +414,8 @@ class VoiceTraining:
                 return 'aliyunSample' if status['aliyunClone']['canUpload'] else None
             if provider == 'minimax' and status['minimaxSwitch'] is not None:
                 return 'minimaxSample' if status['minimaxSwitch']['canUpload'] else None
+            if provider == 'volcengine' and person.get('speaker'):
+                return 'volcengineSample' if status['volcengineClone']['canUpload'] else None
             if status['canUpload']:
                 return 'replacementSample' if person.get('speaker') else 'sample'
 
@@ -404,8 +451,8 @@ class VoiceTraining:
                 return self.public(person)
 
     def generate_sample_from_bound(self, ident, target_provider):
-        if target_provider not in ('aliyun', 'minimax'):
-            raise ValueError('仅支持为阿里百炼或 MiniMax 生成参考录音。')
+        if target_provider not in ('aliyun', 'minimax', 'volcengine'):
+            raise ValueError('仅支持为阿里百炼、MiniMax 或火山语音生成参考录音。')
         cfg, person = self.load_person(ident)
         if not person.get('speaker'):
             raise ValueError('当前数字人尚未绑定可用音色，请直接上传录音。')
@@ -414,6 +461,8 @@ class VoiceTraining:
             raise ValueError('当前数字人正在复刻或待确认，暂时无法生成参考录音。')
         if target_provider == 'minimax' and not (status['minimaxSwitch'] and status['minimaxSwitch']['canUpload']):
             raise ValueError('当前数字人暂时无法生成 MiniMax 参考录音。')
+        if target_provider == 'volcengine' and not status['volcengineClone']['canUpload']:
+            raise ValueError('当前数字人正在复刻或待确认，暂时无法生成参考录音。')
         from service_checks import person_audio
         synth_person = {**person, 'speech_rate': 0, 'voice_dialect': ''}
         audio = person_audio(self.app, cfg, synth_person, BOUND_VOICE_SAMPLE_TEXT, {})
@@ -463,9 +512,12 @@ class VoiceTraining:
     def slot_owners(self, cfg):
         owners = {}
         for ident, person in cfg['people'].items():
-            speaker = voice_profiles(person).get('volcengine', {}).get('speaker')
-            if speaker and speaker != 'custom_speaker_id':
-                owners[speaker] = ident
+            for key, profile in voice_profiles(person).items():
+                if not is_volcengine_profile_key(key):
+                    continue
+                speaker = profile.get('speaker')
+                if speaker and speaker != 'custom_speaker_id':
+                    owners[speaker] = ident
         return owners
 
     def available_slots(self, ident=None, project=None, *, draft=False):
@@ -600,13 +652,17 @@ class VoiceTraining:
             resume = phase in ('submission_unknown', 'submitted') and record.get('workbench', {}).get('state') == 'paused'
             if initial or slots is not None:
                 self.sample(person)
+                volc_model = (volcengine_voice.model_id(
+                    model or (cfg.get('settings', {}).get('volcengine_model', volcengine_voice.DEFAULT_MODEL)
+                              if draft else volcengine_voice.person_model(person, cfg))
+                ) if provider == 'volcengine' else None)
                 if slots is not None:
                     if not self.public(person)['needsSlot'] or provider != 'volcengine':
                         raise ValueError('已经有复刻任务在处理，请等结果返回。')
                     identity = self.select_slot(cfg, ident, slots, speaker, overwrite, draft=draft)
                     if record.get('speaker_id') == 'custom_speaker_id':
                         self.write(path.with_name('voice-training-previous-postpaid.json'), record)
-                    record = {**identity, 'phase': 'workbench_queued', 'connection': person.get('connection')}
+                    record = {**identity, 'provider': 'volcengine', 'model': volc_model, 'phase': 'workbench_queued', 'connection': person.get('connection')}
                     resume = False
                 elif provider == 'minimax':
                     if replace_postpaid:
@@ -620,7 +676,7 @@ class VoiceTraining:
                             and record.get('connection', person.get('connection')) == person.get('connection')
                             and record.get('custom_speaker_id')):
                         identity['custom_speaker_id'] = record['custom_speaker_id']
-                    record = {**identity, 'phase': 'workbench_queued', 'connection': person.get('connection')}
+                    record = {**identity, 'provider': 'volcengine', 'model': volc_model, 'phase': 'workbench_queued', 'connection': person.get('connection')}
             now = time.time()
             record['workbench'] = {'state': 'queued', 'nextAt': now, 'until': now + 600, 'resume': resume,
                                    'message': '等待提交录音' if record['phase'] in UNSENT else '正在恢复上一次复刻'}
@@ -739,12 +795,13 @@ class VoiceTraining:
             elif phase == 'ready':
                 self.bind(ident, path, record, ticket, identity)
             elif phase in UNSENT:
+                base_url = volcengine_voice.clone_base_url(record.get('model'))
                 if identity['speaker_id'] != 'custom_speaker_id' and time.time() - record.get('slotCheckedAt', 0) > 60:
                     self.check_slot(path, record, ticket, identity, key)
                     return
                 sample = person
                 if record.get('retraining'):
-                    reply = voice_clone.call('get_voice', identity, key)
+                    reply = voice_clone.call('get_voice', identity, key, base_url=base_url)
                     status = reply.get('status')
                     record['status'] = status
                     if status == 4:
@@ -759,7 +816,7 @@ class VoiceTraining:
                 if not self.finish(path, record, ticket, 'submitting', '正在提交录音', delay=75):
                     return
                 submitting = True
-                voice_clone.call('voice_clone', payload, key)
+                voice_clone.call('voice_clone', payload, key, base_url=base_url)
                 record['phase'] = 'submitted'
                 self.finish(path, record, ticket, 'training', '复刻请求已提交，等待服务返回状态', delay=1)
             else:
@@ -817,7 +874,7 @@ class VoiceTraining:
     def check_slot(self, path, record, ticket, identity, key):
         if not self.finish(path, record, ticket, 'checking', '正在检查预付费槽位', delay=75):
             return
-        reply = voice_clone.call('get_voice', identity, key)
+        reply = voice_clone.call('get_voice', identity, key, base_url=volcengine_voice.clone_base_url(record.get('model')))
         allowed = (0, 2, 3) if record.get('overwrite') else (0, 3)
         if reply.get('status') not in allowed or reply.get('available_training_times') == 0:
             self.fail_registration(path, record, ticket, '这个槽位的状态已经变化，请重新选择。')
@@ -828,7 +885,7 @@ class VoiceTraining:
         self.finish(path, record, ticket, 'queued', '槽位可用，等待提交录音')
 
     def query(self, ident, path, record, ticket, identity, key):
-        reply = voice_clone.call('get_voice', identity, key)
+        reply = voice_clone.call('get_voice', identity, key, base_url=volcengine_voice.clone_base_url(record.get('model')))
         status = reply.get('status')
         record['status'] = status
         state = record['workbench']
@@ -948,20 +1005,28 @@ class VoiceTraining:
                 record.pop('minimaxSample', None)
                 message = 'MiniMax 复刻完成，已切换为新音色'
             else:
-                if not person.get('speaker') and (record.get('slotOwner') or record.get('provider') == 'minimax'):
+                if not person.get('speaker') and (record.get('slotOwner') or record.get('provider') == 'minimax' or record.get('model')):
                     owner = cfg['people'].get(record.get('slotOwner'))
                     if owner and owner['id'] != ident and owner.get('speaker') == identity['speaker_id']:
-                        owner.get('voice_profiles', {}).pop('volcengine', None)
+                        for pkey in list(owner.get('voice_profiles') or {}):
+                            if is_volcengine_profile_key(pkey) and owner['voice_profiles'][pkey].get('speaker') == identity['speaker_id']:
+                                owner['voice_profiles'].pop(pkey, None)
                         owner.update(speaker=None, custom_speaker_id=None, status='needs_voice')
                         owner.pop('voice_provider', None)
+                        owner.pop('volcengine_model', None)
                         old_path = self.path(owner['id'])
                         self.write(old_path, {'phase': 'retryable', 'workbench': {'state': 'failed',
                            'message': '原槽位已转给其他人物，上传录音后可以重新复刻。'}})
                     bound_provider = record.get('provider', 'volcengine')
-                    person.update(speaker=identity['speaker_id'], custom_speaker_id=None, status='ready',
-                                  voice_provider=bound_provider)
+                    person.update(speaker=identity['speaker_id'], custom_speaker_id=identity.get('custom_speaker_id'),
+                                  status='ready', voice_provider=bound_provider)
+                    if bound_provider == 'volcengine':
+                        bound_model = record.get('model') or volcengine_voice.LEGACY_MODEL
+                        person['volcengine_model'] = bound_model
+                    else:
+                        bound_model = cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd') if bound_provider == 'minimax' else None
+                        person.pop('volcengine_model', None)
                     from voice_dialects import supported_dialects
-                    bound_model = cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd') if bound_provider == 'minimax' else None
                     if person.get('voice_dialect') and person['voice_dialect'] not in supported_dialects(bound_provider, bound_model):
                         person.pop('voice_dialect', None)
                     cfg['default_person'] = cfg.get('default_person') or ident

@@ -486,7 +486,7 @@ class App:
                 voice_training = self.voice_training.public({**p, 'id': ident}, cfg=cfg)
                 accounts = person_platform_accounts(p)
                 bindings = person_platform_bindings(p)
-                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model")} | {"id": ident, "ready": bool(p.get("speaker") and self.pc.asset_path(p.get("portrait")) and self.pc.asset_path(p.get("portrait")).is_file()), "hasPortrait": bool(p.get("portrait")), "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
+                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and self.pc.asset_path(p.get("portrait")) and self.pc.asset_path(p.get("portrait")).is_file()), "hasPortrait": bool(p.get("portrait")), "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
                 people[-1]['voiceProfiles'] = {
                     key: {name: profile.get(name) for name in ('speaker', 'custom_speaker_id')}
                     for key, profile in voice_profiles(p).items()
@@ -505,9 +505,11 @@ class App:
             storage = {"provider": self.pc.storage_settings(raw_storage, deploy_mode=self.deploy_mode)["provider"]}
         voice_settings = cfg.get('settings', {})
         from aliyun_voice import DEFAULT_MODEL
+        from volcengine_voice import DEFAULT_MODEL as VOLC_DEFAULT_MODEL
         from voice_dialects import public_catalog
         aliyun = cfg['connections'].get('aliyun', {})
         voice_public = {'provider': voice_settings.get('voice_provider', 'volcengine'),
+                        'volcengineModel': voice_settings.get('volcengine_model', VOLC_DEFAULT_MODEL),
                         'minimaxConfigured': bool(self.pc.connection_keys(cfg['connections'].get('minimax', {}))[0]),
                         'minimaxModel': voice_settings.get('minimax_model', 'speech-2.8-hd'),
                         'aliyunConfigured': bool(aliyun.get('workspace') and self.pc.connection_keys(aliyun)[0]),
@@ -741,8 +743,10 @@ class App:
                 from voice_slots import project_name
                 from minimax_voice import MODELS
                 from aliyun_voice import model_id, workspace_id
+                from volcengine_voice import model_id as volc_model_id
                 ali_workspace = workspace_id(conn['aliyun_workspace']) if conn.get('aliyun_workspace') else None
                 ali_model = model_id(conn['aliyun_model']) if conn.get('aliyun_model') else None
+                volc_model = volc_model_id(conn['volcengine_model']) if conn.get('volcengine_model') else None
                 ali_key = conn.get('aliyun_api_key', '')
                 if not isinstance(ali_key, str) or len(ali_key) > 512 or any(c in ali_key for c in '\r\n'):
                     raise ValueError('阿里百炼 API Key 格式不正确。')
@@ -795,6 +799,8 @@ class App:
                     cfg['connections'].setdefault('aliyun', {})['workspace'] = ali_workspace
                 if ali_model:
                     cfg['settings']['aliyun_model'] = ali_model
+                if volc_model:
+                    cfg['settings']['volcengine_model'] = volc_model
                 if voice_project is not None:
                     cfg['connections']['main']['voice_project'] = voice_project
                 if provider is not None:
@@ -893,6 +899,10 @@ class App:
                 workspace = workspace_id((binding or {}).get('aliyun_workspace')
                                          or (person.get('aliyun_workspace') if existing else None)
                                          or cfg['connections'].get('aliyun', {}).get('workspace'))
+        elif provider == 'volcengine':
+            from volcengine_voice import model_id as volc_model_id, person_model as volc_person_model
+            raw_volc_model = values.get('person_volcengine_model')
+            volc_model = volc_model_id(raw_volc_model) if raw_volc_model else volc_person_model(person, cfg)
         if speaker:
             if provider != 'volcengine' and speaker == 'custom_speaker_id':
                 raise ValueError('请填写该语音平台的实际音色 ID。')
@@ -908,20 +918,32 @@ class App:
             person.update(speaker=speaker, custom_speaker_id=custom, status='ready', voice_provider=provider)
             if provider == 'aliyun':
                 person.update(aliyun_model=ali_model, aliyun_workspace=workspace)
+                person.pop('volcengine_model', None)
+            elif provider == 'volcengine':
+                person['volcengine_model'] = volc_model
+                person.pop('aliyun_model', None)
+                person.pop('aliyun_workspace', None)
             else:
                 person.pop('aliyun_model', None)
                 person.pop('aliyun_workspace', None)
+                person.pop('volcengine_model', None)
         elif not person.get('speaker') and values.get('person_voice_provider'):
             person['voice_provider'] = provider
             if provider == 'aliyun':
                 person['aliyun_model'] = ali_model
+                person.pop('volcengine_model', None)
+            elif provider == 'volcengine':
+                person['volcengine_model'] = volc_model
+                person.pop('aliyun_model', None)
             else:
                 person.pop('aliyun_model', None)
+                person.pop('volcengine_model', None)
         from voice_dialects import normalize_dialect, supported_dialects, validate_dialect
+        from volcengine_voice import person_model as volc_person_model
         eff_provider = person.get('voice_provider') or 'volcengine'
         eff_model = (person.get('aliyun_model') if eff_provider == 'aliyun'
                      else cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd') if eff_provider == 'minimax'
-                     else None)
+                     else volc_person_model(person, cfg))
         if 'voice_dialect' in values:
             dialect = normalize_dialect(values.get('voice_dialect'))
             if dialect:

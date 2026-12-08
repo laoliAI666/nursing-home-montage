@@ -206,15 +206,24 @@ def resolved(job):
         if p.get('voice_provider')=='minimax':
             out['voice']['provider']='minimax'
             out['voice']['minimax_model']=cfg.get('settings',{}).get('minimax_model','speech-2.8-hd')
-        if p.get('voice_provider')=='aliyun':
+        elif p.get('voice_provider')=='aliyun':
             from aliyun_voice import model_id, workspace_id
             out['voice'].update(provider='aliyun', aliyun_model=model_id(p.get('aliyun_model')),
                                 aliyun_workspace=workspace_id(p.get('aliyun_workspace') or
                                     cfg['connections'].get('aliyun',{}).get('workspace')))
+        else:
+            from volcengine_voice import MODEL_3_0, V3_TTS_ENDPOINT_TEMPLATE, person_model
+            volc_model=person_model(p, cfg)
+            out['voice']['volcengine_model']=volc_model
+            if volc_model==MODEL_3_0:
+                out['voice'].update(provider='volcengine', model=MODEL_3_0, resource_id=MODEL_3_0,
+                                    endpoint=V3_TTS_ENDPOINT_TEMPLATE)
         if p.get('voice_dialect'):
             from voice_dialects import validate_dialect
             eff_provider=p.get('voice_provider') or 'volcengine'
-            eff_model=out['voice'].get('aliyun_model') if eff_provider=='aliyun' else out['voice'].get('minimax_model') if eff_provider=='minimax' else None
+            eff_model=(out['voice'].get('aliyun_model') if eff_provider=='aliyun'
+                       else out['voice'].get('minimax_model') if eff_provider=='minimax'
+                       else out['voice'].get('volcengine_model'))
             out['voice']['dialect']=validate_dialect(p.get('voice_dialect'), eff_provider, eff_model)
         out['avatar']['portrait']=str(asset_path(p.get('portrait')))
         if p.get('music_resource'):

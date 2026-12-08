@@ -3,12 +3,25 @@ import base64,json,urllib.request,urllib.error,uuid
 import project_config as pc
 import people
 
-def call(action,payload,key):
-    request=urllib.request.Request('https://openspeech.bytedance.com/api/v3/tts/'+action,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json','X-Api-Key':key,'X-Api-Request-Id':str(uuid.uuid4())},method='POST')
+def call(action,payload,key,*,base_url=None):
+    prefix=(base_url or 'https://openspeech.bytedance.com/api/v3/tts/').rstrip('/')+'/'
+    request=urllib.request.Request(prefix+action,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json','X-Api-Key':key,'X-Api-Request-Id':str(uuid.uuid4())},method='POST')
     try:
         with urllib.request.urlopen(request,timeout=60) as response:result=json.loads(response.read())
     except urllib.error.HTTPError as e:
-        raise RuntimeError('声音服务HTTP '+str(e.code)+'；检查服务开通、音色槽位及请求记录。') from None
+        code=e.code
+        detail=''
+        try:
+            body=json.loads(e.read(65536).decode('utf-8',errors='replace'))
+            if isinstance(body,dict):
+                err_code=body.get('code')
+                err_msg=str(body.get('message') or '').strip()
+                if key:err_msg=err_msg.replace(key,'[REDACTED]')
+                if err_code is not None or err_msg:
+                    detail=f'（{err_code or ""}{"：" if err_code and err_msg else ""}{err_msg[:120]}）'
+        except Exception:pass
+        finally:e.close()
+        raise RuntimeError('声音服务HTTP '+str(code)+'；检查服务开通、音色槽位及请求记录'+detail+'。') from None
     if result.get('code',0) not in (0,20000000):raise RuntimeError('声音服务返回错误码 '+str(result['code']))
     return result
 def prepare(identifier,speaker=None,custom=None):

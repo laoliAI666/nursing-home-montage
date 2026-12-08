@@ -326,9 +326,14 @@ def setup(job,install=False):
     e['tts'].update({k:v for k,v in connection.get('tts',{}).items() if k in ('endpoint','resource_id','model','sample_rate','bit_rate')})
     if cfg['voice'].get('provider')=='minimax':
         e['tts'].update(provider='minimax', model=cfg['voice']['minimax_model'], sample_rate=32000)
-    if cfg['voice'].get('provider')=='aliyun':
+    elif cfg['voice'].get('provider')=='aliyun':
         e['tts'].update(provider='aliyun', model=cfg['voice']['aliyun_model'],
                         workspace=cfg['voice']['aliyun_workspace'], sample_rate=24000)
+    elif cfg['voice'].get('volcengine_model')=='doubao-seed-tts-3.0':
+        from volcengine_voice import MODEL_3_0, V3_TTS_ENDPOINT_TEMPLATE
+        e['tts'].update(provider='volcengine', volcengine_model=MODEL_3_0, model=MODEL_3_0,
+                        resource_id=MODEL_3_0, endpoint=V3_TTS_ENDPOINT_TEMPLATE,
+                        sample_rate=24000, bit_rate=160000)
     if cfg['voice'].get('dialect'):
         e['tts']['dialect']=cfg['voice']['dialect']
     e['avatar'].update(connection.get('avatar',{}))
