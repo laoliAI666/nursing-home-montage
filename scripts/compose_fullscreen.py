@@ -409,6 +409,39 @@ def _svg_chapter(vspec, idx, st, du, label, metrics_typo, side, y_top):
     return f'<g id="chapter-{idx}" class="clip" data-start="{st}" data-duration="{du}" data-track-index="1">' + ''.join(parts) + '</g>'
 
 
+def _resolve_caption_placement(cap, max_height, actual_max_w, profiles):
+    """Find the lowest unobscured subtitle box; if wider lines exceed side-bar clearance,
+    fall back while strictly keeping the subtitle above bottom platform UI bars."""
+    base_limits = list(cap['limits'])
+    limits = list(base_limits)
+    if profiles:
+        limits[3] = cap.get('measured_bottom_limit', 1920)
+    target_w = min(cap['max_width'], max(750, math.ceil(actual_max_w)))
+    try:
+        return lowest_box(target_w, max_height, limits, profiles), False
+    except ValueError:
+        pass
+    safe_bottom = base_limits[3]
+    vis_left, vis_right = base_limits[0], base_limits[2]
+    if profiles:
+        from platform_ui import native_regions
+        for p in profiles.values():
+            m = native_regions(p)
+            vis_left = max(vis_left, m['visible'][0])
+            vis_right = min(vis_right, m['visible'][2])
+            for item in m['regions']:
+                r = item['rect']
+                g = m['gap_native']
+                if (r[2] - r[0]) >= 450 and r[1] >= 1300:
+                    safe_bottom = min(safe_bottom, r[1] - g)
+    left = max(base_limits[0], vis_left)
+    right = min(base_limits[2], vis_right)
+    if right - left < min(cap['max_width'], actual_max_w):
+        left, right = base_limits[0], base_limits[2]
+    top = max(base_limits[1], safe_bottom - max_height)
+    return [left, top, right, safe_bottom], True
+
+
 def _compose_styled(job, cfg, template_id):
     video_entry = sr.get_video(template_id) if sr.video_exists(template_id) else cfg.get('template', {}).get('_frozenEntry')
     if not video_entry:
@@ -439,15 +472,8 @@ def _compose_styled(job, cfg, template_id):
         max_height = max(max_height, max(r[3] for r in rs) - min(r[1] for r in rs))
         rows.append(rs)
 
-    limits = list(cap['limits'])
-    if profiles:
-        limits[3] = cap.get('measured_bottom_limit', 1920)
-    placement_fallback = False
-    try:
-        placement = lowest_box(cap['max_width'], max_height, limits, profiles)
-    except ValueError:
-        placement_fallback = True
-        placement = [limits[0], max(limits[1], limits[3] - max_height), limits[2], limits[3]]
+    actual_max_w = max((r[2] - r[0] for rs in rows for r in rs), default=0)
+    placement, placement_fallback = _resolve_caption_placement(cap, max_height, actual_max_w, profiles)
     center = (placement[0] + placement[2]) / 2
     bottom = placement[3]
     painted = []
@@ -604,14 +630,8 @@ def compose(job):
         rs=[typography.bounds(line,cue.get('focus','') if cue.get('focus','') in line else '',j,style_row=j if accent_row2 else 0)[2] for j,line in enumerate(cue['lines'])]
         max_height=max(max_height,max(r[3] for r in rs)-min(r[1] for r in rs));rows.append(rs)
     # Select one stable zone per export; common profiles intersect all selected app layouts.
-    limits=list(cap['limits'])
-    if profiles:limits[3]=cap.get('measured_bottom_limit',1920)
-    placement_fallback=False
-    try:
-        placement=lowest_box(cap['max_width'],max_height,limits,profiles)
-    except ValueError:
-        placement_fallback=True
-        placement=[limits[0],max(limits[1],limits[3]-max_height),limits[2],limits[3]]
+    actual_max_w=max((r[2]-r[0] for rs in rows for r in rs),default=0)
+    placement,placement_fallback=_resolve_caption_placement(cap,max_height,actual_max_w,profiles)
     center=(placement[0]+placement[2])/2;bottom=placement[3]
     painted=[];fits=[]
     for cue,rs in zip(cues,rows):
