@@ -1413,7 +1413,7 @@ function personEditor() {
                 </div>
                 <div class="form-group">
                   <label class="field-label" for="speech-rate">语速</label>
-                  <input class="input" type="number" min="-50" max="100" id="speech-rate" name="speech_rate" value="${p?.speech_rate??-3}">
+                  <input class="input" type="number" min="-50" max="100" id="speech-rate" name="speech_rate" value="${p?.speech_rate??0}">
                   <p class="form-help">0 为标准速度，负数稍慢，正数稍快。</p>
                 </div>
               </div>

@@ -21,7 +21,7 @@
     "speaker": null,
     "resource_id": "seed-icl-2.0",
     "model": "seed-tts-2.0-standard",
-    "speech_rate": -3,
+    "speech_rate": 0,
     "start": 0.3,
     "target_lufs": -17
   },

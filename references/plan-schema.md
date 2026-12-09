@@ -52,7 +52,7 @@
   "settings": {
     "closing_hook":{"enabled":true},
     "avatar":{"mode":"opening","x":48,"bottom":1500,"width":400,"height":550},
-    "voice":{"speech_rate":-3}
+    "voice":{"speech_rate":0}
   }
 }
 ```

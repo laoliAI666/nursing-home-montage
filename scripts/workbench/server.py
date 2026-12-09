@@ -1014,6 +1014,8 @@ class App:
         person['name'] = name[:60]
         if values.get('speech_rate') not in (None, ''):
             person['speech_rate'] = max(-50, min(100, int(values['speech_rate'])))
+        elif person.get('speech_rate') is None:
+            person['speech_rate'] = 0
         social = values.get('social_media_name', '').strip()
         if social:
             if any(p.get('social_media_name') == social for p in others):
