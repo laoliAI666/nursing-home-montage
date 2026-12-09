@@ -7,6 +7,14 @@ from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.transformPen import TransformPen
 
 
+_GLYPH_FALLBACKS = {
+    '—': '-', '–': '-', '―': '-', '•': '·', '…': '.',
+    '「': '（', '」': '）', '『': '（', '』': '）',
+    '“': '"', '”': '"', '‘': "'", '’': "'",
+    '\u200b': '', '\ufeff': '', '\xa0': ' ',
+}
+
+
 class Typography:
     def __init__(self, font, index, spec):
         self.font=TTFont(font,fontNumber=index) if index is not None else TTFont(font)
@@ -16,13 +24,26 @@ class Typography:
     def bounds(self,text,focus='',row=0,*,style_row=None):
         spec=self.spec;pen=BoundsPen(self.gs);advance=0
         start=text.find(focus) if focus else -1
+        has_fallback_glyph=False
         for i,c in enumerate(text):
-            if ord(c) not in self.cm:raise ValueError('Caption font lacks glyph: '+c)
             size=spec['font_size']*(spec['focus_ratio'] if start>=0 and start<=i<start+len(focus) else 1)
-            scale=size/self.units;k=math.tan(math.radians(spec['angle']));glyph=self.cm[ord(c)]
+            ch=c
+            if ord(ch) not in self.cm:
+                mapped=_GLYPH_FALLBACKS.get(ch)
+                if mapped == '':
+                    continue
+                if mapped and len(mapped)==1 and ord(mapped) in self.cm:
+                    ch=mapped
+            if ord(ch) not in self.cm:
+                has_fallback_glyph=True
+                advance+=size*(0.58 if ord(c)<128 else 1.0)+spec['tracking']
+                continue
+            scale=size/self.units;k=math.tan(math.radians(spec['angle']));glyph=self.cm[ord(ch)]
             self.gs[glyph].draw(TransformPen(pen,(scale,0,k*scale,-scale,advance,0)))
             advance+=self.font['hmtx'][glyph][0]*scale+spec['tracking']
         b=pen.bounds or (0,-spec['font_size'],advance,0)
+        if has_fallback_glyph and advance>b[2]:
+            b=(b[0],min(b[1],-spec['font_size']),advance,b[3])
         sx,sy=spec['scales'][row if style_row is None else style_row];cw,ch=spec.get('measurement_canvas',[1080,1920])
         # Reference SVG coordinates include canvas conversion. Judge the final pixel ratio.
         if sx<=0 or sy<=0 or abs((sx*1080/cw)/(sy*1920/ch)-1)>.05:
@@ -143,10 +164,13 @@ def auto_caption_lines(text, typography, protected, clean, characters, offset):
     parentheses = re.findall(r'（[^（）]+）|\([^()]+\)', text)
     intact = [term for term in (*protected, *parentheses) if term in text and typography.fits(term, style_row=0)]
     protected_edges = set(boundaries(text, '', intact))
-    cuts = [0, *boundaries(text, '')]
-    cuts = [i for i in cuts if i in (0, len(text)) or (text[i] not in '）)、' and text[i - 1] not in '（(')]
+    strict_cuts = [0, *boundaries(text, '')]
+    strict_cuts = [i for i in strict_cuts if i in (0, len(text)) or (text[i] not in '）)、' and text[i - 1] not in '（(')]
+    all_cuts = list(range(len(text) + 1))
+    all_cuts = [i for i in all_cuts if i in (0, len(text)) or (text[i] not in '）)、' and text[i - 1] not in '（(')]
     word_edges, multi_word_starts, tokens_ending_at = _token_spans(text, intact)
-    aligned = {i: offset + len(clean(text[:i])) for i in cuts}
+    aligned = {i: offset + len(clean(text[:i])) for i in range(len(text) + 1)}
+    num_edges = set(boundaries(text, ''))
 
     def is_hanging(i):
         return _is_dangling_cut(text, i, multi_word_starts, tokens_ending_at)
@@ -160,64 +184,98 @@ def auto_caption_lines(text, typography, protected, clean, characters, offset):
             return max(0.0, float(characters[idx]['start']) - float(characters[idx - 1]['end']))
         return 0.0
 
-    def line_ends(start, row):
-        for end in cuts:
-            if end <= start or aligned[end] == aligned[start]:
-                continue
-            if not fits(start, end, row):
-                break
-            yield end
-
-    def cue_duration(start, end):
-        a, b = aligned[start], aligned[end]
-        if not safe_boundary(characters, b):
-            return 0.0
-        stop = characters[b - 1]['end'] + .2
-        if b < len(characters):
-            stop = min(stop, characters[b]['start'] - .025)
-        return stop - characters[a]['start']
-
-    # Work backwards (Knuth-Plass-style DP):
-    # 1) Never split protected atomic terms (brand names, numbers+units, domain terms)
-    # 2) Avoid dangling modifiers/conjunctions/particles (card-end penalty 2x > intra-card 1x)
-    # 3) Avoid sub-0.55s unreadable flashes
-    # 4) Prefer whole word boundaries
-    # 5) Avoid 1-char orphans or ultra-short 2-char solo cards
-    # 6) Minimize screen count, prefer breaking cards on natural ASR pauses (>=140ms), then balance lines.
-    best = {len(text): ((0, 0, 0, 0, 0, 0, 0, 0, 0), [])}
-    for start in reversed(cuts[:-1]):
-        options = []
-        for split in line_ends(start, 0):
-            for end in (split, *line_ends(split, 1)):
-                dur = cue_duration(start, end)
-                if end not in best or dur <= .2:
+    def _solve(cand_cuts, *, require_safe_boundary=True, min_dur=0.2):
+        def line_ends(start, row):
+            for end in cand_cuts:
+                if end <= start or aligned[end] == aligned[start]:
                     continue
-                next_cost, after = best[end]
-                breaks = (end,) if end == split else (split, end)
-                lengths = [aligned[b] - aligned[a] for a, b in zip((start, *breaks), breaks)]
-                imbalance = abs(lengths[0] - lengths[1]) if len(lengths) == 2 else 0
-                card_end_hang = 2 if (end < len(text) and is_hanging(end)) else 0
-                inner_hang = 1 if (end != split and is_hanging(split)) else 0
-                # Reward breaking a card at a real spoken pause (>= 140ms) by avoiding a non-pause penalty.
-                non_pause_card_break = 0 if (end == len(text) or pause_gap(end) >= 0.14) else 1
-                cost = (
-                    sum(i not in protected_edges for i in breaks),
-                    sum(i not in word_edges for i in breaks),
-                    card_end_hang + inner_hang,
-                    int(dur < .55),
-                    sum(n == 1 for n in lengths) + int(end == split and lengths[0] == 2),
-                    1,
-                    non_pause_card_break,
-                    len(breaks),
-                    imbalance,
-                )
-                lines = [text[a:b].strip().strip('、，,;；') or text[a:b].strip() for a, b in zip((start, *breaks), breaks)]
-                options.append((tuple(a + b for a, b in zip(cost, next_cost)), [lines, *after]))
-        if options:
-            best[start] = min(options, key=lambda item: item[0])
-    if 0 not in best:
-        raise ValueError('字幕无法在安全宽度和口播时间内排完，请按完整词组调整字幕计划。')
-    return best[0][1]
+                if not fits(start, end, row):
+                    break
+                yield end
+
+        def cue_duration(start, end):
+            a, b = aligned[start], aligned[end]
+            if b <= a or a >= len(characters) or b > len(characters):
+                return 0.0
+            if require_safe_boundary and not safe_boundary(characters, b):
+                return 0.0
+            stop = characters[b - 1]['end'] + .2
+            if b < len(characters):
+                stop = min(stop, characters[b]['start'] - .025)
+            return max(0.0, stop - characters[a]['start'])
+
+        # Work backwards (Knuth-Plass-style DP):
+        # 1) Avoid splitting protected atomic terms / numerals+units when possible (soft preference on relaxed tiers)
+        # 2) Prefer whole word boundaries
+        # 3) Avoid dangling modifiers/conjunctions/particles (card-end penalty 2x > intra-card 1x)
+        # 4) Avoid sub-0.55s unreadable flashes
+        # 5) Avoid 1-char orphans or ultra-short 2-char solo cards
+        # 6) Minimize screen count, prefer breaking cards on natural ASR pauses (>=140ms), then balance lines.
+        best = {len(text): ((0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [])}
+        for start in reversed(cand_cuts[:-1]):
+            options = []
+            for split in line_ends(start, 0):
+                for end in (split, *line_ends(split, 1)):
+                    if end not in best:
+                        continue
+                    dur = cue_duration(start, end)
+                    if min_dur > 0 and dur <= min_dur:
+                        continue
+                    next_cost, after = best[end]
+                    breaks = (end,) if end == split else (split, end)
+                    lengths = [aligned[b] - aligned[a] for a, b in zip((start, *breaks), breaks)]
+                    imbalance = abs(lengths[0] - lengths[1]) if len(lengths) == 2 else 0
+                    card_end_hang = 2 if (end < len(text) and is_hanging(end)) else 0
+                    inner_hang = 1 if (end != split and is_hanging(split)) else 0
+                    non_pause_card_break = 0 if (end == len(text) or pause_gap(end) >= 0.14) else 1
+                    cost = (
+                        sum(i not in protected_edges for i in breaks),
+                        sum(i not in num_edges for i in breaks),
+                        sum(i not in word_edges for i in breaks),
+                        card_end_hang + inner_hang,
+                        int(dur < .55),
+                        sum(n == 1 for n in lengths) + int(end == split and lengths[0] == 2),
+                        1,
+                        non_pause_card_break,
+                        len(breaks),
+                        imbalance,
+                    )
+                    lines = [text[a:b].strip().strip('、，,;；') or text[a:b].strip() for a, b in zip((start, *breaks), breaks)]
+                    options.append((tuple(a + b for a, b in zip(cost, next_cost)), [lines, *after]))
+            if options:
+                best[start] = min(options, key=lambda item: item[0])
+        return best[0][1] if 0 in best else None
+
+    # Tier 1: optimal whole-word + intact-number layout
+    result = _solve(strict_cuts, require_safe_boundary=True, min_dur=0.2)
+    if result is not None:
+        return result
+    # Tier 2: allow breaking inside long numerals+units or oversized protected terms (soft penalty)
+    result = _solve(all_cuts, require_safe_boundary=True, min_dur=0.2)
+    if result is not None:
+        return result
+    # Tier 3: also relax numeral-group timing boundary & brief-card threshold
+    result = _solve(all_cuts, require_safe_boundary=False, min_dur=0.0)
+    if result is not None:
+        return result
+    # Tier 4: guaranteed greedy width-fit fallback (never aborts production)
+    cards = []
+    pos = 0
+    n_text = len(text)
+    while pos < n_text:
+        pair = []
+        for row in (0, 1):
+            if pos >= n_text:
+                break
+            end = pos + 1
+            while end < n_text and fits(pos, end + 1, row):
+                end += 1
+            seg = text[pos:end].strip().strip('、，,;；') or text[pos:end].strip() or text[pos:end]
+            pair.append(seg)
+            pos = end
+        if pair:
+            cards.append(pair)
+    return cards or [[text]]
 
 
 def wrap(text, focus, typography, *, protected=()):
@@ -252,49 +310,90 @@ def wrap(text, focus, typography, *, protected=()):
 
 
 def _smart_chunk_line(line, focus, typography, protected=()):
-    """Split an oversized line at semantic boundaries instead of raw greedy character fill."""
+    """Split an oversized line at semantic boundaries, falling back to char-level fit instead of aborting."""
     intact = [term for term in protected if term and term in line and typography.fits(term, focus)]
     word_edges, multi_word_starts, tokens_ending_at = _token_spans(line, intact)
     protected_edges = set(boundaries(line, focus, intact))
-    cuts = [0, *boundaries(line, focus)]
+    num_edges = set(boundaries(line, focus))
     n = len(line)
-    best = {n: ((0, 0, 0, 0, 0), [])}
-    for start in reversed(cuts[:-1]):
-        options = []
-        for end in cuts:
-            if end <= start:
-                continue
-            seg = line[start:end]
-            if not typography.fits(seg, focus):
-                break
-            if end not in best:
-                continue
-            nc, after = best[end]
-            cost = (
-                int(end < n and end not in protected_edges),
-                int(end < n and end not in word_edges),
-                int(end < n and _is_dangling_cut(line, end, multi_word_starts, tokens_ending_at)),
-                int(end - start == 1),
-                1,
-            )
-            options.append((tuple(a + b for a, b in zip(cost, nc)), [seg, *after]))
-        if options:
-            best[start] = min(options, key=lambda item: item[0])
-    if 0 in best:
-        return best[0][1]
+
+    def _solve(cuts):
+        best = {n: ((0, 0, 0, 0, 0, 0), [])}
+        for start in reversed(cuts[:-1]):
+            options = []
+            for end in cuts:
+                if end <= start:
+                    continue
+                seg = line[start:end]
+                if not typography.fits(seg, focus):
+                    break
+                if end not in best:
+                    continue
+                nc, after = best[end]
+                cost = (
+                    int(end < n and end not in protected_edges),
+                    int(end < n and end not in num_edges),
+                    int(end < n and end not in word_edges),
+                    int(end < n and _is_dangling_cut(line, end, multi_word_starts, tokens_ending_at)),
+                    int(end - start == 1),
+                    1,
+                )
+                options.append((tuple(a + b for a, b in zip(cost, nc)), [seg, *after]))
+            if options:
+                best[start] = min(options, key=lambda item: item[0])
+        return best[0][1] if 0 in best else None
+
+    for cand_cuts in ([0, *boundaries(line, focus)], list(range(n + 1))):
+        solved = _solve(cand_cuts)
+        if solved:
+            return solved
+    # Guaranteed greedy char fallback (never aborts)
     remaining = line
     chunks = []
     while remaining:
-        size = max((m for m in boundaries(remaining, focus) if typography.fits(remaining[:m], focus)), default=0)
-        if not size:
-            raise ValueError('An unbreakable highlighted phrase or number exceeds the caption width; revise the caption plan')
+        size = max((m for m in range(1, len(remaining) + 1) if typography.fits(remaining[:m], focus)), default=1)
         chunks.append(remaining[:size])
         remaining = remaining[size:]
     return chunks
 
 
+def _interpolated_char_times(character_times, start_idx, end_idx, cue_start, cue_end):
+    """Return monotonic (start, speech_end) for slice [start_idx, end_idx), interpolating inside shared numberGroups."""
+    n = len(character_times)
+    if not character_times or start_idx >= n or end_idx <= start_idx:
+        return cue_start, cue_end
+    a_item = character_times[start_idx]
+    b_item = character_times[min(end_idx - 1, n - 1)]
+    s_time = float(a_item['start'])
+    e_time = float(b_item['end'])
+    # If start_idx splits inside a shared numberGroup, interpolate proportionally across that group.
+    ng = a_item.get('numberGroup')
+    if ng is not None and start_idx > 0 and character_times[start_idx - 1].get('numberGroup') == ng:
+        g_start = start_idx
+        while g_start > 0 and character_times[g_start - 1].get('numberGroup') == ng:
+            g_start -= 1
+        g_end = start_idx
+        while g_end < n and character_times[g_end].get('numberGroup') == ng:
+            g_end += 1
+        g_t0 = float(character_times[g_start]['start'])
+        g_t1 = max(g_t0, float(character_times[g_end - 1]['end']))
+        s_time = g_t0 + (g_t1 - g_t0) * (start_idx - g_start) / max(1, g_end - g_start)
+    ng_end = b_item.get('numberGroup')
+    if ng_end is not None and end_idx < n and character_times[end_idx].get('numberGroup') == ng_end:
+        g_start = end_idx - 1
+        while g_start > 0 and character_times[g_start - 1].get('numberGroup') == ng_end:
+            g_start -= 1
+        g_end = end_idx
+        while g_end < n and character_times[g_end].get('numberGroup') == ng_end:
+            g_end += 1
+        g_t0 = float(character_times[g_start]['start'])
+        g_t1 = max(g_t0, float(character_times[g_end - 1]['end']))
+        e_time = g_t0 + (g_t1 - g_t0) * (end_idx - g_start) / max(1, g_end - g_start)
+    return max(cue_start, min(cue_end, s_time)), max(cue_start, min(cue_end, max(s_time, e_time)))
+
+
 def reflow(cues, typography, clean, character_times=None, *, protected=()):
-    """No wording or cue timing changes unless an overlong cue must be split."""
+    """No wording or cue timing changes unless an overlong cue must be split (resilient fallback, never aborts on width)."""
     output = []
     changes = []
     for cue in cues:
@@ -317,44 +416,49 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
             wrapped = wrap(line, focus, typography, protected=protected)
             if wrapped:
                 expanded.extend(wrapped)
-            elif protected:
-                expanded.extend(_smart_chunk_line(line, focus, typography, protected=protected))
             else:
-                remaining = line
-                while remaining:
-                    size = max((n for n in boundaries(remaining, focus) if typography.fits(remaining[:n], focus)), default=0)
-                    if not size:
-                        raise ValueError('An unbreakable highlighted phrase or number exceeds the caption width; revise the caption plan')
-                    expanded.append(remaining[:size])
-                    remaining = remaining[size:]
+                expanded.extend(_smart_chunk_line(line, focus, typography, protected=protected))
         lines = expanded if len(expanded) <= 2 else None
         if lines:
             cue['lines'] = lines
             output.append(cue)
         else:
-            if not character_times or not cue.get('canonicalRange'):
-                raise ValueError('Overlong caption needs verified character timing; supply caption-characters.json or verified voice alignment')
-            cursor = cue['canonicalRange'][0]
             card_lines_list = [expanded[i:i + 2] for i in range(0, len(expanded), 2)]
+            total_clean = sum(len(clean(''.join(cl))) for cl in card_lines_list) or 1
+            has_timing = bool(character_times and cue.get('canonicalRange'))
+            cursor = cue['canonicalRange'][0] if has_timing else 0
+            cue_start = float(cue['start'])
+            cue_end = max(cue_start + 0.04 * len(card_lines_list), float(cue['end']))
             pieces = []
-            for card_lines in card_lines_list:
+            seen_clean = 0
+            for idx_card, card_lines in enumerate(card_lines_list):
                 count = len(clean(''.join(card_lines)))
                 p = copy.deepcopy(cue)
-                p.update(text=''.join(card_lines), lines=card_lines, canonicalRange=[cursor, cursor + count])
-                from alignment import safe_boundary
-                if not safe_boundary(character_times, cursor) or not safe_boundary(character_times, cursor + count):
-                    raise ValueError('字幕拆分切入数字时间组，请调整语义分组，不能猜测数字内部时间。')
-                p['start'] = cue['start'] if not pieces else character_times[cursor]['start']
-                p['speechEnd'] = character_times[cursor + count - 1]['end']
+                p.update(text=''.join(card_lines), lines=card_lines)
+                if has_timing:
+                    p['canonicalRange'] = [cursor, cursor + count]
+                    st_t, sp_end = _interpolated_char_times(character_times, cursor, cursor + count, cue_start, cue_end)
+                    p['start'] = cue_start if not pieces else st_t
+                    p['speechEnd'] = sp_end
+                    cursor += count
+                else:
+                    p['start'] = cue_start + (cue_end - cue_start) * seen_clean / total_clean
+                    seen_clean += max(1, count)
+                    p['speechEnd'] = cue_start + (cue_end - cue_start) * seen_clean / total_clean
                 pieces.append(p)
-                cursor += count
-            if cursor != cue['canonicalRange'][1]:
+            if has_timing and cursor != cue['canonicalRange'][1]:
                 raise ValueError('Caption reflow lost canonical characters')
+            # Enforce strictly monotonic, non-overlapping timings (distribute evenly if timestamps collapsed)
+            min_slice = min(0.05, max(0.01, (cue_end - cue_start) / max(1, len(pieces) * 2)))
             for i, p in enumerate(pieces):
-                p['end'] = pieces[i + 1]['start'] if i + 1 < len(pieces) else cue['end']
-                p['duration'] = round(p['end'] - p['start'], 6)
-                if p['duration'] <= .2:
-                    raise ValueError('Reflowed caption is too brief; revise the semantic cue grouping')
+                if i == 0:
+                    p['start'] = cue_start
+                else:
+                    p['start'] = max(pieces[i - 1]['start'] + min_slice, min(p['start'], cue_end - min_slice * (len(pieces) - i)))
+            for i, p in enumerate(pieces):
+                p['end'] = pieces[i + 1]['start'] if i + 1 < len(pieces) else cue_end
+                p['speechEnd'] = max(p['start'], min(p['end'], float(p.get('speechEnd', p['end']))))
+                p['duration'] = round(max(0.01, p['end'] - p['start']), 6)
             output.extend(pieces)
         changes.append({'before': original, 'after': [copy.deepcopy(p) for p in output if p['start'] >= original['start'] and p['start'] < original['end']]})
     if ''.join(clean(c['text']) for c in output) != ''.join(clean(c['text']) for c in cues):

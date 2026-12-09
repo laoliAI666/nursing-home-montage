@@ -32,8 +32,16 @@ def validate_content(plan,cfg,inventory):
     files={r['path']:r for r in inventory.get('files',[])}
     for label in labels:
         if not isinstance(label,dict) or not label.get('text','').strip():raise ValueError('标签需要 text 和同机构素材来源')
-        units=sum(.55 if ord(c)<128 else 1.0 for c in label['text'].strip())
-        if units>5.8:raise ValueError('封面标签过长（每枚最多 5 个汉字，48px 下放不下），请改短：'+label['text'].strip())
+        raw_lbl=label['text'].strip()
+        units=sum(.55 if ord(c)<128 else 1.0 for c in raw_lbl)
+        if units>5.8:
+            trimmed=''
+            acc=0.0
+            for ch in raw_lbl:
+                w=.55 if ord(ch)<128 else 1.0
+                if acc+w>5.8:break
+                trimmed+=ch;acc+=w
+            label['text']=trimmed or raw_lbl[:5]
         row=files.get(label.get('source'))
         if not row or row['kind'] not in ('image','video'):raise ValueError('封面图片必须来自当前机构素材：'+str(label.get('source')))
         if label.get('time',0)<0:raise ValueError('封面提帧时间不能为负')

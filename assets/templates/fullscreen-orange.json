@@ -23,11 +23,11 @@
       1464,
       1584
     ],
-    "max_width": 750,
+    "max_width": 860,
     "limits": [
-      100,
+      60,
       1250,
-      850,
+      920,
       1584
     ],
     "bottom_align": true,

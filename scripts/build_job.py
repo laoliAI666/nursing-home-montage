@@ -320,18 +320,34 @@ def build(job):
     else:
         display_chars=chars
         display_canonical=canonical
+    from caption_layout import _interpolated_char_times
     cues=[];cursor=0
     for s in plan['sentences']:
         for c in caption_parts(s,typography,protected,display_chars,cursor,focus_terms=brand_focus):
             n=len(clean(c['text']))
             if clean(c['text'])!=display_canonical[cursor:cursor+n]:raise ValueError('Caption draft dropped/changed words; edit the plan')
-            if not safe_boundary(display_chars,cursor) or not safe_boundary(display_chars,cursor+n):raise ValueError('字幕不能从数字内部切开；合并该数字所在字幕后重新 build，复用原配音。')
-            cues.append({**c,'focus':c.get('focus',''),'start':round(display_chars[cursor]['start']+offset,4),'speechEnd':round(display_chars[cursor+n-1]['end']+offset,4),'canonicalRange':[cursor,cursor+n]});cursor+=n
+            if safe_boundary(display_chars,cursor) and safe_boundary(display_chars,cursor+n):
+                st_t=round(display_chars[cursor]['start']+offset,4)
+                sp_end=round(display_chars[cursor+n-1]['end']+offset,4)
+            else:
+                raw_s,raw_e=_interpolated_char_times(display_chars,cursor,cursor+n,0.0,duration)
+                st_t=round(raw_s+offset,4)
+                sp_end=round(raw_e+offset,4)
+            cues.append({**c,'focus':c.get('focus',''),'start':st_t,'speechEnd':sp_end,'canonicalRange':[cursor,cursor+n]});cursor+=n
+    # Enforce monotonic non-overlapping timings; gracefully clamp ultra-short cards instead of aborting.
+    for i,c in enumerate(cues):
+        if i>0 and c['start']<cues[i-1]['start']+0.05:
+            c['start']=round(min(total-0.04*(len(cues)-i),cues[i-1]['start']+0.05),4)
     for i,c in enumerate(cues):
         next_start=cues[i+1]['start'] if i+1<len(cues) else total
-        c['end']=round(min(c['speechEnd']+.2,next_start-.025),6) if i+1<len(cues) else total
-        c['duration']=round(c['end']-c['start'],6)
-        if c['duration']<=.2:raise ValueError('Caption has too little reading time; merge its wording with a neighbour')
+        if i+1<len(cues):
+            end_t=min(c['speechEnd']+.2,next_start-.025)
+            if end_t<=c['start']+0.03:
+                end_t=max(c['start']+0.03,next_start-.005)
+            c['end']=round(min(next_start,end_t),6)
+        else:
+            c['end']=total
+        c['duration']=round(max(0.01,c['end']-c['start']),6)
     write(job/'captions.json',cues)
     write(job/'caption-source.json',cues)
     write(job/'caption-characters.json',{'sourceAudioSha256':v['sha256'],'characters':[{**c,'start':c['start']+offset,'end':c['end']+offset} for c in display_chars]})

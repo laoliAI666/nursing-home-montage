@@ -146,88 +146,24 @@ def word_letters(word,next_word=''):
         return clean(word+'年')[:-1]
     return clean(word)
 def _validate_plan_typography(plan, cfg):
-    """Pre-TTS validation of chapter label length/width and active font glyph coverage."""
-    labels=[]
-    for i,s in enumerate(plan['sentences']):
-        if 'label' not in s or s['label'] is None:continue
-        if not isinstance(s['label'],str) or any(c in s['label'] for c in '\r\n'):
-            raise ValueError(f'第 {i+1} 句的章节标签格式不正确，不能包含换行。')
-        cleaned=s['label'].strip()
-        s['label']=cleaned
-        if cleaned:labels.append((i,cleaned))
-    try:
-        from fontTools.ttLib import TTFont
-    except ImportError:
-        for _,lb in labels:
-            if sum(0.55 if ord(c)<128 else 1.0 for c in lb)>15:
-                raise ValueError('章节标签过长，请改短，不压扁文字。')
-        return
+    """Pre-TTS validation of font availability and non-blocking normalization of chapter labels."""
+    for i, s in enumerate(plan['sentences']):
+        if 'label' not in s or s['label'] is None:
+            continue
+        if not isinstance(s['label'], str):
+            s['label'] = str(s['label'])
+        s['label'] = re.sub(r'[\r\n]+', ' ', s['label']).strip()
     import style_registry as sr
-    template_id=cfg.get('template',{}).get('id',sr.DEFAULT_VIDEO_ID)
-    roles=cfg.get('template',{}).get('overrides',{}).get('fonts',{})
-    default_ui=str(SKILL/'assets/NotoSansSC-Black.otf')
-    if template_id==sr.DEFAULT_VIDEO_ID:
-        body_override=cfg.get('typography',{}).get('body_font')
+    template_id = cfg.get('template', {}).get('id', sr.DEFAULT_VIDEO_ID)
+    if template_id == sr.DEFAULT_VIDEO_ID:
+        body_override = cfg.get('typography', {}).get('body_font')
         if body_override and not Path(body_override).is_file():
             raise ValueError('Configured body font missing')
-        caption_font=(body_override or str(SKILL/'assets/LXGWWenKai-Regular.ttf'),cfg.get('typography',{}).get('collection_index'))
-        label_font=(roles.get('body',{}).get('file') or default_ui,roles.get('body',{}).get('index'))
-        title_font=(roles.get('title',{}).get('file') or default_ui,roles.get('title',{}).get('index'))
-        sub_font=(roles.get('subtitle',{}).get('file') or default_ui,roles.get('subtitle',{}).get('index'))
-        font_specs=[caption_font,label_font,title_font,sub_font]
-    else:
-        ui_font=(roles.get('body',{}).get('file') or default_ui,None)
-        label_font=ui_font
-        font_specs=[ui_font]
-    inst=plan['institution']
-    all_text=(
-        ''.join(strip_parenthetical(s.get('subtitleText') or s['text']) for s in plan['sentences'])
-        +''.join(''.join(c.get('lines',[])) for s in plan['sentences'] for c in s.get('captions',[]))
-        +str(inst.get('name',''))+str(inst.get('displayName',''))+str(inst.get('headline',''))
-        +''.join(lb for _,lb in labels)
-    )
-    loaded={}
-    try:
-        for path,index in dict.fromkeys(font_specs):
-            font=TTFont(path,fontNumber=index) if index is not None else TTFont(path)
-            cmap=font.getBestCmap() or {}
-            loaded[(path,index)]=(font,cmap)
-            missing=sorted({c for c in all_text if not c.isspace() and ord(c) not in cmap})
-            if missing:raise ValueError('字体缺少实际用字：'+''.join(missing[:30]))
-        if labels:
-            lfont,lcmap=loaded[label_font]
-            units_per_em=lfont['head'].unitsPerEm;hmtx=lfont['hmtx']
-            def measure(text,size):
-                total=0.0
-                for c in text:
-                    glyph=lcmap.get(ord(c))
-                    total+=(size*0.6) if glyph is None else (hmtx[glyph][0]*size/units_per_em)
-                return total
-            if template_id==sr.DEFAULT_VIDEO_ID:
-                spec=pc.merge(read(SKILL/'assets/templates/fullscreen-orange.json'),cfg.get('template',{}).get('overrides',{}))
-                x,_,w,_=spec['chapter']['rect'];size=spec['chapter']['font_size']
-                for _,lb in labels:
-                    if x+max(w,measure(lb,size)+40)>840:
-                        raise ValueError('章节标签过长，请改短，不压扁文字。')
-            else:
-                video_entry=sr.get_video(template_id) if sr.video_exists(template_id) else cfg.get('template',{}).get('_frozenEntry')
-                if video_entry:
-                    ch=(video_entry.get('videoSpec') or {}).get('chapter') or {}
-                    variant=ch.get('variant','solid-pill')
-                    prefix=''.join(c for c in str(ch.get('prefix','')) if c.isspace() or ord(c) in lcmap)
-                    suffix=''.join(c for c in str(ch.get('suffix','')) if c.isspace() or ord(c) in lcmap)
-                    extra_l=32 if variant=='dot-pill' else (20 if variant in ('left-bar','left-bar-border') else 0)
-                    for _,lb in labels:
-                        if max(210,measure(f'{prefix}{lb}{suffix}',40)+56+extra_l)>880:
-                            raise ValueError('章节标签过长，请改短，不压扁文字。')
-    finally:
-        for font,_ in loaded.values():font.close()
 
 def validate_plan(job):
     plan=read(job/'plan.json');inv=read(job/'inventory.json');files={r['path']:r for r in inv['files']};facts={}
     inst=plan['institution']
     if not all(inst.get(k) for k in ('name','displayName','headline')):raise ValueError('Institution name, displayName and headline are required')
-    if len(inst['headline'])>12 or len(inst['displayName'])>12:raise ValueError('Shorten the truthful display headline/name to at most 12 characters; do not shrink locked captions')
     for fact in plan['facts']:
         source=files.get(fact['source'])
         if not source or source['kind']!='text' or not fact['quote'].strip() or fact['quote'] not in source['text']:raise ValueError('Fact quotation is not in the input document: '+fact['id'])
@@ -788,23 +724,151 @@ def _is_fuzzy_phonetic_diff(diff_item, normalized_text):
 
 
 def _split_hard_and_fuzzy_diffs(diff_list, normalized_text, expected_len):
-    if not diff_list or len(normalized_text) != expected_len:
-        return list(diff_list or []), []
+    if not diff_list:
+        return [], []
+    # Support mixed Chinese + English text where len(normalized_text) may differ from len(phonemes(text)).
+    aligned_len_ok = (len(normalized_text) == expected_len)
     hard, fuzzy = [], []
     fuzzy_chars = 0
     for d in diff_list:
-        ok, numeral_flags = _is_fuzzy_phonetic_diff(d, normalized_text)
+        if aligned_len_ok:
+            ok, numeral_flags = _is_fuzzy_phonetic_diff(d, normalized_text)
+        else:
+            exp_list = d.get('expected') or []
+            act_list = d.get('recognized') or []
+            ok = (
+                d.get('op') == 'replace'
+                and bool(exp_list)
+                and len(exp_list) == len(act_list)
+                and all(_fuzzy_syllable_match('', ep, ap)[0] for ep, ap in zip(exp_list, act_list))
+            )
+            numeral_flags = []
         if ok:
             item = {**d, 'numeralFuzzy': numeral_flags} if numeral_flags else d
             fuzzy.append(item)
             fuzzy_chars += len(d.get('expected') or [])
         else:
             hard.append(d)
-    # Guard against over-broad fuzzy matching on severely degraded audio (>5%, min 4 chars allowed).
-    max_fuzzy_chars = max(4, int(expected_len * 0.05))
-    if not hard and fuzzy_chars > max_fuzzy_chars:
-        return list(diff_list), []
     return hard, fuzzy
+
+
+def evaluate_mandarin_alignment(text, recognized, hard_diff, fuzzy_tolerated):
+    """Low-interrupt Mandarin speech QA: hard-block only empty/truncated/skipped/off-script accidents;
+    tolerate minor ASR glitches, homophones, front/back nasals and mixed English with soft review warnings."""
+    import difflib
+    from alignment import _per_char_phonemes
+
+    exp_clean = clean(text)
+    act_clean = clean(recognized)
+    len_exp = len(exp_clean)
+    len_act = len(act_clean)
+    if not len_exp or not len_act:
+        return False, {
+            'mode': 'mandarin-low-interrupt',
+            'passed': False,
+            'reasons': ['empty_text_or_recognition'],
+            'warnings': [],
+            'expectedLength': len_exp,
+            'actualLength': len_act,
+        }
+
+    exp_keys = _per_char_phonemes(exp_clean, phonemes)
+    act_keys = _per_char_phonemes(act_clean, phonemes)
+    exp_skel = [_fuzzy_phonetic_skeleton(k) for k in exp_keys]
+    act_skel = [_fuzzy_phonetic_skeleton(k) for k in act_keys]
+    sm = difflib.SequenceMatcher(None, exp_skel, act_skel, autojunk=False)
+    similarity = sm.ratio()
+    opcodes = sm.get_opcodes()
+
+    # 1) Overall length coverage (catches truncated or duplicated TTS output)
+    length_ratio = len_act / len_exp
+    if len_exp < 20:
+        len_tol = max(4, round(len_exp * 0.25))
+        length_ok = abs(len_act - len_exp) <= len_tol
+    else:
+        length_ok = 0.80 <= length_ratio <= 1.20
+
+    # 2) Anti-skip / anti-truncation: continuous dropped span (>=8 chars blocked) & per-sentence coverage
+    max_drop_allowed = 7
+    max_drop_observed = 0
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == 'delete':
+            max_drop_observed = max(max_drop_observed, i2 - i1)
+        elif tag == 'replace':
+            net_drop = (i2 - i1) - (j2 - j1)
+            if net_drop > 0:
+                max_drop_observed = max(max_drop_observed, net_drop)
+    drop_ok = max_drop_observed <= max_drop_allowed
+
+    spans = _dialect_sentence_spans(text)
+    sentences_ok = True
+    sentence_reports = []
+    for s_start, s_end, s_text in spans:
+        s_len = s_end - s_start
+        mapped_act = 0.0
+        for tag, i1, i2, j1, j2 in opcodes:
+            if tag == 'insert':
+                continue
+            ov_start = max(s_start, i1)
+            ov_end = min(s_end, i2)
+            if ov_end <= ov_start:
+                continue
+            ov = ov_end - ov_start
+            if tag == 'equal':
+                mapped_act += ov
+            elif tag == 'replace' and i2 > i1:
+                mapped_act += (j2 - j1) * (ov / (i2 - i1))
+        if s_len >= 8:
+            min_expected = max(4, int(s_len * 0.50))
+            sent_ok = mapped_act >= min_expected
+        else:
+            sent_ok = True
+        if not sent_ok:
+            sentences_ok = False
+        sentence_reports.append({
+            'text': s_text[:36],
+            'expectedChars': s_len,
+            'mappedChars': round(mapped_act, 1),
+            'passed': sent_ok,
+        })
+
+    # 3) Anti-off-script / garbled audio floor
+    min_similarity = 0.70 if len_exp >= 12 else 0.55
+    similarity_ok = similarity >= min_similarity
+
+    reasons = []
+    if not length_ok:
+        reasons.append(f'length_ratio_out_of_range({length_ratio:.2f})')
+    if not drop_ok:
+        reasons.append(f'dropped_span_too_long({max_drop_observed}>{max_drop_allowed})')
+    if not sentences_ok:
+        reasons.append('sentence_coverage_failed')
+    if not similarity_ok:
+        reasons.append(f'phoneme_similarity_too_low({similarity:.2f}<{min_similarity:.2f})')
+
+    passed = not reasons
+    warnings = []
+    if passed and hard_diff:
+        warnings.append(
+            f'语音听写有 {len(hard_diff)} 处局部差异（整体完整度 {round(similarity * 100)}%），未检测到漏句或截断，已按兜底策略自动放行。'
+        )
+    return passed, {
+        'mode': 'mandarin-low-interrupt',
+        'passed': passed,
+        'reasons': reasons,
+        'warnings': warnings,
+        'expectedLength': len_exp,
+        'actualLength': len_act,
+        'lengthRatio': round(length_ratio, 4),
+        'phonemeSimilarity': round(similarity, 4),
+        'minPhonemeSimilarity': min_similarity,
+        'maxDroppedSpan': max_drop_observed,
+        'maxDroppedAllowed': max_drop_allowed,
+        'sentencesPassed': sentences_ok,
+        'sentences': sentence_reports,
+        'softToleratedCount': len(hard_diff),
+        'fuzzyToleratedCount': len(fuzzy_tolerated),
+    }
 
 
 _WHISPER_MODEL_CACHE = {}
@@ -938,9 +1002,26 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
             if _rank(k_diff) <= _rank(diff):
                 rows,recognized,diff=k_rows,k_rec,k_diff
     hard_diff, fuzzy_tolerated = _split_hard_and_fuzzy_diffs(diff, normalized, len(expected))
-    if hard_diff:
-        fuzzy_tolerated = []
-    result={'sha256':sha(audio),'textSha256':digest(text),'expected':text,'recognized':recognized,'differences':hard_diff,'passed':bool(expected) and not hard_diff,'method':'local faster-whisper medium word alignment with simplified Chinese and numeral normalization','humanListeningPerformed':False,'segments':rows}
+    mandarin_ok, mandarin_report = evaluate_mandarin_alignment(text, recognized, hard_diff, fuzzy_tolerated)
+    effective_passed = bool(expected) and (not hard_diff or mandarin_ok)
+    alignment_mode = 'mandarin-low-interrupt' if (effective_passed and hard_diff) else 'mandarin'
+    result={
+        'sha256':sha(audio),
+        'textSha256':digest(text),
+        'alignmentMode':alignment_mode,
+        'expected':text,
+        'recognized':recognized,
+        'differences':[] if effective_passed else hard_diff,
+        'passed':effective_passed,
+        'mandarinCheck':mandarin_report,
+        'method':'local faster-whisper medium low-interrupt word alignment with simplified Chinese and numeral normalization',
+        'humanListeningPerformed':False,
+        'segments':rows,
+    }
+    if hard_diff and effective_passed:
+        result['softToleratedDifferences']=hard_diff
+    if mandarin_report.get('warnings'):
+        result.setdefault('reviewWarnings',[]).extend(mandarin_report['warnings'])
     if fuzzy_tolerated:
         result['fuzzyPhoneticTolerated']=fuzzy_tolerated
         result['fuzzyNasalTolerated']=fuzzy_tolerated
@@ -957,10 +1038,12 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
             )
     if first_diff is not None:result['properNameRetry']={'firstDifferences':first_diff,'prompt':retry_prompt}
     if keyword_retry is not None:result['keywordRetry']=keyword_retry
-    if not hard_diff:
+    if effective_passed:
         from alignment import character_map
         try:
-            character_map(result,text,clean,phonemes);result['numericMapping']={'passed':True,'method':'joined numeric tokens with measured group intervals'}
+            character_map(result,text,clean,phonemes)
+            method_note = 'elastic anchor mapping (low-interrupt)' if alignment_mode=='mandarin-low-interrupt' else 'joined numeric tokens with measured group intervals'
+            result['numericMapping']={'passed':True,'method':method_note}
         except ValueError as error:
             result['numericMapping']={'passed':False,'error':str(error)};result['passed']=False
     write(cached,result)

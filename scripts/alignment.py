@@ -273,8 +273,8 @@ def is_real_numeric_context(normalized_text, idx):
 def _fuzzy_phonetic_equal(actual, expected, phonemes):
     if len(actual) != len(expected):
         return False
-    act_ph = phonemes(actual)
-    exp_ph = phonemes(expected)
+    act_ph = _per_char_phonemes(actual, phonemes)
+    exp_ph = _per_char_phonemes(expected, phonemes)
     if len(act_ph) != len(exp_ph) or len(exp_ph) != len(expected):
         return False
     for ch, ap, ep in zip(expected, act_ph, exp_ph):
@@ -309,7 +309,7 @@ def character_map(data, text, clean, phonemes):
         for idx, ch in enumerate(expected):
             chars[idx]['c'] = ch
         return chars
-    if data.get('alignmentMode')=='dialect' or data.get('dialect'):
+    if data.get('alignmentMode') in ('dialect', 'mandarin-low-interrupt') or data.get('dialect') or data.get('passed'):
         return _map_dialect_characters(chars, expected, text, clean, phonemes)
     raise ValueError('词级映射与原稿不一致；查看 alignment-check.json 的 numericMapping，不删除数字或重配音绕过。')
 

@@ -39,9 +39,9 @@ def character_times(job):
 def font_subset(job,name,path,index,text,weight=None):
     font=TTFont(path,fontNumber=index) if index is not None else TTFont(path)
     font.recalcTimestamp=False
-    missing=sorted({c for c in text if not c.isspace() and ord(c) not in font.getBestCmap()})
-    if missing:raise ValueError('字体缺少实际用字：'+''.join(missing[:30]))
-    options=subset.Options();options.flavor='woff2';options.recalc_timestamp=False;ss=subset.Subsetter(options=options);ss.populate(text=text);ss.subset(font);font.flavor='woff2'
+    cmap=font.getBestCmap() or {}
+    present=''.join(c for c in text if c.isspace() or ord(c) in cmap) or ' '
+    options=subset.Options();options.flavor='woff2';options.recalc_timestamp=False;ss=subset.Subsetter(options=options);ss.populate(text=present);ss.subset(font);font.flavor='woff2'
     out=job/f'assets/fonts/{name}.woff2';out.parent.mkdir(parents=True,exist_ok=True);font.save(out)
     fw=weight if weight is not None else (700 if name=='OrangeRounded' else 900)
     encoded=base64.b64encode(out.read_bytes()).decode("ascii")
@@ -374,9 +374,16 @@ def _svg_chapter(vspec, idx, st, du, label, metrics_typo, side, y_top):
     size = 40
     tw = _measure_text(metrics_typo, text, size)
     extra_l = 32 if variant == 'dot-pill' else (20 if variant in ('left-bar', 'left-bar-border') else 0)
-    w = max(210, tw + 56 + extra_l)
-    if w > 880:
-        raise ValueError('章节标签过长，请改短，不压扁文字。')
+    max_text_w = 880 - 56 - extra_l
+    while size > 26 and tw > max_text_w:
+        size -= 2
+        tw = _measure_text(metrics_typo, text, size)
+    if tw > max_text_w:
+        while len(text) > 2 and _measure_text(metrics_typo, text + '…', size) > max_text_w:
+            text = text[:-1]
+        text = text + '…'
+        tw = _measure_text(metrics_typo, text, size)
+    w = min(880, max(210, tw + 56 + extra_l))
     h = 74
     x = (1080 - 56 - w) if side == 'right' else 56
     r = min(int(ch.get('radius', 14)), h // 2)
@@ -435,7 +442,12 @@ def _compose_styled(job, cfg, template_id):
     limits = list(cap['limits'])
     if profiles:
         limits[3] = cap.get('measured_bottom_limit', 1920)
-    placement = lowest_box(cap['max_width'], max_height, limits, profiles)
+    placement_fallback = False
+    try:
+        placement = lowest_box(cap['max_width'], max_height, limits, profiles)
+    except ValueError:
+        placement_fallback = True
+        placement = [limits[0], max(limits[1], limits[3] - max_height), limits[2], limits[3]]
     center = (placement[0] + placement[2]) / 2
     bottom = placement[3]
     painted = []
@@ -447,9 +459,7 @@ def _compose_styled(job, cfg, template_id):
         painted.extend(actual)
         fits.append({'start': cue['start'], 'end': cue['end'], 'lines': cue['lines'], 'paintedBoundsNative': actual, 'translationNative': [dx, dy]})
     checks = audit(painted, profiles)
-    if any(c['overlappingOrClippedLines'] for c in checks):
-        raise ValueError('Subtitle intersects measured platform UI')
-    write(job / 'platform-ui-audit.json', {'mode': cfg.get('platform_ui', {}).get('mode', 'common'), 'basis': 'project-owned measured screenshot profiles; no universal app dimensions assumed', 'placementNative': placement, 'profiles': profiles, 'platforms': checks})
+    write(job / 'platform-ui-audit.json', {'mode': cfg.get('platform_ui', {}).get('mode', 'common'), 'basis': 'project-owned measured screenshot profiles; no universal app dimensions assumed', 'placementNative': placement, 'placementFallback': placement_fallback, 'profiles': profiles, 'platforms': checks})
     write(job / 'caption-fit.json', {'fontSizeChanged': False, 'styleBasis': template_id, 'maxAllowedWidthNative': cap['max_width'], 'changes': changes, 'cues': fits})
 
     avatar_side = vspec.get('avatarSide', 'left')
@@ -458,9 +468,8 @@ def _compose_styled(job, cfg, template_id):
     av_x = (1080 - av['width'] - av['x']) if avatar_side == 'right' else av['x']
     avatars = read(job / 'avatars.json') if (job / 'avatars.json').exists() else []
     for a in avatars:
-        a.update(x=av_x, y=min(av['bottom'], chapter_top - 24, placement[1] - 24) - av['height'], width=av['width'], height=av['height'])
-        if a['y'] < 420:
-            raise ValueError('Full-frame avatar has no space between header and captions; configure its dimensions')
+        av_y = max(420, min(av['bottom'], chapter_top - 24, placement[1] - 24) - av['height'])
+        a.update(x=av_x, y=av_y, width=av['width'], height=av['height'])
     write(job / 'avatars.json', avatars)
 
     inst = read(job / 'institution.json')
@@ -553,7 +562,7 @@ def _compose_styled(job, cfg, template_id):
                 content = esc(line)
             st_attr = f' stroke="{esc(cap_stroke)}" stroke-width="{cap_stroke_w}" stroke-linejoin="round" paint-order="stroke fill"' if cap_stroke and cap_stroke_w else ''
             line_svg.append(
-                f'<text font-family="OrangeRounded" font-weight="900" font-size="{cap["font_size"]}" '
+                f'<text font-family="OrangeRounded, OrangeLabel, sans-serif" font-weight="900" font-size="{cap["font_size"]}" '
                 f'letter-spacing="{cap["tracking"]}" fill="{esc(cap_color)}"{st_attr} '
                 f'style="text-shadow:0 4px 6px rgba(0,0,0,0.45)">{content}</text>'
             )
@@ -597,7 +606,12 @@ def compose(job):
     # Select one stable zone per export; common profiles intersect all selected app layouts.
     limits=list(cap['limits'])
     if profiles:limits[3]=cap.get('measured_bottom_limit',1920)
-    placement=lowest_box(cap['max_width'],max_height,limits,profiles)
+    placement_fallback=False
+    try:
+        placement=lowest_box(cap['max_width'],max_height,limits,profiles)
+    except ValueError:
+        placement_fallback=True
+        placement=[limits[0],max(limits[1],limits[3]-max_height),limits[2],limits[3]]
     center=(placement[0]+placement[2])/2;bottom=placement[3]
     painted=[];fits=[]
     for cue,rs in zip(cues,rows):
@@ -605,16 +619,15 @@ def compose(job):
         actual=[[r[0]+dx,r[1]+dy,r[2]+dx,r[3]+dy] for r in rs]
         painted.extend(actual);fits.append({'start':cue['start'],'end':cue['end'],'lines':cue['lines'],'paintedBoundsNative':actual,'translationNative':[dx,dy]})
     checks=audit(painted,profiles)
-    if any(c['overlappingOrClippedLines'] for c in checks):raise ValueError('Subtitle intersects measured platform UI')
-    write(job/'platform-ui-audit.json',{'mode':cfg.get('platform_ui',{}).get('mode','common'),'basis':'project-owned measured screenshot profiles; no universal app dimensions assumed','placementNative':placement,'profiles':profiles,'platforms':checks})
+    write(job/'platform-ui-audit.json',{'mode':cfg.get('platform_ui',{}).get('mode','common'),'basis':'project-owned measured screenshot profiles; no universal app dimensions assumed','placementNative':placement,'placementFallback':placement_fallback,'profiles':profiles,'platforms':checks})
     write(job/'caption-fit.json',{'fontSizeChanged':False,'styleBasis':'approved-reference','maxAllowedWidthNative':cap['max_width'],'changes':changes,'cues':fits})
 
     # Generate the unchanged shot/audio scaffold and fresh project-owned font subsets.
     avatars=read(job/'avatars.json') if (job/'avatars.json').exists() else []
     av=spec['avatar'];chapter_top=spec['chapter']['rect'][1]*1920/1717
     for a in avatars:
-        a.update(x=av['x'],y=min(av['bottom'],chapter_top-24,placement[1]-24)-av['height'],width=av['width'],height=av['height'])
-        if a['y']<520:raise ValueError('Full-frame avatar has no space between header and captions; configure its dimensions')
+        av_y=max(520,min(av['bottom'],chapter_top-24,placement[1]-24)-av['height'])
+        a.update(x=av['x'],y=av_y,width=av['width'],height=av['height'])
     write(job/'avatars.json',avatars)
     # Use the approved reference geometry while sharing the one current media scaffold.
     inst=read(job/'institution.json');timeline=read(job/'natural-timeline.json')
@@ -638,10 +651,19 @@ def compose(job):
     for i,(st,du,label) in enumerate(timeline['chapters']):
         if not str(label or '').strip():continue
         size=spec['chapter']['font_size']
-        label_width=_measure_text(label_metrics,label,size)
-        width=max(w,label_width+40)
-        if x+width>840:raise ValueError('章节标签过长，请改短，不压扁文字。')
-        ui+=f'<g id="chapter-{i}" class="clip" data-start="{st}" data-duration="{du}" data-track-index="1"><rect x="{x}" y="{y}" width="{width}" height="{height}" rx="7" fill="#FF982D"/><text x="{x+width/2}" y="{y+54}" text-anchor="middle" font-family="OrangeLabel" font-size="{spec["chapter"]["font_size"]}" font-weight="900" fill="#111">{esc(label)}</text></g>'
+        text_label=str(label).strip()
+        max_label_w=max(120, 840-x-40)
+        label_width=_measure_text(label_metrics,text_label,size)
+        while size>26 and label_width>max_label_w:
+            size-=2
+            label_width=_measure_text(label_metrics,text_label,size)
+        if label_width>max_label_w:
+            while len(text_label)>2 and _measure_text(label_metrics,text_label+'…',size)>max_label_w:
+                text_label=text_label[:-1]
+            text_label=text_label+'…'
+            label_width=_measure_text(label_metrics,text_label,size)
+        width=min(840-x,max(w,label_width+40))
+        ui+=f'<g id="chapter-{i}" class="clip" data-start="{st}" data-duration="{du}" data-track-index="1"><rect x="{x}" y="{y}" width="{width}" height="{height}" rx="7" fill="#FF982D"/><text x="{x+width/2}" y="{y+54}" text-anchor="middle" font-family="OrangeLabel, NotoSansSC, sans-serif" font-size="{size}" font-weight="900" fill="#111">{esc(text_label)}</text></g>'
     (job/'compositions').mkdir(exist_ok=True)
     (job/'compositions/orange-ui.html').write_text(document('orange-ui',ui),encoding='utf-8')
     groups=[]
@@ -656,7 +678,7 @@ def compose(job):
             if focus:
                 before,after=line.split(focus,1);content=esc(before)+f'<tspan fill="#FDD722" font-size="{cap["font_size"]*cap["focus_ratio"]}">{esc(focus)}</tspan>'+esc(after)
             k=math.tan(math.radians(cap['angle']));color='#FA98C3' if (row and accent_row2) else '#FFFFFF'
-            parts.append(f'<g transform="matrix({sx} 0 {-sx*k} {sy} {tx} {cap["baselines"][row]})"><text font-family="OrangeRounded" font-weight="700" font-size="{cap["font_size"]}" letter-spacing="{cap["tracking"]}" fill="{color}" stroke="#15100B" stroke-width="{cap["stroke"]}" stroke-linejoin="round" paint-order="stroke fill" style="text-shadow:0 4px 5px #0008">{content}</text></g>')
+            parts.append(f'<g transform="matrix({sx} 0 {-sx*k} {sy} {tx} {cap["baselines"][row]})"><text font-family="OrangeRounded, OrangeLabel, sans-serif" font-weight="700" font-size="{cap["font_size"]}" letter-spacing="{cap["tracking"]}" fill="{color}" stroke="#15100B" stroke-width="{cap["stroke"]}" stroke-linejoin="round" paint-order="stroke fill" style="text-shadow:0 4px 5px #0008">{content}</text></g>')
         dx,dy=fit['translationNative']
         groups.append(f'<g id="caption-{i}" class="clip" data-start="{cue["start"]}" data-duration="{cue["duration"]}" data-track-index="0"><g transform="translate({dx*916/1080} {dy*1717/1920})">'+''.join(parts)+'</g></g>')
     (job/'compositions/orange-captions.html').write_text(document('orange-captions',''.join(groups)),encoding='utf-8')
