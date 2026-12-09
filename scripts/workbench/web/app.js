@@ -29,7 +29,9 @@ const paths = {
   box:'<path d="m12 2 9 5-9 5-9-5zM3 7v10l9 5 9-5V7M12 12v10M7.5 4.5l9 5"/>',
   retry:'<path d="M3 11a9 9 0 1 1 2 7M3 4v7h7"/>',
   stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
-  mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>'
+  mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>',
+  search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
+  'arrow-up':'<path d="M12 19V5m-6 6 6-6 6 6"/>'
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.clapper}</svg>`;
 function hydrateIcons(root = document) { root.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
@@ -657,9 +659,269 @@ function bindBrandSettings(form) {
     });
   });
 }
+let settingsNavCleanup = null;
+function shortTocLabel(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return '';
+  if (t.startsWith('数字人视频')) return '数字人视频';
+  if (t.startsWith('多平台分发')) return '多平台分发';
+  if (t.startsWith('全站违禁词')) return '全站违禁词';
+  if (t.includes('登录') && t.includes('安全')) return '登录与安全';
+  if (t.includes('在线升级') || t.includes('版本与更新') || t.includes('工作台更新')) return '版本与升级';
+  if (t === '用 Codex 接手制作') return 'Codex 接手';
+  if (t === '你的制作偏好') return '制作偏好';
+  return t;
+}
+function settingsSectionStatus(el, rawTitle, c) {
+  const t = String(rawTitle || '').trim();
+  const conn = c?.connection || {};
+  const voice = c?.voice || {};
+  if (t === '制作模型') {
+    const m = c?.model;
+    const configured = Boolean(m?.providers?.[m.provider]?.configured);
+    return configured ? { cls: 'ok', tip: '已配置' } : { cls: 'warn', tip: '待填写 API Key' };
+  }
+  if (el.getAttribute('aria-labelledby') === 'speech-settings-title' || t === '语音合成与复刻') {
+    const p = voice.provider || 'volcengine';
+    const ok = p === 'minimax' ? Boolean(voice.minimaxConfigured) : p === 'aliyun' ? Boolean(voice.aliyunConfigured && voice.aliyunWorkspace) : Boolean(conn.speech);
+    return ok ? { cls: 'ok', tip: '已配置' } : { cls: 'warn', tip: '待配置语音服务' };
+  }
+  if (el.getAttribute('aria-labelledby') === 'avatar-settings-title' || t.startsWith('数字人视频')) {
+    return (conn.ak && conn.sk) ? { cls: 'ok', tip: '已配置' } : { cls: 'warn', tip: '待填写火山 AK / SK' };
+  }
+  if (el.getAttribute('aria-labelledby') === 'storage-settings-title' || t.startsWith('数字人音频中转')) {
+    const sp = conn.storage?.provider || (c?.deployMode === 'server' ? 'tos' : 'tmpfile');
+    const ok = sp === 'tmpfile' ? (c?.deployMode !== 'server' || Boolean(conn.storage?.tmpfileRiskConfirmed)) : Boolean(conn.storage?.bucket && conn.storage?.region && conn.storage?.endpoint);
+    return ok ? { cls: 'ok', tip: '已配置' } : { cls: 'warn', tip: '待完善存储配置' };
+  }
+  if (t.startsWith('多平台分发')) {
+    const ok = Boolean(state?.publish?.settings?.configured || state?.config?.publish?.configured);
+    return ok ? { cls: 'ok', tip: '已连接' } : null;
+  }
+  if (t.includes('在线升级') || t.includes('版本与更新') || t.includes('工作台更新')) {
+    if (state?.update?.updateAvailable) return { cls: 'warn', tip: '有新版本可升级' };
+    return null;
+  }
+  return null;
+}
+function collectSettingsTocItems(form, c) {
+  const items = [];
+  let seq = 0;
+  const ensureId = el => {
+    if (!el.id) el.id = 'settings-sec-' + (++seq);
+    return el.id;
+  };
+  const extractText = el => {
+    const fields = [...el.querySelectorAll('input,textarea,select')].map(i => (i.placeholder || '') + ' ' + (i.name || '')).join(' ');
+    return ((el.textContent || '') + ' ' + fields).replace(/\s+/g, ' ').toLowerCase();
+  };
+  [...form.children].forEach(panel => {
+    if (panel.tagName !== 'SECTION' || !panel.classList.contains('panel') || panel.hidden) return;
+    const h2 = panel.querySelector('.settings-section-heading h2, :scope > h2');
+    if (!h2) return;
+    const rawTitle = h2.textContent.trim();
+    if (!rawTitle) return;
+    const id = ensureId(panel);
+    panel.classList.add('settings-anchor-target');
+    const subSections = [...panel.querySelectorAll(':scope > .settings-service')].filter(s => !s.hidden);
+    const parentItem = {
+      id,
+      el: panel,
+      rawTitle,
+      label: shortTocLabel(rawTitle),
+      sub: false,
+      parentId: null,
+      status: subSections.length ? null : settingsSectionStatus(panel, rawTitle, c),
+      haystack: subSections.length ? (rawTitle + ' ' + shortTocLabel(rawTitle)).toLowerCase() : (rawTitle + ' ' + shortTocLabel(rawTitle) + ' ' + extractText(panel)).toLowerCase(),
+    };
+    items.push(parentItem);
+    subSections.forEach(subEl => {
+      const h3 = subEl.querySelector('.settings-service-heading h3, :scope > h3');
+      if (!h3) return;
+      const subRaw = h3.textContent.trim();
+      if (!subRaw) return;
+      const subId = ensureId(subEl);
+      subEl.classList.add('settings-anchor-target');
+      items.push({
+        id: subId,
+        el: subEl,
+        rawTitle: subRaw,
+        label: shortTocLabel(subRaw),
+        sub: true,
+        parentId: id,
+        status: settingsSectionStatus(subEl, subRaw, c),
+        haystack: (subRaw + ' ' + shortTocLabel(subRaw) + ' ' + extractText(subEl)).toLowerCase(),
+      });
+    });
+  });
+  return items;
+}
+function bindSettingsQuickNav(form) {
+  if (typeof settingsNavCleanup === 'function') {
+    settingsNavCleanup();
+    settingsNavCleanup = null;
+  }
+  const tocList = $('#settings-toc-list');
+  const mobileToc = $('#settings-mobile-toc');
+  const filterInput = $('#settings-toc-filter');
+  const dirtyHint = $('#settings-dirty-hint');
+  const backTopBtn = $('#settings-back-top');
+  if (!form || !tocList) return;
+
+  let items = [];
+  let activeId = '';
+  let rafRebuild = 0;
+  let rafScroll = 0;
+  let flashTimer = 0;
+
+  const jumpTo = targetId => {
+    const item = items.find(x => x.id === targetId);
+    if (!item?.el) return;
+    activeId = item.id;
+    syncActiveUI();
+    item.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.querySelectorAll('.settings-jump-flash').forEach(el => el.classList.remove('settings-jump-flash'));
+    void item.el.offsetWidth;
+    item.el.classList.add('settings-jump-flash');
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => item.el.classList.remove('settings-jump-flash'), 1400);
+  };
+
+  const syncActiveUI = () => {
+    tocList.querySelectorAll('[data-toc-id]').forEach(btn => {
+      const isAct = btn.dataset.tocId === activeId;
+      btn.classList.toggle('active', isAct);
+      if (isAct) btn.setAttribute('aria-current', 'location');
+      else btn.removeAttribute('aria-current');
+    });
+    mobileToc?.querySelectorAll('[data-toc-id]').forEach(btn => {
+      const isAct = btn.dataset.tocId === activeId;
+      btn.classList.toggle('active', isAct);
+      if (isAct) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  };
+
+  const renderToc = () => {
+    const q = (filterInput?.value || '').trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const matchedIds = new Set();
+    if (!tokens.length) {
+      items.forEach(x => matchedIds.add(x.id));
+    } else {
+      items.forEach(x => {
+        if (tokens.every(tok => x.haystack.includes(tok))) {
+          matchedIds.add(x.id);
+          if (x.parentId) matchedIds.add(x.parentId);
+        }
+      });
+    }
+    const visible = items.filter(x => matchedIds.has(x.id));
+    if (!visible.length) {
+      tocList.innerHTML = '<p class="settings-toc-empty">没有匹配的设置项</p>';
+    } else {
+      tocList.innerHTML = visible.map(x => `
+        <button type="button" class="settings-toc-item${x.sub ? ' is-sub' : ''}${x.id === activeId ? ' active' : ''}" data-toc-id="${E(x.id)}" title="${E(x.rawTitle)}">
+          <span class="settings-toc-label">${E(x.label)}</span>
+          ${x.status ? `<span class="toc-dot ${x.status.cls}" title="${E(x.status.tip)}" aria-label="${E(x.status.tip)}"></span>` : ''}
+        </button>`).join('');
+    }
+    if (mobileToc) {
+      const topOnly = items.filter(x => !x.sub);
+      mobileToc.innerHTML = topOnly.map(x => `
+        <button type="button" class="settings-mobile-pill${x.id === activeId ? ' active' : ''}" data-toc-id="${E(x.id)}">
+          ${E(x.label)}${x.status?.cls === 'warn' ? '<span class="toc-dot warn" aria-hidden="true"></span>' : ''}
+        </button>`).join('');
+    }
+    syncActiveUI();
+  };
+
+  const updateScrollSpy = () => {
+    if (!form.isConnected) {
+      if (typeof settingsNavCleanup === 'function') { settingsNavCleanup(); settingsNavCleanup = null; }
+      return;
+    }
+    if (backTopBtn) backTopBtn.hidden = window.scrollY < 360;
+    if (!items.length) return;
+    const threshold = 130;
+    let current = items[0].id;
+    for (const item of items) {
+      const rect = item.el.getBoundingClientRect();
+      if (rect.top <= threshold) current = item.id;
+      else break;
+    }
+    // If scrolled right to bottom, highlight the last visible item
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24) {
+      current = items[items.length - 1].id;
+    }
+    if (current !== activeId) {
+      activeId = current;
+      syncActiveUI();
+    }
+  };
+
+  const rebuild = () => {
+    if (!form.isConnected) return;
+    items = collectSettingsTocItems(form, state.config);
+    if (!items.some(x => x.id === activeId)) activeId = items[0]?.id || '';
+    renderToc();
+    updateScrollSpy();
+  };
+
+  const scheduleRebuild = () => {
+    cancelAnimationFrame(rafRebuild);
+    rafRebuild = requestAnimationFrame(rebuild);
+  };
+
+  tocList.addEventListener('click', e => {
+    const btn = e.target.closest('[data-toc-id]');
+    if (btn) jumpTo(btn.dataset.tocId);
+  });
+  mobileToc?.addEventListener('click', e => {
+    const btn = e.target.closest('[data-toc-id]');
+    if (btn) jumpTo(btn.dataset.tocId);
+  });
+  filterInput?.addEventListener('input', () => renderToc());
+  filterInput?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const first = tocList.querySelector('[data-toc-id]');
+      if (first) jumpTo(first.dataset.tocId);
+    } else if (e.key === 'Escape' && filterInput.value) {
+      filterInput.value = '';
+      renderToc();
+    }
+  });
+  backTopBtn?.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
+
+  const markDirty = e => {
+    const t = e.target;
+    if (!t || t.id === 'brand-icon-upload' || t.closest('#settings-update-panel')) return;
+    if (dirtyHint) dirtyHint.hidden = false;
+  };
+  form.addEventListener('input', markDirty);
+  form.addEventListener('change', markDirty);
+
+  const onScroll = () => {
+    cancelAnimationFrame(rafScroll);
+    rafScroll = requestAnimationFrame(updateScrollSpy);
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+
+  const observer = new MutationObserver(scheduleRebuild);
+  observer.observe(form, { childList: true });
+  scheduleRebuild();
+
+  settingsNavCleanup = () => {
+    observer.disconnect();
+    window.removeEventListener('scroll', onScroll);
+    cancelAnimationFrame(rafRebuild);
+    cancelAnimationFrame(rafScroll);
+    clearTimeout(flashTimer);
+  };
+}
 function renderSettings() {
   const c = state.config;
-  main.innerHTML = `${heading('先准备好，以后就简单了。','服务与数字人只需配置一次。设置保存在你的本地项目。')}<div class="settings-layout"><form class="settings-stack" id="settings-form">
+  main.innerHTML = `${heading('先准备好，以后就简单了。','服务与数字人只需配置一次。设置保存在你的本地项目。')}<nav class="settings-mobile-toc" id="settings-mobile-toc" aria-label="设置页快速跳转"></nav><div class="settings-layout"><form class="settings-stack" id="settings-form">
     ${brandSettingsPanel(c)}
     ${productionServiceSettings(c)}
     <section class="panel"><div class="settings-section-heading"><span>${icon('folder')}</span><div><h2>工作区</h2><p>新批次的工程和成品都保存在这里。已有任务继续使用自己的目录。</p></div></div>
@@ -668,9 +930,10 @@ function renderSettings() {
       <p class="form-help">留空使用启动目录。成品保存在「批次 / 视频 / 交付产物」。</p></div>
     </section>
     ${c.agent.mode === 'desktop' ? `<section class="panel"><div class="settings-section-heading"><span>${icon('clapper')}</span><div><h2>用 Codex 接手制作</h2></div></div><div id="agent-config-status">${agentStatusBlock()}</div></section>` : ''}
-    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader)}" placeholder="例如：重庆养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions"><button class="primary" type="submit">${icon('save')} 保存本地设置</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><span id="settings-error" class="inline-error error-slot" role="alert"></span></div></form><aside class="settings-guide"><h3>第一次使用，跟着做就好。</h3><ol><li><strong>配置制作服务</strong>在本页配置模型、语音和数字人服务。</li><li><strong>添加你自己的数字人</strong>准备一张正面照片。绑定已有音色，或先用录音单独复刻。</li><li><strong>选择机构素材，开始制作</strong>放入实拍视频和真实介绍，写下这条视频的想法。</li></ol><p>留空的 Key 会保留原配置。保存后输入框自动清空，页面只显示是否已配置。</p><div class="path-note">当前项目<br>${E(c.project)}<p style="margin-top:10px">配置位于项目的 .montage 目录，更新 skill 后仍会保留。</p></div><section class="panel"><h3>本地工作台</h3><p class="form-help">空闲时可退出并停止本地服务。</p><button type="button" class="secondary" data-action="exit-workbench">退出工作台</button></section></aside></div>`;
+    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader)}" placeholder="例如：重庆养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions"><button class="primary" type="submit">${icon('save')} 保存本地设置</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span><button type="button" class="text-button settings-back-top" id="settings-back-top" hidden>${icon('arrow-up')} 回到顶部</button></div></form><aside class="settings-guide"><section class="settings-toc-panel" aria-label="设置快速定位"><div class="settings-toc-head"><h3>快速定位</h3><span class="settings-toc-legend"><i class="toc-dot ok"></i>已配 <i class="toc-dot warn"></i>待配</span></div><label class="settings-toc-search">${icon('search')}<input type="search" id="settings-toc-filter" placeholder="搜索：图标、音色、违禁词…" aria-label="快速筛选设置项" autocomplete="off"></label><nav class="settings-toc-list" id="settings-toc-list" aria-label="设置目录"></nav></section><details class="settings-guide-collapse"><summary>第一次使用，跟着做就好</summary><ol><li><strong>配置制作服务</strong>在本页配置模型、语音和数字人服务。</li><li><strong>添加你自己的数字人</strong>准备一张正面照片。绑定已有音色，或先用录音单独复刻。</li><li><strong>选择机构素材，开始制作</strong>放入实拍视频和真实介绍，写下这条视频的想法。</li></ol><p>留空的 Key 会保留原配置。保存后输入框自动清空，页面只显示是否已配置。</p></details>${c.project ? `<div class="path-note">当前项目<br>${E(c.project)}<p style="margin-top:10px">配置位于项目的 .montage 目录，更新 skill 后仍会保留。</p></div>` : ''}<section class="panel settings-exit-panel"><h3>本地工作台</h3><p class="form-help">空闲时可退出并停止本地服务。</p><button type="button" class="secondary" data-action="exit-workbench">退出工作台</button></section></aside></div>`;
   bindBrandSettings($('#settings-form'));
   bindServiceSettings($('#settings-form'));
+  bindSettingsQuickNav($('#settings-form'));
   const setupTarget = {'create-model':'#key-model_key', 'create-speech':'#voice-provider', 'create-video':'#key-ak'}[location.hash.split('/')[1]];
   if (setupTarget) {
     const form = $('#settings-form');
