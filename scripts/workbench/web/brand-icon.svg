@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 208 128" fill="none">
+  <defs>
+    <linearGradient id="up-leaf" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c3dfa0"/>
+      <stop offset="55%" stop-color="#dceabc"/>
+      <stop offset="100%" stop-color="#edf6d9"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#up-leaf)" d="M32 5 L7.5 79 C1.5 97 8 121 45 121 C69 121 82 110 88 90 L116 5 L87 5 L59 87 L35 87 L51 37.5 L40 37.5 L45 23 Q60 20 70 5 Z"/>
+  <path fill="url(#up-leaf)" d="M124 5 L85 121 L116 121 L141 46.5 L132 46.5 L158 26 L176 47 L164 47 L153.5 78.5 C183 78.5 202 64 202 40 C202 17 190 5 168 5 Z"/>
+</svg>

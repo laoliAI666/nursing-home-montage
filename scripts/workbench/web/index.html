@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#163d37">
   <meta name="description" content="在本地配置数字人服务、整理实拍素材，在本机工作台制作视频。">
-  <title>叙影 · 视频工作台</title>
+  <title>UP·数智 · 视频工作台</title>
+  <link id="app-favicon" rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/controls.css">
   <link rel="stylesheet" href="/queue.css">
@@ -21,7 +22,7 @@
   <div id="auth-gate" class="auth-gate" hidden></div>
   <div class="app-shell" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#library" aria-label="叙影 首页"><span class="brand-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span>叙影<small>实拍 · 成片</small></span></a>
+      <a class="brand" id="sidebar-brand" href="#library" aria-label="UP·数智 首页"><span class="brand-symbol" id="sidebar-brand-symbol" aria-hidden="true"><img id="sidebar-brand-icon" src="/brand-icon.svg" alt=""></span><span class="brand-text"><span class="brand-name" id="sidebar-brand-name">UP·数智</span><small id="sidebar-brand-desc">实拍 · 成片</small></span></a>
       <a class="new-task-link" href="#create" data-nav="create"><span data-icon="plus"></span>新建制作</a>
       <nav aria-label="主要导航">
         <a href="#library" data-nav="library" aria-label="机构资料库" title="机构资料库"><span data-icon="folder"></span><span>机构资料库</span></a>
@@ -37,7 +38,7 @@
         <div class="local-note"><span class="status-dot"></span><span>在你的电脑上运行</span></div>
         <p>素材、配置与作品<br>都留在本地项目中。</p>
         <button class="sidebar-help" data-action="onboarding"><span data-icon="help"></span>首次使用指南<span data-icon="arrow-up-right"></span></button>
-        <div class="version">养老混剪 <span id="skill-version">…</span></div>
+        <div class="version"><span id="skill-version">…</span></div>
       </div>
     </aside>
     <div class="workspace">

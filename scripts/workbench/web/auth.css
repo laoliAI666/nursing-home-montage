@@ -28,25 +28,28 @@
   color: var(--pine, #163d37);
 }
 .auth-brand-mark {
-  width: 34px;
+  width: 44px;
   height: 34px;
   border-radius: 9px;
   background: var(--pine, #163d37);
   display: inline-flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: center;
-  gap: 3px;
-  padding: 7px 6px;
+  padding: 6px 7px;
+  flex-shrink: 0;
+  overflow: hidden;
 }
-.auth-brand-mark i {
+.auth-brand-mark.is-custom {
+  width: 38px;
+  height: 38px;
+  padding: 4px;
+}
+.auth-brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   display: block;
-  width: 4px;
-  border-radius: 2px;
-  background: var(--leaf, #dceabc);
 }
-.auth-brand-mark i:nth-child(1) { height: 11px; }
-.auth-brand-mark i:nth-child(2) { height: 19px; }
-.auth-brand-mark i:nth-child(3) { height: 15px; }
 .auth-brand strong {
   display: block;
   font-size: 16px;

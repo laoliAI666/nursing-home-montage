@@ -35,6 +35,36 @@ const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] 
 function hydrateIcons(root = document) { root.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
 let state, route = 'create', selectedTask, editPerson, personEditorDialog = null, personEditorOpener = null, worksFilter = 'all', uploadTarget = 'source', scanResult, toastTimer;
 let createDraft = {};
+const DEFAULT_BRAND = { name: 'UP·数智', description: '实拍 · 成片', defaultName: 'UP·数智', defaultDescription: '实拍 · 成片', hasCustomIcon: false, iconUrl: '/brand-icon.svg', faviconUrl: '/favicon.svg' };
+window.workbenchBrand = { ...DEFAULT_BRAND };
+window.applyWorkbenchBrand = function applyWorkbenchBrand(raw) {
+  const b = { ...DEFAULT_BRAND, ...(raw && typeof raw === 'object' ? raw : {}) };
+  b.name = String(b.name || '').trim() || DEFAULT_BRAND.name;
+  b.description = raw && typeof raw === 'object' && 'description' in raw && raw.description !== null && raw.description !== undefined
+    ? String(raw.description).trim()
+    : DEFAULT_BRAND.description;
+  b.iconUrl = b.iconUrl || DEFAULT_BRAND.iconUrl;
+  b.faviconUrl = b.faviconUrl || DEFAULT_BRAND.faviconUrl;
+  window.workbenchBrand = b;
+  document.title = `${b.name} · 视频工作台`;
+  const fav = $('#app-favicon');
+  if (fav) {
+    fav.href = b.faviconUrl;
+    if (b.hasCustomIcon) fav.removeAttribute('type');
+    else fav.setAttribute('type', 'image/svg+xml');
+  }
+  const link = $('#sidebar-brand');
+  if (link) link.setAttribute('aria-label', `${b.name} 首页`);
+  const sym = $('#sidebar-brand-symbol');
+  if (sym) sym.classList.toggle('is-custom', Boolean(b.hasCustomIcon));
+  const img = $('#sidebar-brand-icon');
+  if (img && img.getAttribute('src') !== b.iconUrl) img.setAttribute('src', b.iconUrl);
+  const nameEl = $('#sidebar-brand-name');
+  if (nameEl) nameEl.textContent = b.name;
+  const descEl = $('#sidebar-brand-desc');
+  if (descEl) descEl.textContent = b.description;
+  return b;
+};
 const main = $('#main');
 const labels = {create:'制作工作台', works:'我的作品', people:'我的数字人', settings:'服务设置', onboarding:'首次使用指南', task:'制作详情', preview:'成品预览'};
 const statusLabels = {draft:'待开始', queued:'等待接手', running:'制作中', needs_input:'执行中断', failed:'执行中断', interrupted:'可继续', cancelled:'已停止', timed_out:'制作超时', stopping:'正在停止', completed:'已完成'};
@@ -77,6 +107,7 @@ async function exitWorkbench() {
 function setRoute(next) { location.hash = next; }
 function updateChrome() {
   const c = state.config;
+  if (c.brand) window.applyWorkbenchBrand(c.brand);
   $('#skill-version').textContent = 'v' + c.version;
   const archives = state.archives || [];
   const products = state.tasks.filter(t=>!archives.some(a=>a.id===t.id))
@@ -530,9 +561,106 @@ function bindServiceSettings(form) {
     }).finally(()=>{if(kind==='speech'&&form.isConnected)readyForTest();});
   }));
 }
+function brandSettingsPanel(c) {
+  const b = window.applyWorkbenchBrand(c?.brand || window.workbenchBrand);
+  return `<section class="panel" id="brand-settings-panel"><div class="settings-section-heading"><span>${icon('image')}</span><div><h2>工作台外观</h2><p>自定义工作台名称、描述与图标，保存后同步更新侧边栏、登录页与浏览器标签页。</p></div></div>
+    <div class="brand-settings-top">
+      <div class="brand-preview-card" aria-label="工作台品牌预览">
+        <span class="brand-preview-symbol${b.hasCustomIcon ? ' is-custom' : ''}" id="brand-preview-symbol" aria-hidden="true"><img id="brand-preview-icon" src="${E(b.iconUrl)}" alt=""></span>
+        <div class="brand-preview-text"><strong id="brand-preview-name">${E(b.name)}</strong><small id="brand-preview-desc">${E(b.description)}</small></div>
+      </div>
+      <div class="brand-icon-controls">
+        <div class="brand-icon-actions">
+          <button type="button" class="secondary" data-brand-icon-action="upload">${icon('image')} 更换图标</button>
+          <button type="button" class="text-button" data-brand-icon-action="reset"${b.hasCustomIcon ? '' : ' hidden'}>恢复默认图标</button>
+        </div>
+        <input type="file" id="brand-icon-upload" accept=".png,.jpg,.jpeg,.webp,.svg,.ico,image/png,image/jpeg,image/webp,image/svg+xml,image/x-icon" hidden>
+        <p class="form-help">支持 PNG、SVG、JPG、WebP、ICO（≤ 2 MB），建议透明底图标；上传后立即生效。</p>
+        <p class="inline-error error-slot" id="brand-icon-error" role="alert"></p>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label class="field-label" for="workbench-name">工作台名称</label><input class="input" id="workbench-name" name="workbenchName" maxlength="24" value="${E(b.name)}" placeholder="${E(b.defaultName || 'UP·数智')}"></div>
+      <div class="form-group"><label class="field-label" for="workbench-description">工作台描述 <span class="optional">显示在名称下方，可留空</span></label><input class="input" id="workbench-description" name="workbenchDescription" maxlength="30" value="${E(b.description)}" placeholder="${E(b.defaultDescription || '实拍 · 成片')}"></div>
+    </div>
+  </section>`;
+}
+function bindBrandSettings(form) {
+  if (!form) return;
+  const nameInput = form.querySelector('#workbench-name');
+  const descInput = form.querySelector('#workbench-description');
+  const previewName = form.querySelector('#brand-preview-name');
+  const previewDesc = form.querySelector('#brand-preview-desc');
+  const syncPreview = () => {
+    if (previewName) previewName.textContent = (nameInput?.value || '').trim() || DEFAULT_BRAND.name;
+    if (previewDesc) previewDesc.textContent = (descInput?.value || '').trim();
+  };
+  nameInput?.addEventListener('input', syncPreview);
+  descInput?.addEventListener('input', syncPreview);
+  const uploadBtn = form.querySelector('[data-brand-icon-action="upload"]');
+  const resetBtn = form.querySelector('[data-brand-icon-action="reset"]');
+  const fileInput = form.querySelector('#brand-icon-upload');
+  const errEl = form.querySelector('#brand-icon-error');
+  const syncBrandIconUI = brand => {
+    const sym = form.querySelector('#brand-preview-symbol');
+    const img = form.querySelector('#brand-preview-icon');
+    if (sym) sym.classList.toggle('is-custom', Boolean(brand.hasCustomIcon));
+    if (img) img.setAttribute('src', brand.iconUrl);
+    if (resetBtn) resetBtn.hidden = !brand.hasCustomIcon;
+  };
+  uploadBtn?.addEventListener('click', () => fileInput?.click());
+  fileInput?.addEventListener('change', async e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (errEl) errEl.textContent = '';
+    if (!file.size || file.size > 2 * 1024 * 1024) {
+      if (errEl) errEl.textContent = '图标文件应大于 0 且不超过 2 MB。';
+      e.target.value = '';
+      return;
+    }
+    await busy(uploadBtn, async () => {
+      try {
+        const res = await fetch('/api/config/brand-icon?name=' + encodeURIComponent(file.name), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file,
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || '图标上传失败');
+        if (out.brand) {
+          const applied = window.applyWorkbenchBrand(out.brand);
+          if (state?.config) state.config.brand = applied;
+          syncBrandIconUI(applied);
+        }
+        notify('工作台图标已更新');
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || '图标上传失败';
+      } finally {
+        e.target.value = '';
+      }
+    });
+  });
+  resetBtn?.addEventListener('click', async () => {
+    if (errEl) errEl.textContent = '';
+    await busy(resetBtn, async () => {
+      try {
+        const out = await api('/api/config/brand-icon/reset', {});
+        if (out.brand) {
+          const applied = window.applyWorkbenchBrand(out.brand);
+          if (state?.config) state.config.brand = applied;
+          syncBrandIconUI(applied);
+        }
+        notify('已恢复默认图标');
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || '恢复默认图标失败';
+      }
+    });
+  });
+}
 function renderSettings() {
   const c = state.config;
   main.innerHTML = `${heading('先准备好，以后就简单了。','服务与数字人只需配置一次。设置保存在你的本地项目。')}<div class="settings-layout"><form class="settings-stack" id="settings-form">
+    ${brandSettingsPanel(c)}
     ${productionServiceSettings(c)}
     <section class="panel"><div class="settings-section-heading"><span>${icon('folder')}</span><div><h2>工作区</h2><p>新批次的工程和成品都保存在这里。已有任务继续使用自己的目录。</p></div></div>
       <div class="form-group"><label class="field-label" for="workspace-directory">工作区目录</label>
@@ -541,6 +669,7 @@ function renderSettings() {
     </section>
     ${c.agent.mode === 'desktop' ? `<section class="panel"><div class="settings-section-heading"><span>${icon('clapper')}</span><div><h2>用 Codex 接手制作</h2></div></div><div id="agent-config-status">${agentStatusBlock()}</div></section>` : ''}
     <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader)}" placeholder="例如：重庆养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions"><button class="primary" type="submit">${icon('save')} 保存本地设置</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><span id="settings-error" class="inline-error error-slot" role="alert"></span></div></form><aside class="settings-guide"><h3>第一次使用，跟着做就好。</h3><ol><li><strong>配置制作服务</strong>在本页配置模型、语音和数字人服务。</li><li><strong>添加你自己的数字人</strong>准备一张正面照片。绑定已有音色，或先用录音单独复刻。</li><li><strong>选择机构素材，开始制作</strong>放入实拍视频和真实介绍，写下这条视频的想法。</li></ol><p>留空的 Key 会保留原配置。保存后输入框自动清空，页面只显示是否已配置。</p><div class="path-note">当前项目<br>${E(c.project)}<p style="margin-top:10px">配置位于项目的 .montage 目录，更新 skill 后仍会保留。</p></div><section class="panel"><h3>本地工作台</h3><p class="form-help">空闲时可退出并停止本地服务。</p><button type="button" class="secondary" data-action="exit-workbench">退出工作台</button></section></aside></div>`;
+  bindBrandSettings($('#settings-form'));
   bindServiceSettings($('#settings-form'));
   const setupTarget = {'create-model':'#key-model_key', 'create-speech':'#voice-provider', 'create-video':'#key-ak'}[location.hash.split('/')[1]];
   if (setupTarget) {
@@ -554,7 +683,7 @@ function renderSettings() {
     e.preventDefault(); const next = e.submitter?.dataset.next; const form = e.target, data = Object.fromEntries(new FormData(form)); $('#settings-error').textContent = '';
     if (form.elements.tmpfile_risk_confirmed) data.tmpfile_risk_confirmed = form.elements.tmpfile_risk_confirmed.checked;
     await busy(form.querySelector('[type=submit]'), async () => {
-      try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify('设置已保存到本地项目'); }
+      try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, brand:{name:data.workbenchName, description:data.workbenchDescription}, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify('设置已保存到本地项目'); }
       catch (err) { $('#settings-error').textContent = err.message; }
     });
   });

@@ -68,6 +68,7 @@ api = async function configAwareApi(path, data, options = {}) {
 window.refreshCurrentUser = async function refreshCurrentUser() {
   try {
     const res = await apiBeforeAuth('/api/auth/me');
+    if (res?.brand) window.applyWorkbenchBrand?.(res.brand);
     if (res?.user) {
       window.currentUser = res.user;
       if (res.authSettings) window.authSettings = { ...window.authSettings, ...res.authSettings };
@@ -92,14 +93,17 @@ function showAuthGate(mode, message = '') {
   const modeLabel = isServer ? '云端协作工作台' : '本地视频工作台';
   const ttlDays = window.authSettings?.sessionTtlDays ?? 7;
   const allowAuto = window.authSettings?.allowAutoLogin !== false;
+  const brand = window.workbenchBrand || { name: 'UP·数智', iconUrl: '/brand-icon.svg', hasCustomIcon: false };
+  const authBrandHeader = subtitle => `
+        <div class="auth-brand">
+          <span class="auth-brand-mark${brand.hasCustomIcon ? ' is-custom' : ''}" aria-hidden="true"><img src="${E(brand.iconUrl)}" alt=""></span>
+          <div><strong>${E(brand.name)} · 视频工作台</strong><small>${E(subtitle)}</small></div>
+        </div>`;
 
   if (mode === 'setup') {
     gate.innerHTML = `
       <div class="auth-card auth-card-wide">
-        <div class="auth-brand">
-          <span class="auth-brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <div><strong>叙影 · 视频工作台</strong><small>${E(modeLabel)} · 首次启用初始化</small></div>
-        </div>
+        ${authBrandHeader(`${modeLabel} · 首次启用初始化`)}
         <span class="auth-mode-pill">初始化超级管理员</span>
         <h1>设置你的超级管理员账号</h1>
         <p class="auth-subtitle">超级管理员拥有工作台全部权限，可管理团队账号、按页面粒度配置管理员和运营权限。完成后即可进入工作台。</p>
@@ -174,10 +178,7 @@ function showAuthGate(mode, message = '') {
     const u = window.currentUser;
     gate.innerHTML = `
       <div class="auth-card">
-        <div class="auth-brand">
-          <span class="auth-brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <div><strong>叙影 · 视频工作台</strong><small>账号安全验证</small></div>
-        </div>
+        ${authBrandHeader('账号安全验证')}
         <h1>首次登录，请先修改密码</h1>
         <p class="auth-subtitle">当前账号：<strong>${E(u?.displayName || '')}（@${E(u?.username || '')}）</strong>。为保障账号安全，请设置你的专属新密码后继续使用。</p>
         <form id="auth-force-pwd-form" class="auth-form">
@@ -232,10 +233,7 @@ function showAuthGate(mode, message = '') {
   // Default: Login mode
   gate.innerHTML = `
     <div class="auth-card">
-      <div class="auth-brand">
-        <span class="auth-brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <div><strong>叙影 · 视频工作台</strong><small>${E(modeLabel)}</small></div>
-      </div>
+      ${authBrandHeader(modeLabel)}
       <h1>登录工作台</h1>
       <p class="auth-subtitle">请输入团队分配的账号和密码继续工作。</p>
       <form id="auth-login-form" class="auth-form">
@@ -611,7 +609,7 @@ function applyPagePermissions() {
         window.mountAuthSettingsPanel?.(form);
       } else {
         form.querySelectorAll('input, select, textarea').forEach(el => { el.disabled = true; });
-        form.querySelectorAll('.sticky-actions, [data-test-service], [data-action="reveal"], [data-action="check-agent"]').forEach(el => { el.hidden = true; });
+        form.querySelectorAll('.sticky-actions, [data-test-service], [data-action="reveal"], [data-action="check-agent"], [data-brand-icon-action]').forEach(el => { el.hidden = true; });
         if (!form.querySelector('.readonly-settings-banner')) {
           form.insertAdjacentHTML('afterbegin', '<p class="inline-note readonly-settings-banner" style="margin-bottom:16px">当前账号仅可查看工作台配置状态（已脱敏），修改全局服务设置需超级管理员权限。</p>');
         }
@@ -745,6 +743,7 @@ async function bootAuth() {
   hydrateIcons();
   try {
     const status = await apiBeforeAuth('/api/auth/status');
+    if (status.brand) window.applyWorkbenchBrand?.(status.brand);
     window.deployMode = status.deployMode || 'local';
     window.bootstrapTokenRequired = Boolean(status.bootstrapTokenRequired);
     if (status.authSettings) window.authSettings = { ...window.authSettings, ...status.authSettings };

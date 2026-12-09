@@ -11,6 +11,9 @@ import json
 import mimetypes
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("font/otf", ".otf")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("image/x-icon", ".ico")
 import os
 from pathlib import Path
 import re
@@ -32,6 +35,39 @@ if os.environ.get('MONTAGE_WORKBENCH_HOST') == 'workbuddy':
     install()
 PHASES = ["素材整理", "文案与分镜", "配音与数字人", "画面与封面", "渲染与检查", "打包交付"]
 MEDIA = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".txt", ".md", ".docx", ".pdf"}
+DEFAULT_WORKBENCH_NAME = "UP·数智"
+DEFAULT_WORKBENCH_DESCRIPTION = "实拍 · 成片"
+BRAND_ICON_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico"}
+MAX_BRAND_ICON_BYTES = 2 * 1024 * 1024
+_SVG_DANGEROUS_RE = re.compile(r"<\s*(?:script|foreignObject|iframe|object|embed)\b|\bon[a-z]+\s*=|javascript\s*:", re.IGNORECASE)
+
+
+def _validate_brand_icon(name: str, raw: bytes) -> str:
+    if not name or Path(name).name != name or "\\" in name or "\x00" in name:
+        raise ValueError("图标文件名无效。")
+    ext = Path(name).suffix.lower()
+    if ext not in BRAND_ICON_EXTS:
+        raise ValueError("仅支持 PNG、SVG、JPG、WebP 或 ICO 格式的图标文件。")
+    if not 0 < len(raw) <= MAX_BRAND_ICON_BYTES:
+        raise ValueError("图标文件应大于 0 且不超过 2 MB。")
+    if ext == ".png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("PNG 图标文件内容无效。")
+    if ext in (".jpg", ".jpeg") and not raw.startswith(b"\xff\xd8\xff"):
+        raise ValueError("JPG 图标文件内容无效。")
+    if ext == ".webp" and not (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"):
+        raise ValueError("WebP 图标文件内容无效。")
+    if ext == ".ico" and not (len(raw) >= 4 and raw[:4] == b"\x00\x00\x01\x00"):
+        raise ValueError("ICO 图标文件内容无效。")
+    if ext == ".svg":
+        try:
+            text = raw.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError("SVG 图标必须是 UTF-8 编码文本。") from exc
+        if "<svg" not in text[:2048].lower() or not text.lower().endswith("</svg>"):
+            raise ValueError("SVG 图标内容格式无效。")
+        if _SVG_DANGEROUS_RE.search(text):
+            raise ValueError("SVG 图标包含不允许的脚本或外部嵌入标签，请清理后重新上传。")
+    return ext
 
 
 _BAK_PROTECTED_NAMES = frozenset({"queue.json", "project.json"})
@@ -553,6 +589,7 @@ class App:
             "globalBannedWords": ts_state["globalBannedWords"] if can_settings else {"enabled": ts_state["globalBannedWords"]["enabled"], "action": ts_state["globalBannedWords"]["action"], "count": len(ts_state["globalBannedWords"]["words"])},
             "bannedWordPacks": ts_state["bannedWordPacks"] if can_settings else [],
             "publish": pub_settings,
+            "brand": self.brand_state(cfg),
             "agent": self.agent_state(),
             "model": model_pub,
             "authSettings": self.auth.get_settings() if can_settings else {"allowAutoLogin": self.auth.get_settings().get("allowAutoLogin", True), "sessionTtlDays": self.auth.get_settings().get("sessionTtlDays", 7)},
@@ -734,6 +771,98 @@ class App:
                 'connectionRequest':read(self.data/'connection-request.json',{}).get('status'),
                 'instruction':f"请连接本地视频工作台。读取 {HERE/'AGENT.md'}，项目路径为 {self.project}。使用原生文件通道接单并保持协调；命令通道失联时按文档恢复，不重复付费生成。"}
 
+    def brand_state(self, cfg=None):
+        if cfg is None:
+            try:
+                cfg = self.pc.load()
+            except Exception:
+                cfg = {}
+        wb = (cfg.get("settings") or {}).get("workbench") or {}
+        if not isinstance(wb, dict):
+            wb = {}
+        raw_name = str(wb.get("name") or "").strip()[:24]
+        name = raw_name or DEFAULT_WORKBENCH_NAME
+        if "description" in wb and wb.get("description") is not None:
+            description = str(wb.get("description")).strip()[:30]
+        else:
+            description = DEFAULT_WORKBENCH_DESCRIPTION
+        icon_path = self.custom_brand_icon_path(cfg)
+        has_custom = icon_path is not None
+        icon_ver = str(wb.get("icon_version") or "").strip()
+        if has_custom and not icon_ver:
+            try:
+                icon_ver = str(int(icon_path.stat().st_mtime))
+            except OSError:
+                icon_ver = "1"
+        icon_url = f"/brand/icon?v={icon_ver}" if has_custom else "/brand-icon.svg"
+        favicon_url = f"/brand/icon?v={icon_ver}" if has_custom else "/favicon.svg"
+        return {
+            "name": name,
+            "description": description,
+            "defaultName": DEFAULT_WORKBENCH_NAME,
+            "defaultDescription": DEFAULT_WORKBENCH_DESCRIPTION,
+            "hasCustomIcon": has_custom,
+            "iconUrl": icon_url,
+            "faviconUrl": favicon_url,
+        }
+
+    def custom_brand_icon_path(self, cfg=None) -> Path | None:
+        if cfg is None:
+            try:
+                cfg = self.pc.load()
+            except Exception:
+                return None
+        wb = (cfg.get("settings") or {}).get("workbench") or {}
+        rel = str(wb.get("icon") or "").strip() if isinstance(wb, dict) else ""
+        if not rel:
+            return None
+        brand_dir = (self.pc.directory() / "branding").resolve()
+        try:
+            candidate = (self.pc.directory() / rel).resolve()
+        except OSError:
+            return None
+        if candidate.parent != brand_dir or candidate.suffix.lower() not in BRAND_ICON_EXTS:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def save_brand_icon(self, name: str, raw: bytes) -> dict:
+        ext = _validate_brand_icon(name, raw)
+        with self.transaction():
+            brand_dir = self.pc.directory() / "branding"
+            brand_dir.mkdir(parents=True, exist_ok=True)
+            target = brand_dir / f"workbench-icon{ext}"
+            tmp = brand_dir / f".workbench-icon-{uuid.uuid4().hex}.tmp"
+            try:
+                tmp.write_bytes(raw)
+                tmp.replace(target)
+            finally:
+                tmp.unlink(missing_ok=True)
+            for old in brand_dir.glob("workbench-icon.*"):
+                if old.resolve() != target.resolve():
+                    old.unlink(missing_ok=True)
+            ver = hashlib.sha256(raw).hexdigest()[:12]
+            cfg = self.pc.load()
+            wb = dict((cfg.get("settings") or {}).get("workbench") or {})
+            wb["icon"] = f"branding/{target.name}"
+            wb["icon_version"] = ver
+            cfg.setdefault("settings", {})["workbench"] = wb
+            self.pc.write(self.pc.directory() / "project.json", cfg)
+            return self.brand_state(cfg)
+
+    def reset_brand_icon(self) -> dict:
+        with self.transaction():
+            brand_dir = self.pc.directory() / "branding"
+            if brand_dir.is_dir():
+                for old in brand_dir.glob("workbench-icon.*"):
+                    old.unlink(missing_ok=True)
+            cfg = self.pc.load()
+            wb = dict((cfg.get("settings") or {}).get("workbench") or {})
+            wb.pop("icon", None)
+            wb.pop("icon_version", None)
+            cfg.setdefault("settings", {})["workbench"] = wb
+            self.pc.write(self.pc.directory() / "project.json", cfg)
+            return self.brand_state(cfg)
+
     def save_config(self, values, *, actor=None, ip=""):
         with self.transaction():
             if 'workspace' in values and self.deploy_mode == 'local':
@@ -821,6 +950,16 @@ class App:
                 patch["settings"]["music"] = {"enabled": bool(preferences["music"])}
             if "coverHeader" in preferences:
                 patch["settings"]["cover"] = {"header_text": str(preferences["coverHeader"]).strip()[:40]}
+            brand = values.get("brand")
+            if isinstance(brand, dict):
+                wb_patch = {}
+                if "name" in brand:
+                    wb_name = str(brand.get("name") or "").strip()[:24]
+                    wb_patch["name"] = wb_name or DEFAULT_WORKBENCH_NAME
+                if "description" in brand:
+                    wb_patch["description"] = str(brand.get("description") or "").strip()[:30]
+                if wb_patch:
+                    patch["settings"]["workbench"] = wb_patch
             self.pc.save_patch(patch)
             if "workspace" in values and self.deploy_mode == 'local':
                 self.save_workspace(values["workspace"])
@@ -1666,9 +1805,12 @@ class Handler(BaseHTTPRequestHandler):
                 "/queue.css": "queue.css", "/acceptance.js": "acceptance.js", "/acceptance.css": "acceptance.css",
                 "/auth.js": "auth.js", "/auth.css": "auth.css", "/admin.js": "admin.js",
                 "/updater.js": "updater.js", "/updater.css": "updater.css",
+                "/brand-icon.svg": "brand-icon.svg", "/favicon.svg": "favicon.svg",
             }.get(url.path)
             if filename:
                 return self.file(HERE / "web" / filename)
+            if url.path == "/brand/icon":
+                return self.brand_icon_file()
 
             # 1.5 Unauthenticated minimal liveness probe (no version or sensitive metadata)
             if url.path == "/healthz":
@@ -1691,6 +1833,7 @@ class Handler(BaseHTTPRequestHandler):
                         "shortSessionHours": int(settings.get("shortSessionHours", 12)),
                         "reauthWindowSeconds": reauth_win,
                     },
+                    "brand": self.app.brand_state(),
                     "user": actor.public_user(reauth_win) if actor else None,
                 })
 
@@ -1723,6 +1866,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {
                     "user": actor.public_user(int(settings.get("reauthWindowSeconds", 300))),
                     "deployMode": self.app.deploy_mode,
+                    "brand": self.app.brand_state(),
                     "authSettings": settings if actor.can("settings.read") else {
                         "allowAutoLogin": settings["allowAutoLogin"],
                         "sessionTtlDays": settings["sessionTtlDays"],
@@ -1952,6 +2096,11 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.upload_music(parse_qs(url.query))
                 self.app.auth.log_audit(actor, action="music.upload", resource_type="music", summary=f"上传背景音乐「{parse_qs(url.query).get('name', [''])[0]}」", ip=ip)
                 return res
+            if url.path == "/api/config/brand-icon":
+                self.require_perm(actor, "settings.update")
+                res = self.upload_brand_icon(parse_qs(url.query), actor=actor)
+                self.app.auth.log_audit(actor, action="settings.brand_icon_update", resource_type="settings", summary=f"更换工作台自定义图标「{parse_qs(url.query).get('name', [''])[0]}」", ip=ip)
+                return res
             if url.path == '/api/people' and self.headers.get('Content-Type', '').split(';')[0] == 'multipart/form-data':
                 self.require_perm(actor, "people.create")
                 return self.upload_person(actor, ip=ip)
@@ -2172,6 +2321,11 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.app.save_config(v, actor=actor, ip=ip)
                 self.app.auth.log_audit(actor, action="settings.update", resource_type="settings", summary="更新工作台全局服务与制作配置", ip=ip)
                 return self.reply(200, res)
+            if url.path == "/api/config/brand-icon/reset":
+                self.require_perm(actor, "settings.update")
+                brand = self.app.reset_brand_icon()
+                self.app.auth.log_audit(actor, action="settings.brand_icon_reset", resource_type="settings", summary="恢复工作台默认图标", ip=ip)
+                return self.reply(200, {"brand": brand, "config": self.app.config(actor=actor)})
             if url.path == "/api/publish/settings":
                 self.require_perm(actor, "settings.update")
                 saved = self.app.publish.save_settings(v)
@@ -2452,6 +2606,36 @@ class Handler(BaseHTTPRequestHandler):
         if len(data) != length:
             raise ValueError('录音上传中断，请重试。')
         return self.reply(201, self.app.voice_training.attach(ident, q.get('name', [''])[0], data, q.get('provider', [None])[0]))
+
+    def upload_brand_icon(self, q, actor=None):
+        name = q.get("name", [""])[0]
+        length = int(self.headers.get("Content-Length", 0))
+        if not 0 < length <= MAX_BRAND_ICON_BYTES:
+            raise ValueError("图标文件应大于 0 且不超过 2 MB。")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("图标上传中断，请重新选择文件。")
+        brand = self.app.save_brand_icon(name, raw)
+        return self.reply(200, {"brand": brand, "config": self.app.config(actor=actor)})
+
+    def brand_icon_file(self):
+        custom = self.app.custom_brand_icon_path()
+        path = custom if custom is not None else (HERE / "web" / "brand-icon.svg")
+        if not path.is_file():
+            raise ValueError("工作台图标不存在")
+        data = path.read_bytes()
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        extra = [("Cache-Control", "no-cache")]
+        if ctype == "image/svg+xml":
+            extra.append(("Content-Security-Policy", "sandbox"))
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, val in extra:
+            self.send_header(k, val)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def upload_music(self,q):
         from music_library import AUDIO, MAX_BYTES

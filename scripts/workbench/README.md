@@ -1,4 +1,4 @@
-# 叙影 · 内置本地工作台
+# UP·数智 · 内置本地工作台
 
 此目录是 nursing-home-montage 的运行组件，随 skill 安装。使用方式统一见 [工作台入口](../../references/workbench.md)，协调协议见 [AGENT.md](AGENT.md)。
 
