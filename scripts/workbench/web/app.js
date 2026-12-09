@@ -666,7 +666,7 @@ function shortTocLabel(raw) {
   if (t.startsWith('数字人视频')) return '数字人视频';
   if (t.startsWith('多平台分发')) return '多平台分发';
   if (t.startsWith('全站违禁词')) return '全站违禁词';
-  if (t.includes('登录') && t.includes('安全')) return '登录与安全';
+  if (t.includes('登录') && (t.includes('安全') || t.includes('会话'))) return '登录与会话';
   if (t.includes('在线升级') || t.includes('版本与更新') || t.includes('工作台更新')) return '版本与升级';
   if (t === '用 Codex 接手制作') return 'Codex 接手';
   if (t === '你的制作偏好') return '制作偏好';
@@ -762,7 +762,6 @@ function bindSettingsQuickNav(form) {
     settingsNavCleanup = null;
   }
   const tocList = $('#settings-toc-list');
-  const mobileToc = $('#settings-mobile-toc');
   const filterInput = $('#settings-toc-filter');
   const dirtyHint = $('#settings-dirty-hint');
   const backTopBtn = $('#settings-back-top');
@@ -774,12 +773,21 @@ function bindSettingsQuickNav(form) {
   let rafScroll = 0;
   let flashTimer = 0;
 
+  const isFormScrollable = () => form.scrollHeight - form.clientHeight > 16 && getComputedStyle(form).overflowY !== 'visible';
+
   const jumpTo = targetId => {
     const item = items.find(x => x.id === targetId);
     if (!item?.el) return;
     activeId = item.id;
     syncActiveUI();
-    item.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (isFormScrollable()) {
+      const formRect = form.getBoundingClientRect();
+      const targetRect = item.el.getBoundingClientRect();
+      const top = form.scrollTop + (targetRect.top - formRect.top) - 18;
+      form.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    } else {
+      item.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
     document.querySelectorAll('.settings-jump-flash').forEach(el => el.classList.remove('settings-jump-flash'));
     void item.el.offsetWidth;
     item.el.classList.add('settings-jump-flash');
@@ -791,13 +799,14 @@ function bindSettingsQuickNav(form) {
     tocList.querySelectorAll('[data-toc-id]').forEach(btn => {
       const isAct = btn.dataset.tocId === activeId;
       btn.classList.toggle('active', isAct);
-      if (isAct) btn.setAttribute('aria-current', 'location');
-      else btn.removeAttribute('aria-current');
-    });
-    mobileToc?.querySelectorAll('[data-toc-id]').forEach(btn => {
-      const isAct = btn.dataset.tocId === activeId;
-      btn.classList.toggle('active', isAct);
-      if (isAct) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (isAct) {
+        btn.setAttribute('aria-current', 'location');
+        if (tocList.scrollWidth > tocList.clientWidth + 4) {
+          btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     });
   };
 
@@ -825,13 +834,6 @@ function bindSettingsQuickNav(form) {
           ${x.status ? `<span class="toc-dot ${x.status.cls}" title="${E(x.status.tip)}" aria-label="${E(x.status.tip)}"></span>` : ''}
         </button>`).join('');
     }
-    if (mobileToc) {
-      const topOnly = items.filter(x => !x.sub);
-      mobileToc.innerHTML = topOnly.map(x => `
-        <button type="button" class="settings-mobile-pill${x.id === activeId ? ' active' : ''}" data-toc-id="${E(x.id)}">
-          ${E(x.label)}${x.status?.cls === 'warn' ? '<span class="toc-dot warn" aria-hidden="true"></span>' : ''}
-        </button>`).join('');
-    }
     syncActiveUI();
   };
 
@@ -840,17 +842,19 @@ function bindSettingsQuickNav(form) {
       if (typeof settingsNavCleanup === 'function') { settingsNavCleanup(); settingsNavCleanup = null; }
       return;
     }
-    if (backTopBtn) backTopBtn.hidden = window.scrollY < 360;
+    const internal = isFormScrollable();
+    if (backTopBtn) backTopBtn.hidden = internal ? form.scrollTop < 320 : window.scrollY < 320;
     if (!items.length) return;
-    const threshold = 130;
+    const threshold = internal ? form.getBoundingClientRect().top + 84 : 130;
     let current = items[0].id;
     for (const item of items) {
       const rect = item.el.getBoundingClientRect();
       if (rect.top <= threshold) current = item.id;
       else break;
     }
-    // If scrolled right to bottom, highlight the last visible item
-    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24) {
+    if (internal) {
+      if (form.scrollTop + form.clientHeight >= form.scrollHeight - 24) current = items[items.length - 1].id;
+    } else if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24) {
       current = items[items.length - 1].id;
     }
     if (current !== activeId) {
@@ -876,10 +880,6 @@ function bindSettingsQuickNav(form) {
     const btn = e.target.closest('[data-toc-id]');
     if (btn) jumpTo(btn.dataset.tocId);
   });
-  mobileToc?.addEventListener('click', e => {
-    const btn = e.target.closest('[data-toc-id]');
-    if (btn) jumpTo(btn.dataset.tocId);
-  });
   filterInput?.addEventListener('input', () => renderToc());
   filterInput?.addEventListener('keydown', e => {
     if (e.key === 'Enter') {
@@ -891,7 +891,10 @@ function bindSettingsQuickNav(form) {
       renderToc();
     }
   });
-  backTopBtn?.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
+  backTopBtn?.addEventListener('click', () => {
+    if (isFormScrollable()) form.scrollTo({ top: 0, behavior: 'smooth' });
+    else window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
 
   const markDirty = e => {
     const t = e.target;
@@ -905,6 +908,7 @@ function bindSettingsQuickNav(form) {
     cancelAnimationFrame(rafScroll);
     rafScroll = requestAnimationFrame(updateScrollSpy);
   };
+  form.addEventListener('scroll', onScroll, { passive: true });
   window.addEventListener('scroll', onScroll, { passive: true });
 
   const observer = new MutationObserver(scheduleRebuild);
@@ -913,6 +917,7 @@ function bindSettingsQuickNav(form) {
 
   settingsNavCleanup = () => {
     observer.disconnect();
+    form.removeEventListener('scroll', onScroll);
     window.removeEventListener('scroll', onScroll);
     cancelAnimationFrame(rafRebuild);
     cancelAnimationFrame(rafScroll);
@@ -921,7 +926,7 @@ function bindSettingsQuickNav(form) {
 }
 function renderSettings() {
   const c = state.config;
-  main.innerHTML = `${heading('先准备好，以后就简单了。','服务与数字人只需配置一次。设置保存在你的本地项目。')}<nav class="settings-mobile-toc" id="settings-mobile-toc" aria-label="设置页快速跳转"></nav><div class="settings-layout"><form class="settings-stack" id="settings-form">
+  main.innerHTML = `${heading('先准备好，以后就简单了。','服务与数字人只需配置一次。设置保存在你的本地项目。')}<div class="settings-shell"><aside class="settings-shell-nav" aria-label="设置模块导航"><div class="settings-nav-top"><label class="settings-toc-search">${icon('search')}<input type="search" id="settings-toc-filter" placeholder="搜索设置项…" aria-label="快速筛选设置项" autocomplete="off"></label><div class="settings-toc-legend"><span><i class="toc-dot ok"></i>已配</span><span><i class="toc-dot warn"></i>待配</span></div></div><nav class="settings-toc-list" id="settings-toc-list" aria-label="设置目录"></nav><div class="settings-nav-foot"><details class="settings-guide-collapse"><summary>使用指南</summary><ol><li><strong>配置制作服务</strong>在本页配置模型、语音和数字人服务。</li><li><strong>添加数字人</strong>准备正面照片并绑定或复刻音色。</li><li><strong>选择素材开始制作</strong>导入实拍与资料即可提交队列。</li></ol><p>留空的 Key 会保留原配置，保存后自动清空输入框。</p></details>${c.project ? `<details class="settings-guide-collapse"><summary>项目路径</summary><p class="settings-nav-path">${E(c.project)}</p><p>配置位于 .montage 目录，更新后仍会保留。</p></details>` : ''}<button type="button" class="secondary settings-nav-exit" data-action="exit-workbench">退出工作台</button></div></aside><form class="settings-shell-form" id="settings-form">
     ${brandSettingsPanel(c)}
     ${productionServiceSettings(c)}
     <section class="panel"><div class="settings-section-heading"><span>${icon('folder')}</span><div><h2>工作区</h2><p>新批次的工程和成品都保存在这里。已有任务继续使用自己的目录。</p></div></div>
@@ -930,7 +935,7 @@ function renderSettings() {
       <p class="form-help">留空使用启动目录。成品保存在「批次 / 视频 / 交付产物」。</p></div>
     </section>
     ${c.agent.mode === 'desktop' ? `<section class="panel"><div class="settings-section-heading"><span>${icon('clapper')}</span><div><h2>用 Codex 接手制作</h2></div></div><div id="agent-config-status">${agentStatusBlock()}</div></section>` : ''}
-    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader)}" placeholder="例如：重庆养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions"><button class="primary" type="submit">${icon('save')} 保存本地设置</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span><button type="button" class="text-button settings-back-top" id="settings-back-top" hidden>${icon('arrow-up')} 回到顶部</button></div></form><aside class="settings-guide"><section class="settings-toc-panel" aria-label="设置快速定位"><div class="settings-toc-head"><h3>快速定位</h3><span class="settings-toc-legend"><i class="toc-dot ok"></i>已配 <i class="toc-dot warn"></i>待配</span></div><label class="settings-toc-search">${icon('search')}<input type="search" id="settings-toc-filter" placeholder="搜索：图标、音色、违禁词…" aria-label="快速筛选设置项" autocomplete="off"></label><nav class="settings-toc-list" id="settings-toc-list" aria-label="设置目录"></nav></section><details class="settings-guide-collapse"><summary>第一次使用，跟着做就好</summary><ol><li><strong>配置制作服务</strong>在本页配置模型、语音和数字人服务。</li><li><strong>添加你自己的数字人</strong>准备一张正面照片。绑定已有音色，或先用录音单独复刻。</li><li><strong>选择机构素材，开始制作</strong>放入实拍视频和真实介绍，写下这条视频的想法。</li></ol><p>留空的 Key 会保留原配置。保存后输入框自动清空，页面只显示是否已配置。</p></details>${c.project ? `<div class="path-note">当前项目<br>${E(c.project)}<p style="margin-top:10px">配置位于项目的 .montage 目录，更新 skill 后仍会保留。</p></div>` : ''}<section class="panel settings-exit-panel"><h3>本地工作台</h3><p class="form-help">空闲时可退出并停止本地服务。</p><button type="button" class="secondary" data-action="exit-workbench">退出工作台</button></section></aside></div>`;
+    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader)}" placeholder="例如：重庆养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions settings-shell-foot"><div class="settings-foot-status"><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span></div><div class="settings-foot-actions"><button type="button" class="text-button settings-back-top" id="settings-back-top" hidden>${icon('arrow-up')} 回到顶部</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><button class="primary" type="submit">${icon('save')} 保存本地设置</button></div></div></form></div>`;
   bindBrandSettings($('#settings-form'));
   bindServiceSettings($('#settings-form'));
   bindSettingsQuickNav($('#settings-form'));
@@ -945,7 +950,7 @@ function renderSettings() {
   $('#settings-form').addEventListener('submit', async e => {
     e.preventDefault(); const next = e.submitter?.dataset.next; const form = e.target, data = Object.fromEntries(new FormData(form)); $('#settings-error').textContent = '';
     if (form.elements.tmpfile_risk_confirmed) data.tmpfile_risk_confirmed = form.elements.tmpfile_risk_confirmed.checked;
-    await busy(form.querySelector('[type=submit]'), async () => {
+    await busy(e.submitter || form.querySelector('.sticky-actions .primary[type=submit]'), async () => {
       try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, brand:{name:data.workbenchName, description:data.workbenchDescription}, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify('设置已保存到本地项目'); }
       catch (err) { $('#settings-error').textContent = err.message; }
     });
