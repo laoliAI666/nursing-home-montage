@@ -128,7 +128,11 @@ def cutouts(job):
         hyperframes(job,['remove-background',normalized,'-o',folder/'avatar-matte.mov','--device','auto','--json'])
         from runtime_env import python_command
         run(python_command(SKILL/'scripts/outline_presenter.py','--project',job,'--asset-dir',str(folder.relative_to(job)),'--min-seconds',str(max(.1,a['duration']-1/30)),project_root=project_root()),cwd=job)
-        c={'cacheKey':key,'file':str(target),'sha256':sha(target)};write(folder/'cutout-source.json',c);write(cache,c);shared.store_files('cutout',key,{'video':target},owner=job);results.append(str(target))
+        outline_meta=read(folder/'outline-verification.json') if (folder/'outline-verification.json').is_file() else {}
+        stability=outline_meta.get('stability') or {}
+        if stability and not stability.get('passed',True):
+            raise RuntimeError('数字人抠像稳定性质检未通过：'+(stability.get('failureReason') or '帧间闪烁异常'))
+        c={'cacheKey':key,'file':str(target),'sha256':sha(target),'cropMode':outline_meta.get('cropMode','default'),'stability':stability};write(folder/'cutout-source.json',c);write(cache,c);shared.store_files('cutout',key,{'video':target},owner=job);results.append(str(target))
         # Both can be recreated from the retained, verified provider video.
         # The alpha WebM and its verification record are the actual render input.
         normalized.unlink(missing_ok=True)
@@ -360,6 +364,17 @@ def verify(job):
     report['reviewStatus']={'speechContent':'independent-ASR','listening':'not-recorded','visualLipSync':'not-recorded','providerAudioAlignment':'separate-from-visual-lip-sync'}
     music=read(job/'bgm-timeline.json');report['music']={'enabled':music.get('enabled',False),'audio':music.get('audio'),'sourceFrozen':bool(settings(job).get('music',{}).get('resource'))}
     report['avatarWindows']=[{'id':a['id'],'start':a['start'],'end':a['start']+a['duration']} for a in read(job/'avatars.json')]
+    cutout_stability=[]
+    for a in read(job/'avatars.json'):
+        ov=(job/a['video']).parent/'outline-verification.json'
+        if ov.is_file():
+            ov_data=read(ov)
+            st=ov_data.get('stability') or {}
+            if st and not st.get('passed',True):
+                raise RuntimeError('数字人抠像稳定性质检未通过（'+a['id']+'）：'+(st.get('failureReason') or '帧间闪烁异常'))
+            cutout_stability.append({'id':a['id'],'cropMode':ov_data.get('cropMode','default'),'stability':st})
+    if cutout_stability:
+        report['avatarCutoutStability']=cutout_stability
     if settings(job).get('cover',{}).get('enabled'):
         from cover import require_current
         require_current(job)

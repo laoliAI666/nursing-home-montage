@@ -2,83 +2,605 @@
 # requires-python = ">=3.11,<3.13"
 # dependencies = ["numpy>=1.26,<3", "opencv-python-headless>=4.10,<5", "pillow>=10,<13"]
 # ///
-"""Build a video overlay from the genuine per-frame person matte; no facial synthesis."""
+"""Build a temporally stabilized video overlay from the genuine person matte; no facial synthesis."""
 from pathlib import Path
-import subprocess,json,math,argparse,shutil
+import subprocess, json, math, argparse
 import numpy as np
 import cv2
-from PIL import Image,ImageDraw
+from PIL import Image, ImageDraw
 
-parser=argparse.ArgumentParser()
-parser.add_argument('--project',type=Path,default=Path.cwd())
-parser.add_argument('--asset-dir',default='assets/avatar-opening')
-parser.add_argument('--min-seconds',type=float,default=6)
-opts=parser.parse_args()
-ROOT=opts.project.resolve()
-OUT=ROOT/opts.asset_dir
-src=OUT/'avatar-matte.mov'
-def run(args):return subprocess.run(list(map(str,args)),check=True,capture_output=True,text=True)
-meta=json.loads(run(['ffprobe','-v','error','-show_entries','stream=width,height,r_frame_rate','-of','json',src]).stdout)['streams'][0]
-iw,ih=meta['width'],meta['height']
-# Keep the full head and upper torso; hands and chair remain below this crop.
-W,H=320,440;pad=10;fw,fh=W-2*pad,H-2*pad
-cx,cy,cw=round(iw*.04),round(ih*.02),round(iw*.92)
-if round(cw*fh/fw)+cy>ih:
-    cw=math.floor((ih-cy)*fw/fh);cx=round((iw-cw)/2)
-ch=round(cw*fh/fw)
-assert cy+ch<=ih
-args=['ffmpeg','-v','error','-i',str(src),'-vf',f'fps=30,crop={cw}:{ch}:{cx}:{cy},scale={fw}:{fh}:flags=lanczos','-f','rawvideo','-pix_fmt','rgba','-']
-decoder=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-encoder=subprocess.Popen(['ffmpeg','-y','-v','error','-f','rawvideo','-pix_fmt','rgba','-s',f'{W}x{H}','-r','30','-i','-','-an','-c:v','libvpx-vp9','-pix_fmt','yuva420p','-lossless','1','-auto-alt-ref','0','-metadata:s:v:0','alpha_mode=1',str(OUT/'avatar-outlined.webm')],stdin=subprocess.PIPE,stderr=subprocess.PIPE)
-frames=0;alpha_stats=[]
-try:
-    while True:
-        buf=decoder.stdout.read(fw*fh*4)
-        if not buf:break
-        assert len(buf)==fw*fh*4
-        rgba=np.frombuffer(buf,np.uint8).reshape(fh,fw,4).copy()
-        alpha=rgba[:,:,3]
-        # Suppress low-confidence fringe without touching opaque face pixels.
-        alpha[:]=np.clip((alpha.astype(float)-14)*255/241,0,255).astype(np.uint8)
-        edge=alpha<220
-        purple=edge&(rgba[:,:,2].astype(int)>rgba[:,:,1].astype(int)+14)&(rgba[:,:,0].astype(int)>rgba[:,:,1].astype(int)+6)
-        luminance=(rgba[:,:,:3].astype(float)*[.2126,.7152,.0722]).sum(axis=2)
-        for channel in range(3):rgba[:,:,channel]=np.where(purple,rgba[:,:,channel]*.25+luminance*.75,rgba[:,:,channel]).astype(np.uint8)
-        # Spatial smoothing only: preserve hair detail and avoid isolated flecks.
-        mask=(alpha>80).astype(np.uint8)*255
-        count,labels,stats,_=cv2.connectedComponentsWithStats(mask,8)
-        if count>1:
-            biggest=1+np.argmax(stats[1:,cv2.CC_STAT_AREA]);mask=np.where(labels==biggest,255,0).astype(np.uint8)
-        mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
-        # Offset the contour outwards so dashes sit off the hair and jacket.
-        wide=cv2.dilate(np.pad(mask,((pad,pad),(pad,pad))),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(13,13)))
-        contours,_=cv2.findContours(wide,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)
-        line=Image.new('RGBA',(W,H),(0,0,0,0));draw=ImageDraw.Draw(line)
+OUT_W, OUT_H, PAD = 320, 440, 10
+FG_W, FG_H = OUT_W - 2 * PAD, OUT_H - 2 * PAD
+
+
+def _run(args):
+    return subprocess.run(list(map(str, args)), check=True, capture_output=True, text=True)
+
+
+def default_crop_rect(iw, ih, fw=FG_W, fh=FG_H):
+    """Original bust-shot crop keeping head and upper torso."""
+    cx, cy, cw = round(iw * 0.04), round(ih * 0.02), round(iw * 0.92)
+    if round(cw * fh / fw) + cy > ih:
+        cw = math.floor((ih - cy) * fw / fh)
+        cx = round((iw - cw) / 2)
+    ch = round(cw * fh / fw)
+    cw = max(1, min(iw, cw))
+    ch = max(1, min(ih, ch))
+    cx = max(0, min(iw - cw, cx))
+    cy = max(0, min(ih - ch, cy))
+    return cx, cy, cw, ch
+
+
+def detect_primary_face(rgb_samples, alpha_samples):
+    """Detect the presenter's primary face across sampled frames using OpenCV Haar cascades.
+
+    Returns median (fx, fy, fw, fh) validated against the foreground silhouette, or None.
+    """
+    if not rgb_samples or not hasattr(cv2, 'CascadeClassifier') or not hasattr(cv2, 'data'):
+        return None
+    cascades = []
+    for name in ('haarcascade_frontalface_default.xml', 'haarcascade_frontalface_alt2.xml'):
+        path = str(Path(cv2.data.haarcascades) / name)
+        clf = cv2.CascadeClassifier(path)
+        if not clf.empty():
+            cascades.append(clf)
+    if not cascades:
+        return None
+
+    hits = []
+    for idx, rgb in enumerate(rgb_samples):
+        ih, iw = rgb.shape[:2]
+        alpha = alpha_samples[idx] if idx < len(alpha_samples) else None
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        min_side = max(24, int(round(min(iw, ih) * 0.08)))
+        found = None
+        for clf in cascades:
+            rects = clf.detectMultiScale(
+                gray,
+                scaleFactor=1.08,
+                minNeighbors=4,
+                minSize=(min_side, min_side),
+            )
+            if len(rects) == 0:
+                continue
+            valid = []
+            for fx, fy, fw_f, fh_f in rects:
+                center_y = fy + fh_f * 0.5
+                if center_y > ih * 0.65:
+                    continue
+                if alpha is not None:
+                    patch = alpha[max(0, fy):min(ih, fy + fh_f), max(0, fx):min(iw, fx + fw_f)]
+                    if patch.size == 0 or float((patch > 80).mean()) < 0.45:
+                        continue
+                valid.append((int(fx), int(fy), int(fw_f), int(fh_f)))
+            if valid:
+                found = max(valid, key=lambda r: r[2] * r[3])
+                break
+        if found is not None:
+            hits.append(found)
+
+    if not hits:
+        return None
+    arr = np.asarray(hits, dtype=np.float64)
+    med = np.median(arr, axis=0)
+    return tuple(int(round(v)) for v in med)
+
+
+def compute_smart_crop(iw, ih, rgb_samples, alpha_samples, fw=FG_W, fh=FG_H):
+    """Automatically tighten framing on 3/4-body or full-body shots into clean upper-body composition.
+
+    Normal bust/chest-up portraits (face height >= 21.5% of default crop height) keep the exact
+    default crop so existing baselines and bust presenters remain unchanged.
+    """
+    dcx, dcy, dcw, dch = default_crop_rect(iw, ih, fw, fh)
+    face = detect_primary_face(rgb_samples, alpha_samples)
+    if face is None:
+        return dcx, dcy, dcw, dch, 'default', None
+
+    fx, fy, fw_f, fh_f = face
+    face_ratio = fh_f / max(1.0, float(dch))
+    face_info = {
+        'x': fx,
+        'y': fy,
+        'w': fw_f,
+        'h': fh_f,
+        'heightRatioInDefaultCrop': round(face_ratio, 4),
+    }
+
+    # Bust / chest-up portraits already have ideal framing; preserve exact default crop.
+    if face_ratio >= 0.215:
+        return dcx, dcy, dcw, dch, 'default', face_info
+
+    # 3/4-body or full-body portrait: frame head, shoulders, and torso down to waist.
+    target_ch = int(round(fh_f * 4.5))
+    target_ch = max(int(round(dch * 0.52)), min(dch, target_ch))
+    target_cy = max(0, int(round(fy - 0.65 * fh_f)))
+
+    alpha_med = None
+    if alpha_samples:
+        alpha_med = np.median(np.stack(alpha_samples, axis=0), axis=0)
+        # Ensure tall hair / crown is never clipped above target_cy.
+        hx0 = max(0, fx - fw_f)
+        hx1 = min(iw, fx + 2 * fw_f)
+        hy1 = min(ih, fy + fh_f // 2)
+        if hx1 > hx0 and hy1 > 0:
+            head_rows = np.where((alpha_med[:hy1, hx0:hx1] > 100).sum(axis=1) >= max(4, int(fw_f * 0.15)))[0]
+            if len(head_rows) > 0:
+                head_top_y = int(head_rows[0])
+                target_cy = min(target_cy, max(0, head_top_y - int(round(target_ch * 0.04))))
+
+    target_cw = int(round(target_ch * fw / fh))
+    center_x = fx + fw_f * 0.5
+
+    # Shoulder/sleeve safety check using median upper-body silhouette so arms/shoulders are never clipped.
+    if alpha_med is not None:
+        band_y1 = min(ih, target_cy + int(round(target_ch * 0.85)))
+        band = alpha_med[target_cy:band_y1, :]
+        if band.shape[0] > 0:
+            col_counts = (band > 100).sum(axis=0)
+            fg_cols = np.where(col_counts >= max(4, int(band.shape[0] * 0.05)))[0]
+            if len(fg_cols) > 0:
+                fg_x0, fg_x1 = int(fg_cols[0]), int(fg_cols[-1])
+                fg_span = fg_x1 - fg_x0 + 1
+                min_safe_cw = min(dcw, int(round(fg_span * 1.12)))
+                if target_cw < min_safe_cw:
+                    target_cw = min_safe_cw
+                    target_ch = min(ih, int(round(target_cw * fh / fw)))
+                center_x = 0.65 * ((fg_x0 + fg_x1) * 0.5) + 0.35 * (fx + fw_f * 0.5)
+
+    if target_cy + target_ch > ih:
+        target_cy = max(0, ih - target_ch)
+    if target_ch > ih:
+        target_ch = ih
+        target_cw = min(iw, int(round(target_ch * fw / fh)))
+        target_cy = 0
+    target_cw = max(1, min(iw, target_cw))
+    target_ch = max(1, min(ih, target_ch))
+    target_cx = max(0, min(iw - target_cw, int(round(center_x - target_cw * 0.5))))
+    return target_cx, target_cy, target_cw, target_ch, 'smart_upper_body', face_info
+
+
+def _temporal_median(stack, radius=2):
+    """Edge-padded temporal median along axis 0 for a (T, H, W) float32 array."""
+    T = stack.shape[0]
+    if T < 3 or radius <= 0:
+        return stack.copy()
+    r = min(radius, T - 1)
+    padded = np.pad(stack, ((r, r), (0, 0), (0, 0)), mode='edge')
+    win = 2 * r + 1
+    out = np.empty_like(stack)
+    # Process in vertical strips to keep peak memory tiny while remaining fast in NumPy.
+    H = stack.shape[1]
+    strip = 84
+    for y0 in range(0, H, strip):
+        y1 = min(H, y0 + strip)
+        slices = np.stack([padded[k:k + T, y0:y1, :] for k in range(win)], axis=0)
+        out[:, y0:y1, :] = np.median(slices, axis=0)
+    return out
+
+
+def stabilize_alpha_sequence(raw_alphas, face_in_crop=None):
+    """Temporally stabilize presenter alphas and repair low-contrast torso/lower-body dropouts.
+
+    Returns (stabilized_uint8, stats_dict).
+    """
+    T, fh, fw = raw_alphas.shape
+    # Step 1: Gentle fringe suppression identical to original contract.
+    suppressed = np.clip((raw_alphas.astype(np.float32) - 14.0) * (255.0 / 241.0), 0.0, 255.0)
+    if T == 0:
+        return raw_alphas.copy(), {'repairedFrames': 0, 'repairedPixelsTotal': 0}
+
+    # Step 2: 5-frame temporal median kills 1-2 frame matte flicker without blurring lips/head.
+    med = _temporal_median(suppressed, radius=2 if T >= 5 else 1)
+
+    # Step 3: Global high-confidence envelope for sustained multi-second dropouts (e.g. white pants on light wall).
+    global_p85 = np.percentile(med, 85, axis=0).astype(np.float32) if T >= 3 else med[0].copy()
+
+    if face_in_crop is not None:
+        fx, fy, fw_f, fh_f = face_in_crop
+        torso_top_y = max(int(fh * 0.25), min(int(fh * 0.55), int(round(fy + fh_f * 1.15))))
+    else:
+        torso_top_y = int(fh * 0.36)
+    spine_y0 = max(torso_top_y, int(fh * 0.45))
+
+    # Estimate horizontal center spine from upper body/head foreground.
+    upper_fg = global_p85[:max(torso_top_y, int(fh * 0.50)), :] > 120
+    fg_xs = np.where(upper_fg)[1]
+    torso_cx = int(round(float(np.median(fg_xs)))) if len(fg_xs) > 0 else (fw // 2)
+    max_spine_gap = int(round(fw * 0.72))
+
+    repaired = med.copy()
+    repaired_frames = 0
+    repaired_pixels_total = 0
+    feather_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    for t in range(T):
+        frame = repaired[t]
+        before = frame.copy()
+        fill_mask = np.zeros((fh, fw), dtype=np.uint8)
+
+        # 3a. Horizontal-span-bracketed global envelope restore below neck/shoulders.
+        if torso_top_y < fh:
+            solid = frame[torso_top_y:] > 90
+            has_left = np.maximum.accumulate(solid, axis=1)
+            has_right = np.maximum.accumulate(solid[:, ::-1], axis=1)[:, ::-1]
+            inside_span = has_left & has_right
+            env_zone = global_p85[torso_top_y:]
+            restore_cond = inside_span & (env_zone >= 155.0) & (frame[torso_top_y:] + 20.0 < env_zone)
+            if np.any(restore_cond):
+                sub = frame[torso_top_y:]
+                sub[restore_cond] = np.maximum(sub[restore_cond], env_zone[restore_cond])
+                fill_mask[torso_top_y:][restore_cond] = 255
+
+        # 3b. Center-spine cavity guard: a human torso never has a see-through hole straight across torso_cx
+        # bounded on both left and right by solid body/jacket and connected downward from upper chest.
+        if spine_y0 < fh:
+            spine_col_above = frame[:spine_y0, max(0, torso_cx - 6):min(fw, torso_cx + 7)]
+            has_torso_above = spine_col_above.size > 0 and float((spine_col_above > 120).mean()) >= 0.25
+            if has_torso_above:
+                for y in range(spine_y0, fh):
+                    if frame[y, torso_cx] >= 140.0:
+                        continue
+                    row_solid = frame[y] > 110.0
+                    left_idx = np.where(row_solid[:torso_cx])[0]
+                    right_idx = np.where(row_solid[torso_cx + 1:])[0]
+                    if len(left_idx) == 0 or len(right_idx) == 0:
+                        continue
+                    inner_l = int(left_idx[-1])
+                    inner_r = int(torso_cx + 1 + right_idx[0])
+                    if inner_r - inner_l <= max_spine_gap:
+                        frame[y, inner_l:inner_r + 1] = 255.0
+                        fill_mask[y, inner_l:inner_r + 1] = 255
+
+        filled_px = int((fill_mask > 0).sum())
+        if filled_px > 0:
+            # Softly feather transitions only along repaired boundary pixels so zero harsh seams appear.
+            soft = cv2.GaussianBlur(frame, (5, 5), 0)
+            border = cv2.dilate(fill_mask, feather_kernel) > 0
+            frame[border] = np.maximum(frame[border], soft[border])
+            diff_px = int(((frame - before) > 25.0).sum())
+            if diff_px >= 25:
+                repaired_frames += 1
+                repaired_pixels_total += diff_px
+
+    # Step 4: Gentle 3-frame temporal blend ONLY where adjacent alpha still varies noticeably.
+    if T >= 3:
+        padded = np.pad(repaired, ((1, 1), (0, 0), (0, 0)), mode='edge')
+        blended = 0.2 * padded[:-2] + 0.6 * padded[1:-1] + 0.2 * padded[2:]
+        delta = np.maximum(np.abs(padded[1:-1] - padded[:-2]), np.abs(padded[2:] - padded[1:-1]))
+        final_f = np.where(delta > 12.0, blended, repaired)
+    else:
+        final_f = repaired
+
+    final_u8 = np.clip(np.rint(final_f), 0, 255).astype(np.uint8)
+    return final_u8, {
+        'repairedFrames': repaired_frames,
+        'repairedPixelsTotal': repaired_pixels_total,
+        'torsoTopY': torso_top_y,
+        'torsoCenterX': torso_cx,
+    }
+
+
+def build_stable_outline_masks(stable_alphas):
+    """Build temporally smooth, hole-free binary silhouette masks for the offset white dashed outline."""
+    T, fh, fw = stable_alphas.shape
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    bottom_y0 = int(round(fh * 0.78))
+    per_frame = np.zeros((T, fh, fw), dtype=np.float32)
+
+    for t in range(T):
+        mask = (stable_alphas[t] > 80).astype(np.uint8) * 255
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        if count > 1:
+            biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            mask = np.where(labels == biggest, 255, 0).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+
+        # Fill interior holes so external outline never dips inside the torso.
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if contours:
-            points=max(contours,key=cv2.contourArea)[:,0,:].astype(float)
-            points=np.concatenate([points,points[:1]],axis=0)
-            lengths=np.linalg.norm(np.diff(points,axis=0),axis=1);dist=np.r_[0,np.cumsum(lengths)]
-            # Fixed dash phase follows the silhouette; the outline does not chase itself.
-            for at in np.arange(0,dist[-1],17):
-                ends=np.arange(at,min(at+9,dist[-1])+.01,1.2)
-                xx=np.interp(ends,dist,points[:,0]);yy=np.interp(ends,dist,points[:,1])
-                xy=[(float(x),float(y)) for x,y in zip(xx,yy) if y<H-46]
-                if len(xy)>1:draw.line(xy,fill=(255,255,255,245),width=2)
-        actor=Image.new('RGBA',(W,H));actor.paste(Image.fromarray(rgba),(pad,pad))
-        composed=Image.alpha_composite(line,actor)
-        arr=np.array(composed)
-        fade=np.clip((H-10-np.arange(H))/80,0,1);fade=fade*fade*(3-2*fade)
-        arr[:,:,3]=(arr[:,:,3]*fade[:,None]).astype(np.uint8)
-        encoder.stdin.write(arr.tobytes())
-        if frames in (0,45,90,150):
-            Image.fromarray(arr).save(OUT/f'outlined-frame-{frames:03}.png')
-        alpha_stats.append(float((arr[:,:,3]>128).mean()));frames+=1
-finally:
-    decoder.stdout.close();derr=decoder.stderr.read().decode();dc=decoder.wait()
-    encoder.stdin.close();eerr=encoder.stderr.read().decode();ec=encoder.wait()
-assert dc==0,derr
-assert ec==0,eerr
-assert frames>=math.floor(opts.min_seconds*30),frames
-report={'source':str(src),'output':str(OUT/'avatar-outlined.webm'),'frames':frames,'fps':30,'size':[W,H],'cropSource':[cx,cy,cw,ch],'alphaCoverageRange':[min(alpha_stats),max(alpha_stats)],'method':'edge-only purple spill suppression, bright offset dashed white contour and smooth bottom alpha fade; opaque face pixels and speech timing unchanged'}
-(OUT/'outline-verification.json').write_text(json.dumps(report,ensure_ascii=False,indent=2), encoding='utf-8')
-print(json.dumps(report,ensure_ascii=False,indent=2))
+            filled = np.zeros_like(mask)
+            biggest_c = max(contours, key=cv2.contourArea)
+            cv2.drawContours(filled, [biggest_c], -1, 255, cv2.FILLED)
+            mask = filled
+
+        # Suppress inverted-U notches in the bottom fade zone so dashes never dive upward.
+        if bottom_y0 < fh:
+            sub = mask[bottom_y0:] > 0
+            hl = np.maximum.accumulate(sub, axis=1)
+            hr = np.maximum.accumulate(sub[:, ::-1], axis=1)[:, ::-1]
+            mask[bottom_y0:] = np.where(hl & hr, 255, mask[bottom_y0:]).astype(np.uint8)
+
+        per_frame[t] = (mask > 0).astype(np.float32)
+
+    # 9-frame temporal silhouette average eliminates frame-to-frame outline twitching.
+    if T >= 5:
+        r = min(4, T - 1)
+        padded = np.pad(per_frame, ((r, r), (0, 0), (0, 0)), mode='edge')
+        win = 2 * r + 1
+        csum = np.cumsum(padded, axis=0)
+        avg = np.empty_like(per_frame)
+        avg[0] = csum[win - 1] / win
+        if T > 1:
+            avg[1:] = (csum[win:win + T - 1] - csum[:T - 1]) / win
+        smooth_bin = (avg >= 0.45).astype(np.uint8) * 255
+    else:
+        smooth_bin = (per_frame >= 0.5).astype(np.uint8) * 255
+
+    # Keep largest component cleanly after temporal thresholding.
+    out_masks = np.empty((T, fh, fw), dtype=np.uint8)
+    for t in range(T):
+        m = smooth_bin[t]
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+        if count > 1:
+            biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            m = np.where(labels == biggest, 255, 0).astype(np.uint8)
+        out_masks[t] = m
+    return out_masks
+
+
+def evaluate_cutout_stability(raw_alphas, final_alphas, repair_stats=None):
+    """Measure pre/post stabilization alpha jitter and enforce flicker quality gate."""
+    T, fh, _ = final_alphas.shape
+    lower_y0 = fh // 2
+
+    def _metrics(seq):
+        full_cov = (seq > 128).mean(axis=(1, 2))
+        low_cov = (seq[:, lower_y0:, :] > 128).mean(axis=(1, 2))
+        max_full_jump = float(np.abs(np.diff(full_cov)).max()) if T >= 2 else 0.0
+        max_low_jump = float(np.abs(np.diff(low_cov)).max()) if T >= 2 else 0.0
+        return {
+            'full_min': float(full_cov.min()),
+            'full_max': float(full_cov.max()),
+            'full_std': float(full_cov.std()),
+            'low_min': float(low_cov.min()),
+            'low_max': float(low_cov.max()),
+            'low_span': float(low_cov.max() - low_cov.min()),
+            'max_full_jump': max_full_jump,
+            'max_low_jump': max_low_jump,
+        }
+
+    raw_m = _metrics(raw_alphas)
+    fin_m = _metrics(final_alphas)
+    warnings = []
+    failure_reasons = []
+
+    check_active = T >= 15 and fin_m['low_max'] >= 0.05
+    if check_active:
+        if fin_m['max_low_jump'] > 0.12:
+            failure_reasons.append(f"下半身帧间透明度突变过大（{fin_m['max_low_jump']:.3f} > 0.12）")
+        elif fin_m['max_low_jump'] > 0.05:
+            warnings.append(f"下半身存在轻微帧间透明度波动（{fin_m['max_low_jump']:.3f}）")
+
+        if fin_m['max_full_jump'] > 0.10:
+            failure_reasons.append(f"全画幅帧间透明度突变过大（{fin_m['max_full_jump']:.3f} > 0.10）")
+
+        if fin_m['low_span'] > 0.35:
+            failure_reasons.append(f"下半身全片覆盖波动范围过大（{fin_m['low_span']:.3f} > 0.35）")
+        elif fin_m['low_span'] > 0.18:
+            warnings.append(f"下半身覆盖范围波动偏大（{fin_m['low_span']:.3f}）")
+
+    rep = repair_stats or {}
+    return {
+        'passed': len(failure_reasons) == 0,
+        'warnings': warnings,
+        'failureReason': '；'.join(failure_reasons) if failure_reasons else None,
+        'repairedFrames': int(rep.get('repairedFrames', 0)),
+        'repairedPixelsTotal': int(rep.get('repairedPixelsTotal', 0)),
+        'rawMaxLowerFrameJump': round(raw_m['max_low_jump'], 4),
+        'rawLowerCoverageRange': [round(raw_m['low_min'], 4), round(raw_m['low_max'], 4)],
+        'finalMaxLowerFrameJump': round(fin_m['max_low_jump'], 4),
+        'finalMaxGlobalFrameJump': round(fin_m['max_full_jump'], 4),
+        'finalLowerCoverageRange': [round(fin_m['low_min'], 4), round(fin_m['low_max'], 4)],
+        'finalLowerCoverageSpan': round(fin_m['low_span'], 4),
+        'finalCoverageStd': round(fin_m['full_std'], 4),
+    }
+
+
+def _sample_frames_for_crop(matte_path, rgb_path, iw, ih, duration):
+    """Sample up to 9 evenly-spaced frames from matte + RGB source for smart crop detection."""
+    n_target = 9
+    fps = max(0.5, min(3.0, n_target / max(1.0, duration)))
+    matte_raw = subprocess.run(
+        ['ffmpeg', '-v', 'error', '-i', str(matte_path), '-vf', f'fps={fps:.4f}', '-frames:v', str(n_target),
+         '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'],
+        check=True, capture_output=True,
+    ).stdout
+    frame_bytes = iw * ih * 4
+    n = len(matte_raw) // frame_bytes
+    if n == 0:
+        return [], []
+    matte_arr = np.frombuffer(matte_raw[:n * frame_bytes], np.uint8).reshape(n, ih, iw, 4)
+    alpha_samples = [matte_arr[i, :, :, 3].copy() for i in range(n)]
+
+    if rgb_path is not None and Path(rgb_path).is_file():
+        rgb_raw = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-i', str(rgb_path), '-vf', f'fps={fps:.4f}', '-frames:v', str(n),
+             '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+            check=True, capture_output=True,
+        ).stdout
+        rgb_bytes = iw * ih * 3
+        n_rgb = len(rgb_raw) // rgb_bytes
+        if n_rgb == n:
+            rgb_arr = np.frombuffer(rgb_raw[:n * rgb_bytes], np.uint8).reshape(n, ih, iw, 3)
+            return [rgb_arr[i].copy() for i in range(n)], alpha_samples
+    return [matte_arr[i, :, :, :3].copy() for i in range(n)], alpha_samples
+
+
+def process_presenter(project_dir, asset_dir='assets/avatar-opening', min_seconds=6.0, strict_stability=True):
+    root = Path(project_dir).resolve()
+    out = root / asset_dir
+    src = out / 'avatar-matte.mov'
+    cfr = out / 'presenter-cfr.mkv'
+    rgb_src = cfr if cfr.is_file() else None
+
+    probe_json = json.loads(_run([
+        'ffprobe', '-v', 'error',
+        '-show_entries', 'stream=width,height,r_frame_rate,duration:format=duration',
+        '-of', 'json', src,
+    ]).stdout)
+    stream = probe_json['streams'][0]
+    iw, ih = int(stream['width']), int(stream['height'])
+    duration = float(stream.get('duration') or probe_json.get('format', {}).get('duration') or max(min_seconds, 6.0))
+
+    # Pass 0: Sample frames for smart upper-body crop detection.
+    rgb_samples, alpha_samples = _sample_frames_for_crop(src, rgb_src, iw, ih, duration)
+    cx, cy, cw, ch, crop_mode, detected_face = compute_smart_crop(iw, ih, rgb_samples, alpha_samples, FG_W, FG_H)
+    assert cy + ch <= ih and cx + cw <= iw
+
+    face_in_crop = None
+    if detected_face is not None:
+        sx, sy = FG_W / float(cw), FG_H / float(ch)
+        face_in_crop = (
+            int(round((detected_face['x'] - cx) * sx)),
+            int(round((detected_face['y'] - cy) * sy)),
+            max(1, int(round(detected_face['w'] * sx))),
+            max(1, int(round(detected_face['h'] * sy))),
+        )
+
+    vf = f'fps=30,crop={cw}:{ch}:{cx}:{cy},scale={FG_W}:{FG_H}:flags=lanczos'
+
+    # Pass 1: Collect raw cropped alpha sequence (low RAM: ~126 KB/frame).
+    p1 = subprocess.run(
+        ['ffmpeg', '-v', 'error', '-i', str(src), '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'],
+        check=True, capture_output=True,
+    )
+    frame_bytes = FG_W * FG_H * 4
+    n_frames = len(p1.stdout) // frame_bytes
+    assert n_frames >= math.floor(min_seconds * 30), n_frames
+    matte_stack = np.frombuffer(p1.stdout[:n_frames * frame_bytes], np.uint8).reshape(n_frames, FG_H, FG_W, 4)
+    raw_alphas = matte_stack[:, :, :, 3].copy()
+
+    # Stabilize alpha sequence & repair low-contrast torso/lower-body dropouts.
+    stable_alphas, repair_stats = stabilize_alpha_sequence(raw_alphas, face_in_crop=face_in_crop)
+    outline_masks = build_stable_outline_masks(stable_alphas)
+    stability = evaluate_cutout_stability(raw_alphas, stable_alphas, repair_stats=repair_stats)
+
+    # Pass 2: Stream clean RGB (preferring un-premultiplied presenter-cfr.mkv when present) and encode WebM.
+    use_cfr_rgb = False
+    rgb_decoder = None
+    if rgb_src is not None:
+        cfr_meta = json.loads(_run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                                    '-show_entries', 'stream=width,height', '-of', 'json', rgb_src]).stdout)['streams'][0]
+        if int(cfr_meta['width']) == iw and int(cfr_meta['height']) == ih:
+            use_cfr_rgb = True
+            rgb_decoder = subprocess.Popen(
+                ['ffmpeg', '-v', 'error', '-i', str(rgb_src), '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+    encoder = subprocess.Popen(
+        ['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba',
+         '-s', f'{OUT_W}x{OUT_H}', '-r', '30', '-i', '-', '-an',
+         '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-lossless', '1',
+         '-auto-alt-ref', '0', '-metadata:s:v:0', 'alpha_mode=1',
+         str(out / 'avatar-outlined.webm')],
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    fade = np.clip((OUT_H - 10 - np.arange(OUT_H)) / 80.0, 0.0, 1.0)
+    fade = fade * fade * (3.0 - 2.0 * fade)
+    alpha_stats = []
+    rgb_bytes = FG_W * FG_H * 3
+
+    try:
+        for t in range(n_frames):
+            rgba = np.empty((FG_H, FG_W, 4), dtype=np.uint8)
+            if use_cfr_rgb and rgb_decoder is not None:
+                buf = rgb_decoder.stdout.read(rgb_bytes)
+                if len(buf) == rgb_bytes:
+                    rgba[:, :, :3] = np.frombuffer(buf, np.uint8).reshape(FG_H, FG_W, 3)
+                else:
+                    rgba[:, :, :3] = matte_stack[t, :, :, :3]
+            else:
+                rgba[:, :, :3] = matte_stack[t, :, :, :3]
+            alpha = stable_alphas[t].copy()
+            rgba[:, :, 3] = alpha
+
+            # Edge-only purple spill suppression.
+            edge = alpha < 220
+            purple = edge & (rgba[:, :, 2].astype(int) > rgba[:, :, 1].astype(int) + 14) & (
+                rgba[:, :, 0].astype(int) > rgba[:, :, 1].astype(int) + 6
+            )
+            if np.any(purple):
+                luminance = (rgba[:, :, :3].astype(float) * [0.2126, 0.7152, 0.0722]).sum(axis=2)
+                for channel in range(3):
+                    rgba[:, :, channel] = np.where(
+                        purple, rgba[:, :, channel] * 0.25 + luminance * 0.75, rgba[:, :, channel]
+                    ).astype(np.uint8)
+
+            # Offset bright white dashed outline from temporally stabilized silhouette mask.
+            wide = cv2.dilate(np.pad(outline_masks[t], ((PAD, PAD), (PAD, PAD))), dilate_kernel)
+            contours, _ = cv2.findContours(wide, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            line = Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(line)
+            if contours:
+                points = max(contours, key=cv2.contourArea)[:, 0, :].astype(float)
+                points = np.concatenate([points, points[:1]], axis=0)
+                lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+                dist = np.r_[0, np.cumsum(lengths)]
+                for at in np.arange(0, dist[-1], 17):
+                    ends = np.arange(at, min(at + 9, dist[-1]) + 0.01, 1.2)
+                    xx = np.interp(ends, dist, points[:, 0])
+                    yy = np.interp(ends, dist, points[:, 1])
+                    xy = [(float(x), float(y)) for x, y in zip(xx, yy) if y < OUT_H - 46]
+                    if len(xy) > 1:
+                        draw.line(xy, fill=(255, 255, 255, 245), width=2)
+
+            actor = Image.new('RGBA', (OUT_W, OUT_H))
+            actor.paste(Image.fromarray(rgba), (PAD, PAD))
+            composed = Image.alpha_composite(line, actor)
+            arr = np.array(composed)
+            arr[:, :, 3] = (arr[:, :, 3] * fade[:, None]).astype(np.uint8)
+            encoder.stdin.write(arr.tobytes())
+            if t in (0, 45, 90, 150):
+                Image.fromarray(arr).save(out / f'outlined-frame-{t:03}.png')
+            alpha_stats.append(float((arr[:, :, 3] > 128).mean()))
+    finally:
+        if rgb_decoder is not None:
+            rgb_decoder.stdout.close()
+            rgb_decoder.stderr.read()
+            rgb_decoder.wait()
+        encoder.stdin.close()
+        eerr = encoder.stderr.read().decode()
+        ec = encoder.wait()
+    assert ec == 0, eerr
+
+    report = {
+        'source': str(src),
+        'rgbSource': str(rgb_src) if use_cfr_rgb else str(src),
+        'output': str(out / 'avatar-outlined.webm'),
+        'frames': n_frames,
+        'fps': 30,
+        'size': [OUT_W, OUT_H],
+        'cropSource': [cx, cy, cw, ch],
+        'cropMode': crop_mode,
+        'detectedFace': detected_face,
+        'alphaCoverageRange': [min(alpha_stats), max(alpha_stats)],
+        'stability': stability,
+        'method': (
+            'temporally stabilized person matte with global-envelope + center-spine anti-dropout repair, '
+            'smart upper-body crop for 3/4-body portraits, edge-only purple spill suppression, '
+            'stabilized offset dashed white contour and smooth bottom alpha fade; '
+            'opaque face pixels and speech timing unchanged'
+        ),
+    }
+    (out / 'outline-verification.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    if strict_stability and not stability['passed']:
+        raise RuntimeError('数字人抠像稳定性质检未通过：' + (stability['failureReason'] or '帧间闪烁异常'))
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--project', type=Path, default=Path.cwd())
+    parser.add_argument('--asset-dir', default='assets/avatar-opening')
+    parser.add_argument('--min-seconds', type=float, default=6)
+    opts = parser.parse_args()
+    report = process_presenter(opts.project, opts.asset_dir, opts.min_seconds)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()
