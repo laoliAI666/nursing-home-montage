@@ -371,6 +371,23 @@ def cantonese_hook_adaptation_issue(actual_text, bound_hook, dialect):
     return ''
 
 
+def cantonese_opening_adaptation_issue(actual_text, bound_opening, dialect):
+    """Guardrail for Cantonese opening-hook adaptation: preserve numerals and avoid verbatim Mandarin copy."""
+    if not bound_opening or not adapts_closing_hook_for_dialect(dialect):
+        return ''
+    actual = str(actual_text or '').strip()
+    source = str(bound_opening or '').strip()
+    if not actual:
+        return '第 1 段开头钩子不能为空，请按固定开头钩子转为地道广东话（粤语）口语。'
+    if re.sub(r'\s+', '', actual) == re.sub(r'\s+', '', source) and _MANDARIN_HOOK_MARKERS.search(source):
+        return (
+            '第 1 段开头钩子仍直接照抄了普通话原文，未转为地道广东话（粤语）口语。'
+            '请在严格保留人物称呼、机构口播名与原意的前提下，将第 1 段自然改写为粤语口语'
+            '（如将“今天/看看/怎么/哪家/的”转为“今日/睇下/点样/边间/嘅”）。'
+        )
+    return ''
+
+
 def public_catalog():
     return {
         'defaultLabel': DEFAULT_LABEL,

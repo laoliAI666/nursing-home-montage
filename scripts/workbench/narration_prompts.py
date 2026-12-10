@@ -124,7 +124,20 @@ def variations(facts, task_id, count, rules=None):
     return [ordered[i % len(ordered)] for i in range(count)]
 
 
-def user_prompt(context, facts, budget, variation, preference, feedback, *, closing_hook=None, rules=None, dialect=None):
+def user_prompt(
+    context,
+    facts,
+    budget,
+    variation,
+    preference,
+    feedback,
+    *,
+    closing_hook=None,
+    opening_hook=None,
+    person_name=None,
+    rules=None,
+    dialect=None,
+):
     from workflow import strip_parenthetical
     lower, upper = budget['minUnits'], budget['maxUnits']
     # Bias target slightly downward to counter LLM's natural 10-15% over-generation tendency.
@@ -135,7 +148,7 @@ def user_prompt(context, facts, budget, variation, preference, feedback, *, clos
         style_rules, _ = extract_rules(rules)
         default_cta = style_rules['ending'].get('defaultCta') or DEFAULT_CTA
     adapt_hook = False
-    if closing_hook and dialect:
+    if (closing_hook or opening_hook) and dialect:
         from voice_dialects import adapts_closing_hook_for_dialect
         adapt_hook = adapts_closing_hook_for_dialect(dialect)
     cta_guide = (
@@ -155,7 +168,10 @@ def user_prompt(context, facts, budget, variation, preference, feedback, *, clos
     # Give an explicit balanced 3-paragraph body budget centered inside the draft window
     # so the model neither undershoots (<minUnits) nor explodes (>maxUnits).
     # Cantonese vernacular expands ~10-15% in character count, so bias its body anchor slightly tighter.
-    hook_est = 23
+    hook_est = (
+        max(16, len(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', str(opening_hook))))
+        if opening_hook else 23
+    )
     cta_est = max(12, len(re.findall(r'[\u3400-\u9fffA-Za-z0-9]', str(closing_hook or default_cta))))
     mid_units = (lower + upper) // 2
     # Keep the prompt anchor tight (strict lower..upper) while draft_budget_window absorbs
@@ -165,6 +181,19 @@ def user_prompt(context, facts, budget, variation, preference, feedback, *, clos
     body_hi = max(body_lo + 18, upper - hook_est - cta_est + 4 + dialect_pad)
     per_para_lo = max(45, body_lo // 3)
     per_para_hi = max(per_para_lo + 8, (body_hi + 2) // 3)
+    effective_variation = dict(variation) if isinstance(variation, dict) else variation
+    if opening_hook and isinstance(effective_variation, dict):
+        # When opening is fixed by template library, do NOT force an arbitrary narrow opening topic/style.
+        effective_variation.pop('开场切入点', None)
+        effective_variation.pop('开场写法', None)
+        effective_variation['开场方式'] = '使用固定开头钩子，正文从第 2 段自然承接展开'
+    hook_budget_desc = (
+        f'第1段固定开头钩子约 {hook_est}字（原样保留）'
+        if opening_hook and not adapt_hook else
+        f'第1段固定开头钩子粤语版约 {hook_est}字'
+        if opening_hook and adapt_hook else
+        '第1段开头 20–26字（最多1个逗号）'
+    )
     value = {
         '机构口播名': spoken_name,
         '字数要求': {
@@ -172,16 +201,24 @@ def user_prompt(context, facts, budget, variation, preference, feedback, *, clos
             '最少': lower,
             '最多': upper,
             '分段预算': (
-                f'第1段开头 20–26字（最多1个逗号） / '
+                f'{hook_budget_desc} / '
                 f'中间正文分3短段，每段约 {per_para_lo}–{per_para_hi}字（正文合计 {body_lo}–{body_hi}字，可选要点择要挑1–2项即收笔） / '
                 f'结尾约 {cta_est}字；全稿须写足 {lower}字、严禁超 {upper}字'
             ),
         },
         '核心必讲要点': [fmt_fact(fact) for fact in core_facts],
-        '本条变化参数': variation,
+        '本条变化参数': effective_variation,
         '咨询引导': cta_guide,
         '机构原文全文': context['sources'],
     }
+    if person_name and str(person_name).strip():
+        value['出镜人称呼'] = str(person_name).strip()
+    if opening_hook:
+        value['固定开头钩子'] = (
+            f'须转为地道广东话粤语口语，严格保留人物称呼、机构口播名与原意，禁止括号：{opening_hook}'
+            if adapt_hook else
+            f'第 1 段必须原样使用，一字不改：{opening_hook}'
+        )
     if optional_facts:
         value['可选要点池'] = [fmt_fact(fact) for fact in optional_facts]
     if dialect:

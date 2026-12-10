@@ -35,8 +35,7 @@ NARRATION_OUTLINE = (
 
 
 NARRATION_SOURCE_RULES = (
-    '用机构原文核对事实，用 coreFacts 中已核对的实拍细节举例。'
-    'treatment 为 show 的要点可用 visibleDetail 展开，brief 的要点简述即可。'
+    '以机构文字原文为唯一事实依据，口播中出现的每一个空间、设施、物件、服务和细节必须且只能在文字原文中找到出处，严禁根据视频或图片画面补写原文未提及的物件或细节。'
     '保留正式名称和原文的适用范围，一处配置只描述这一处。'
     '直接向观众介绍，省去资料出处、宣传套话和未经核实的效果或承诺。'
 )
@@ -708,20 +707,48 @@ class Editor:
             plan['publication']['title'] = title.strip()
         return {**result, 'plan': plan}
 
-    def draft_narration(self, context, facts, preference, budget, index, feedback='', *, variation=None, remember=None, closing_hook=None, rules=None, dialect=None):
+    def draft_narration(
+        self,
+        context,
+        facts,
+        preference,
+        budget,
+        index,
+        feedback='',
+        *,
+        variation=None,
+        remember=None,
+        closing_hook=None,
+        opening_hook=None,
+        person_name=None,
+        rules=None,
+        dialect=None,
+    ):
         dialect_note = ''
         adapt_hook = False
         if dialect:
             from voice_dialects import adapts_closing_hook_for_dialect, narration_dialect_guidance
             dialect_note = narration_dialect_guidance(dialect)
-            adapt_hook = bool(closing_hook and adapts_closing_hook_for_dialect(dialect))
+            adapt_hook = bool((closing_hook or opening_hook) and adapts_closing_hook_for_dialect(dialect))
         if variation is not None:
             from text_styles import build_narration_system_prompt
             if isinstance(rules, dict):
-                system_prompt = build_narration_system_prompt(rules, dialect=dialect)
+                system_prompt = build_narration_system_prompt(rules, dialect=dialect, bound_opening=opening_hook)
             else:
                 system_prompt = NARRATION_SYSTEM + ('\n\n' + dialect_note if dialect_note else '')
-            user = user_prompt(context, facts, budget, variation, preference, feedback, closing_hook=closing_hook, rules=rules, dialect=dialect)
+            user = user_prompt(
+                context,
+                facts,
+                budget,
+                variation,
+                preference,
+                feedback,
+                closing_hook=closing_hook,
+                opening_hook=opening_hook,
+                person_name=person_name,
+                rules=rules,
+                dialect=dialect,
+            )
             if remember:
                 remember(system_prompt, user)
             result = self.ask(system_prompt, user, max_tokens=2500)
@@ -766,35 +793,68 @@ class Editor:
             raise PlanError('口播需要以独立开头、正文和结尾段落返回。')
         return parts
 
-    def revise_narration(self, parts, targets, issues, context, facts, budget, preference='', *,
-                         variation=None, remember=None, closing_hook=None, rules=None, dialect=None):
+    def revise_narration(
+        self,
+        parts,
+        targets,
+        issues,
+        context,
+        facts,
+        budget,
+        preference='',
+        *,
+        variation=None,
+        remember=None,
+        closing_hook=None,
+        opening_hook=None,
+        person_name=None,
+        rules=None,
+        dialect=None,
+    ):
         dialect_note = ''
         adapt_hook = False
         if dialect:
             from voice_dialects import adapts_closing_hook_for_dialect, narration_dialect_guidance
             dialect_note = narration_dialect_guidance(dialect)
-            adapt_hook = bool(closing_hook and adapts_closing_hook_for_dialect(dialect))
+            adapt_hook = bool((closing_hook or opening_hook) and adapts_closing_hook_for_dialect(dialect))
         if variation is not None:
             from text_styles import build_narration_repair_prompt, extract_rules
             if isinstance(rules, dict):
-                repair_prompt = build_narration_repair_prompt(rules, dialect=dialect)
+                repair_prompt = build_narration_repair_prompt(rules, dialect=dialect, bound_opening=opening_hook)
             else:
                 repair_prompt = NARRATION_REPAIR_SYSTEM + ('\n' + dialect_note if dialect_note else '')
             style_rules, _ = extract_rules(rules) if isinstance(rules, dict) else (None, None)
             sizes = [script_units({'sentences': [{'text': text}]}) for text in parts]
-            user = user_prompt(context, facts, budget, variation, preference, '', closing_hook=closing_hook, rules=rules, dialect=dialect)
-            protected = ['用户明确要求的内容，原文中的正式名称、适用对象和服务条件。']
+            user = user_prompt(
+                context,
+                facts,
+                budget,
+                variation,
+                preference,
+                '',
+                closing_hook=closing_hook,
+                opening_hook=opening_hook,
+                person_name=person_name,
+                rules=rules,
+                dialect=dialect,
+            )
+            protected = ['用户明确要求的内容，原文中的正式名称、适用对象和服务条件；严禁编造或补充原文未提及的任何设施或物品。']
             if dialect_note:
                 protected.append('全程保持地道广东话（粤语）口语写法，不要改回普通话书面语。')
             req_open_name = True if not style_rules else bool(style_rules['opening'].get('requireInstitutionInOpening', True))
             mention_once = True if not style_rules else bool(style_rules['opening'].get('institutionMentionOnce', True))
-            if 0 in targets and req_open_name and (name := user.get('机构口播名') or user.get('机构名称') or context.get('institutionName')):
+            if opening_hook:
+                if adapt_hook:
+                    protected.append(f'第 1 段基于固定开头钩子「{opening_hook}」，须严格保留人物称呼、机构口播名与原意，并转为地道广东话（粤语）口语（禁括号）。')
+                else:
+                    protected.append(f'第 1 段为固定开头钩子，必须原样保留：{opening_hook}')
+            elif 0 in targets and req_open_name and (name := user.get('机构口播名') or user.get('机构名称') or context.get('institutionName')):
                 spoken_name = strip_parenthetical(name).strip() or name
                 once_note = '，全文只说一次。' if mention_once else '。'
                 protected.append(f'第 1 段须直接说出机构口播名「{spoken_name}」（严禁带括号，也不要把括号内的地名插在机构名中间）{once_note}')
             first_sent_limit = 34 if not style_rules else int(style_rules['opening'].get('firstSentenceMaxChars', 34))
             soft_hi = max(18, min(first_sent_limit - 8, 26))
-            if 0 in targets:
+            if 0 in targets and not opening_hook:
                 move_hint = '若第 1 段字数偏紧，可将原开头的区位、数字、照护对象清单或细节顺移到第 2 段承接，' if 1 in targets else ''
                 protected.append(
                     f'第 1 段只写 1 句短句（目标 18–{soft_hi} 字，硬上限 {first_sent_limit} 字；逗号不断句，最多 1 个逗号），'
@@ -810,7 +870,7 @@ class Editor:
             user['返修信息'] = {
                 '上一稿': parts, '问题': issues, '只改段落': [i + 1 for i in targets],
                 '必须保留': protected,
-                '替换段落字数': edit_lengths(sizes, targets, budget, first_sentence_limit=first_sent_limit if 0 in targets else None),
+                '替换段落字数': edit_lengths(sizes, targets, budget, first_sentence_limit=first_sent_limit if (0 in targets and not opening_hook) else None),
             }
             if remember:
                 remember(repair_prompt, user)
@@ -844,8 +904,88 @@ class Editor:
             raise PlanError('返修需逐一修改指定段落并保留有效正文。')
         return [replacements.get(i, part).strip() for i, part in enumerate(parts)]
 
+    def polish_narration(
+        self,
+        parts,
+        context,
+        budget,
+        *,
+        lock_first=False,
+        lock_last=False,
+        rules=None,
+        dialect=None,
+    ):
+        """Lightweight single-pass 'say it like a human' (去 AI 味/消重复) polish strictly on text sources."""
+        if not isinstance(parts, list) or len(parts) < 3:
+            return list(parts or [])
+        editable = [
+            i for i in range(len(parts))
+            if not (lock_first and i == 0) and not (lock_last and i == len(parts) - 1)
+        ]
+        # Only polish body paragraphs by default (keep CTA stable unless unlocked & non-trivial)
+        editable = [i for i in editable if 0 < i < len(parts) - 1]
+        if not editable:
+            return list(parts)
+        banned_words = []
+        if isinstance(rules, dict):
+            from text_styles import extract_rules
+            _, banned = extract_rules(rules)
+            if banned.get('enabled'):
+                banned_words = list(banned.get('words') or [])
+        dialect_note = ''
+        if dialect:
+            from voice_dialects import narration_dialect_guidance
+            dialect_note = narration_dialect_guidance(dialect)
+        prompt = (
+            '对以下养老机构口播正文做一次轻量“说人话、去 AI 味与消重复”精修（只改需要改的段落，已经自然顺口的段落原样跳过不要硬改）。\n'
+            '【重点排查并修正 4 类问题】\n'
+            '1）生造词、晦涩别扭的动补搭配或书面翻译腔（如“安排得开”“温柔托底”“保驾护航”“品质栖居”“赋能”），改成中老年人和子女平时聊天一听就懂的大白话（如“都有专门的场地/房间很全”“平时看病很方便”）；\n'
+            '2）从原文照搬的宣传口号或空泛升华（如“打开养老的6种幸福方式”“暖到心坎”“退休不是退场”），洗成平实具体的事实说明；\n'
+            '3）同一句内重复高频词（如一句里说两次“日常健康”）或相邻两句/跨句重复说同一件事（如重复念空调新风），删去冗余重复；\n'
+            '4）对照机构原文全文，如果发现口播里混入了任何原文没写过的物件或细节，立即删去。\n'
+            '【绝对底线】\n'
+            '- 只可修改 editableIndexes 指定的正文段落；第 1 段和最后一段严禁改动；\n'
+            '- 必须原样保留所有数字、时间、机构专名、适用对象与服务条件，绝不新增任何原文没有的事实、设施或承诺；\n'
+            '- 修改后每段字数与原段基本持平，全稿总字数须保持在 budget 允许范围内；严禁出现中英文括号'
+            + (f'及禁词（{"、".join(banned_words)}）' if banned_words else '') + '。\n'
+            + (dialect_note + '\n' if dialect_note else '')
+            + '如果所有正文段落都已经自然顺口、没有上述问题，直接返回 {"edits":[]}。\n'
+            '返回 JSON {"edits":[{"index":2,"text":"润色后的完整段落"}]}（index 从 1 起，只返回有实质改进的段落）。'
+        )
+        payload = {
+            'paragraphs': [{'index': i + 1, 'text': p, 'editable': i in editable} for i, p in enumerate(parts)],
+            'editableIndexes': [i + 1 for i in editable],
+            'budget': {'minUnits': budget['minUnits'], 'maxUnits': budget['maxUnits']},
+            'sources': context.get('sources', {}),
+        }
+        try:
+            res = self.ask(prompt, payload, max_tokens=2200)
+        except Exception:
+            return list(parts)
+        edits = res.get('edits') if isinstance(res, dict) else None
+        if not isinstance(edits, list) or not edits:
+            return list(parts)
+        updated = list(parts)
+        editable_set = set(editable)
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            idx = item.get('index')
+            if isinstance(idx, str) and idx.strip().isdigit():
+                idx = int(idx.strip())
+            text = item.get('text')
+            if type(idx) is not int or (idx - 1) not in editable_set or not isinstance(text, str) or not text.strip():
+                continue
+            orig_nums = sorted(re.findall(r'\d+(?:\.\d+)?', parts[idx - 1]))
+            new_nums = sorted(re.findall(r'\d+(?:\.\d+)?', text.strip()))
+            # Safety guardrail: never allow polish to silently drop or alter numeric facts.
+            if orig_nums != new_nums:
+                continue
+            updated[idx - 1] = text.strip()
+        return updated
+
     def plan(self, task, index, context, facts, previous, feedback='', *, evidence=None, candidate=None,
-             reference_plan=None, spoken=None):
+             reference_plan=None, spoken=None, opening_hook=None):
         prefs = (task.get('videoPreferences') or [''] * task['count'])[index]
         person = (task.get('videoSpecs') or [{'person': task['person']}] * task['count'])[index]['person']
         revised = task.get('revisedNarration', '')
@@ -854,21 +994,24 @@ class Editor:
             from text_styles import extract_rules
             respect_hook = bool(extract_rules(task['narrationRules'])[0]['ending'].get('respectPersonHook', True))
         bound_hook = str((task.get('personClosingHooks') or {}).get(person) or '').strip() if (not revised and respect_hook) else ''
+        bound_opening = str(opening_hook or '').strip() if not revised else ''
         bound_dialect = str((task.get('personVoiceDialects') or {}).get(person) or '').strip() if not revised else ''
         dialect_note = ''
         adapt_hook = False
+        adapt_opening = False
         if bound_dialect:
             from voice_dialects import adapts_closing_hook_for_dialect, narration_dialect_guidance
             dialect_note = narration_dialect_guidance(bound_dialect)
             adapt_hook = bool(bound_hook and adapts_closing_hook_for_dialect(bound_dialect))
+            adapt_opening = bool(bound_opening and adapts_closing_hook_for_dialect(bound_dialect))
         evidence = evidence or {}
         target = task.get('targetDurationSeconds')
         length = initial_budget(target) if target is not None else {}
-        compact = ('一分钟默认稿以共同事实为主。只用直接拍到的细节举例。'
+        compact = ('一分钟默认稿以机构文字原文共同事实为主，严禁看视频画面编造原文未提及的物件或细节。'
                    '先写 6 至 7 个口播小节，总计以 205 个可读字为起稿目标，留下润色和补句余量。'
                    '每个正文小节只说一个主题，长度约 25–32 字，片尾只留一个咨询动作。'
                    '额外的就医安排、数字清单、工具、疗法与效果等细节，只有用户指定或已列为共同事实才写入。'
-                   '写设施时直接描述镜头里的物件和位置，写服务时沿用原文范围和条件。'
+                   '所有设施与服务均严格沿用文字原文的范围和条件。'
                    if target == MINUTE_TARGET and not (revised or prefs or task.get('requirements')) else '')
         if spoken is not None and task.get('narrationPolicy') == COMPLETE_NARRATION_POLICY:
             result = self.bind_narration(spoken, context, facts, evidence, prefs, feedback, candidate,
@@ -1002,7 +1145,12 @@ class Editor:
         if bound_dialect:
             from voice_dialects import uses_mandarin_subtitles_for_dialect
             if uses_mandarin_subtitles_for_dialect(bound_dialect):
-                self.populate_mandarin_subtitles(plan, bound_dialect, bound_hook=bound_hook if adapt_hook else '')
+                self.populate_mandarin_subtitles(
+                    plan,
+                    bound_dialect,
+                    bound_hook=bound_hook if adapt_hook else '',
+                    bound_opening=bound_opening if adapt_opening else '',
+                )
         if revised:
             text = ''.join(s['text'] for s in sentences)
             if ''.join(revised.split()) != ''.join(text.split()):
@@ -1116,7 +1264,7 @@ class Editor:
                 current.append(c)
         pub['topics'] = current[:5]
 
-    def populate_mandarin_subtitles(self, plan, dialect, *, bound_hook=''):
+    def populate_mandarin_subtitles(self, plan, dialect, *, bound_hook='', bound_opening=''):
         """Ensure Cantonese-spoken plans carry verified standard-Mandarin display subtitles (TVB mode)."""
         from voice_dialects import mandarin_subtitle_issue, uses_mandarin_subtitles_for_dialect
         if not uses_mandarin_subtitles_for_dialect(dialect):
@@ -1124,6 +1272,14 @@ class Editor:
         sentences = plan.get('sentences') or []
         if not sentences:
             return
+        locked_first = False
+        if bound_opening and sentences:
+            clean_open = strip_parenthetical(bound_opening).strip()
+            n_spk = len(re.sub(r'[^\u4e00-\u9fff0-9a-zA-Z]', '', strip_parenthetical(sentences[0].get('text', ''))))
+            n_open = len(re.sub(r'[^\u4e00-\u9fff0-9a-zA-Z]', '', clean_open))
+            if clean_open and (n_spk < 10 or n_open >= n_spk * 0.72):
+                sentences[0]['subtitleText'] = clean_open
+                locked_first = True
         locked_last = False
         # Bound Mandarin closing hook stays verbatim as the CTA subtitle only when the final
         # sentence is a standalone CTA hook; if the model merged body content + hook into one
@@ -1140,7 +1296,8 @@ class Editor:
                 s['subtitleText'] = strip_parenthetical(s['subtitleText']).strip()
         pending = [
             i for i, s in enumerate(sentences)
-            if not (locked_last and i == len(sentences) - 1)
+            if not (locked_first and i == 0)
+            and not (locked_last and i == len(sentences) - 1)
             and mandarin_subtitle_issue(s.get('subtitleText'), s.get('text'), dialect)
         ]
         if not pending:
@@ -1233,7 +1390,7 @@ class Editor:
             'plan.cover 填不带分行标记（严禁使用 / 或换行符）的 main_title 字符串和恰好三个 labels，每项含 text、source 和视频提帧秒 time。'
             '每枚封面标签 text 严格控制在 2 至 5 个汉字内（如“院区环境”“居住空间”“活动空间”），超过 5 个汉字会放不下。'
             '封面 source 填能直接支持标签的 M 开头素材编号，不使用 f 或 e 开头的事实编号。'
-            '按锁定稿实际开场确定封面标题，综合稿用综合标题或忠实的开场切入，不能用次要事实重新指定整条主题。'
+            '按锁定稿实际开场确定封面标题，综合带看稿（特别是通用带看开场时）封面主标题和发布标题必须使用综合探访口径（如“带你实地看看这家养老院”），严禁用某个细分小点（如“看看文娱安排”）重新限定整条主题。'
             'plan.publication 填 title、description、五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁把 f1/f2/e1/M1 等内部编号放进 topics），数字用 factIds 引用原文。'
             '三项策划角度填具体语义。综合稿的 topicAuthorization 必须为空字符串；用户明确要求专题时才填对应原话。'
             '返回 {"segments":{"1":{"label":"小节",' + ('"subtitleText":"标准普通话字幕",' if need_mandarin_subs else '') + '"factIds":["f1"],"shots":[]}},'
@@ -1341,12 +1498,13 @@ class Editor:
         core = {row['id']:row['text'] for row in outline}
         response = self.ask(
             '只压缩列出的正文句，全部加起来至多 maxUnits 个读出的字。'
-            '删掉导语、重复总结、并列例子和未拍到的细节，每句保留对应的必讲事实、限定词及和当前镜头的对应。'
+            '删掉导语、重复总结、并列例子和口号套话，每句保留对应的必讲事实与原文限定。'
+            '【纯文本铁律】只能使用 facts 原文里的事实，严禁编造或添加原文未提及的物件或细节。'
             '只返回 {"sentences":[{"index":2,"text":"改写句"}]}，每个给定编号恰好出现一次。',
             {'maxUnits':limit, 'preference':preference, 'lines':[
                 {'index':i + 1, 'text':rows[i]['text'], 'goal':max(1, round(counts[i] * limit / capacity)),
-                 'facts':[{'quote':evidence[key], 'mustSay':core.get(key)} for key in rows[i].get('factIds', [])],
-                 'shots':[shot.get('description','') for shot in rows[i].get('shots', [])]} for i in sorted(selected)]},
+                 'facts':[{'quote':evidence[key], 'mustSay':core.get(key)} for key in rows[i].get('factIds', [])]}
+                for i in sorted(selected)]},
             max_tokens=3000)
         edits = response.get('sentences')
         if not isinstance(edits, list) or any(not isinstance(edit, dict) for edit in edits):
@@ -1370,16 +1528,16 @@ class Editor:
         core = {row['id']:row['text'] for row in outline}
         media = {row['path']:row for row in context.get('media', [])}
         result = self.ask(
-            '按复核意见只修改列出的句子。保留所有 mustSay。省略没有原文或镜头支撑的可选细节，'
-            '保留原文的服务范围、限定和程度。选入新镜头时从 media 提供精确 path。'
-            '开头和咨询结尾沿用原镜头。每句控制在原长度内。'
+            '按复核意见只修改列出的句子。保留所有 mustSay。删去没有机构文字原文支撑的细节（包括仅凭视频画面写出来的物件、扶手、床具、牌匾等），'
+            '保留原文的服务范围、限定和程度，用自然大白话表达，避免篇内重复。'
+            '每句控制在原长度内。'
             '返回 {"sentences":[{"index":0,"text":"改写后的句子"}]}，只用给定的下标。'
-            '没有 mustSay 的正文若属可选细节且没有依据，可返回 text 为空字符串，随后删除该句。',
+            '没有 mustSay 的正文若属可选细节且没有原文依据，可返回 text 为空字符串，随后删除该句。',
             {'feedback':feedback, 'preference':preference, 'requirements':context.get('requirements', ''),
-             'media':{k:v['description'] for k,v in media.items()},
+             'sources': context.get('sources', {}),
              'lines':[{'index':i,'text':rows[i]['text'],'kind':rows[i].get('kind','fact'),
-                       'shots':rows[i]['shots'],'facts':[{'quote':facts[k], 'mustSay':core.get(k)}
-                           for k in rows[i].get('factIds', [])]} for i in indexes]},
+                       'facts':[{'quote':facts[k], 'mustSay':core.get(k)}
+                           for k in rows[i].get('factIds', []) if k in facts]} for i in indexes]},
             max_tokens=3000)
         edits = result.get('sentences')
         if not isinstance(edits, list) or any(not isinstance(edit, dict) for edit in edits):
@@ -1452,26 +1610,28 @@ class Editor:
             '如有共同提纲，核对每条都在实际口播讲全。事实、原文限定、共同要点、用户要求、封面承诺和文画明显错配必须修正。'
         )
         response = self.ask(
-            NARRATOR_CONTEXT + '核对每句口播与事实原文，核对语义及所有限定词。用已有实看素材描述核对文画关系及封面三槽。'
-            '原文概括了同一卖点时，可以举一个已核对的实拍例子；镜头里的扶手或球桌可如实描述，'
-            '不能扩大成所有房间都配备、某种疗法或某种材质性能。纯画面封面标签允许用对应实拍作依据。'
+            NARRATOR_CONTEXT + '核对每句口播与机构文字原文（sources / facts），核对语义及所有限定词。仅用已有实看素材描述核对文画关系及封面三槽。'
+            '【纯文本事实铁律（严禁看视频写口播）】口播中的每一个实体名称、房间设施、物件、活动室牌匾名和服务细节，必须且只能来自机构文字原文（sources）；'
+            '严禁把仅出现在视频/图片画面描述里、但机构文字原文未提及的内容写进口播（例如文字原文只写了“理疗健康室”，绝不允许凭画面加写“摆着按摩床”；文字原文未提及扶手、展板、墙面标语、特定活动室牌匾名等，口播绝不允许提及）。'
+            '纯画面封面三图标签允许用对应实拍画面作依据，但口播台词 100% 只认文字原文！'
             '原文支持的重要服务可用一句简述，并明确是环境背景，勿把普通展柜或康复空间说成该服务的现场。'
             '打回时在审核说明中用 audit 的 sentences[下标] 精确指明需要修改的句子。'
             '环境背景已在分镜备注标注，且口播未把镜头中的场所说成事实现场时，可直接通过，不要求口播念出处或画面说明。'
             '若必讲提纲或原文中的服务、交通、周边医疗、活动室名称在本机构实拍素材中本就无直拍镜头，只要分镜已标 match=context 作院内环境背景且口播未宣称“镜头/画面可见该现场”，不得以“缺少直拍画面/文画关系弱”将 hardChecksPassed 判为 false，有优化建议只写入 styleIssues。'
-            '【四条硬红线】仅当出现以下四类问题之一时，才可将 hardChecksPassed 设为 false 硬打回：'
-            '1）编造原文不存在的事实、数字、机构名或明显事实错误；'
+            '【五条硬红线】只要出现以下五类问题之一，必须将 hardChecksPassed 设为 false 硬打回并精确指出 sentences[下标]：'
+            '1）编造文字原文不存在的事实、数字、机构名、明显事实错误，或把仅出现在视频/图片画面识别里但文字原文未提及的物件/牌匾/设施（如按摩床、扶手、展板等）写进口播；'
             '2）医疗治愈/疗效/改善认知/延缓衰退等夸大或未经核实的效果承诺；'
             '3）口播把仅作环境背景的画面硬说成对应房间或服务正在发生的实拍现场；'
-            '4）漏掉用户明确指定的要求或主题。'
-            '若末句（kind=cta）来自数字人绑定的固定片尾钩子（含广东话口语转换版），其中的出镜人自我介绍、探访系列口径及互动引导属于既定人物设定，不得判为事实错误或硬打回。'
+            '4）漏掉用户明确指定的要求或主题；'
+            '5）篇内相邻句或跨句重复念同一核心事实或近乎相同的句子（如连续两句重复“中央空调和新风系统、居室通透明亮”）。'
+            '若首句（kind=hook）来自工作台固定开头钩子模板库，或末句（kind=cta）来自数字人绑定的固定片尾钩子（含广东话口语转换版），其中的出镜人称呼、探访系列口径及互动引导属于既定模板设定，不得判为事实错误或硬打回。'
             '轻微的口语化缩略（例如把“10分钟即可抵达就医”简说成“10分钟可达”、口语省去“最大程度”等修饰语）、服务清单长短、段落节奏或背景镜头贴合度优化，均属于风格建议，必须将 hardChecksPassed 设为 true，仅写入 styleIssues，不得硬打回。'
             '审核口语质量、覆盖范围、结尾咨询、封面及发布文案。'
-            + coverage_rule + '实拍可呈现的重点展开，缺少对应画面的重要内容一句带过。'
+            + coverage_rule + '缺少对应画面的重要文字内容一句带过并配院内环境背景。'
             '成片时长由工作台按实际语音单独核验；不要凭稿件猜实测秒数。'
-            '区分原文支持的可用设施与当前画面里正在发生的动作。只说可以使用已拍到的设施时，不要求画面有人使用。'
+            '区分原文支持的可用设施与当前画面里正在发生的动作。只说可以使用原文提及的设施时，不要求画面有人使用。'
             '需要修正时，开头先列必须修正的具体下标和原因，已通过的观察省略。'
-            '只有这些均通过，才可将措辞、重复、段落节奏或目标时长单独记为风格问题。'
+            '只有这些均通过，才可将措辞、段落节奏或目标时长单独记为风格问题。'
             'JSON {"ok":true,"hardChecksPassed":true,"note":"具体到口播、事实和素材的审核观察",'
             '"styleIssues":[]}。有任何必须修正的问题，hardChecksPassed 填 false；'
             '只有风格问题时 ok 填 false、hardChecksPassed 填 true、styleIssues 填具体修改建议。\n'

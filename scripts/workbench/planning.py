@@ -46,6 +46,7 @@ class BatchPlanning:
                 'music': task.get('musicTrack', {}),
                 **({'videoMusicTracks': task['videoMusicTracks']} if task.get('videoMusicTracks') else {}),
                 **({'personClosingHooks': task['personClosingHooks']} if task.get('personClosingHooks') else {}),
+                **({'personSpokenNames': task['personSpokenNames']} if task.get('personSpokenNames') else {}),
                 **({'personVoiceDialects': task['personVoiceDialects']} if task.get('personVoiceDialects') else {}),
                 **({'personVisualStyles': task['personVisualStyles']} if task.get('personVisualStyles') else {}),
                 'count': task['count']}
@@ -142,11 +143,18 @@ class BatchPlanning:
         rules = task.get('narrationRules')
         sim_limit = SIMILARITY_LIMIT
         respect_hook = True
+        use_opening_lib = False
         if isinstance(rules, dict):
-            from text_styles import extract_rules
+            from text_styles import extract_opening_hooks, extract_rules
             style_rules, _ = extract_rules(rules)
             sim_limit = style_rules['body']['similarityLimit']
             respect_hook = bool(style_rules['ending'].get('respectPersonHook', True))
+            oh = extract_opening_hooks(rules)
+            use_opening_lib = bool(
+                style_rules['opening'].get('useOpeningHookLibrary', True)
+                and oh.get('enabled')
+                and oh.get('templates')
+            )
         person_id = (task.get('videoSpecs') or [{'person': task.get('person')}])[min(index, max(0, len(task.get('videoSpecs') or [1]) - 1))].get('person')
         has_bound_hook = bool(respect_hook and (task.get('personClosingHooks') or {}).get(person_id))
         lines = [row.get('text','') for row in plan.get('sentences', [])]
@@ -158,7 +166,14 @@ class BatchPlanning:
             effective_budget['minUnits'] = max(60, effective_budget['minUnits'] - 30)
             effective_budget['maxUnits'] = effective_budget['maxUnits'] + 30
         size = budget_issue(script_units(plan), effective_budget)
-        issues = list(narration_issues(lines, rules=rules, skip_banned_last=has_bound_hook).values())
+        issues = list(narration_issues(
+            lines,
+            rules=rules,
+            skip_banned_last=has_bound_hook,
+            institution=task.get('institutionName', ''),
+            skip_first=use_opening_lib,
+            skip_last=has_bound_hook,
+        ).values())
         if size or issues:
             raise ValueError(f'第 {index+1} 条口播未通过。' + ' '.join(x for x in [size,*issues] if x))
         if not allow_soft_budget:

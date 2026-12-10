@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from random import Random
 import re
 import uuid
 from typing import Any
@@ -9,6 +10,42 @@ from typing import Any
 
 DEFAULT_TEXT_STYLE_ID = "standard-guided"
 DEFAULT_CTA = "邀请有意了解参观的家属留言。"
+
+DEFAULT_OPENING_HOOK_TEMPLATES: list[str] = [
+    "有家属问哪家养老院住得比较舒服，今天{人物}带你看看{养老院}。",
+    "正在给家里长辈挑养老院的，今天{人物}带你看看{养老院}。",
+    "想给父母找家省心养老院的，今天{人物}带你看看{养老院}。",
+    "不少子女都在打听养老院怎么选，今天{人物}带你看看{养老院}。",
+    "准备带长辈实地看养老院的，今天{人物}先带你看看{养老院}。",
+    "替家里老人操心养老去处的，今天{人物}带你看看{养老院}。",
+    "想看看现在养老院里面到底怎么样，今天{人物}带你逛逛{养老院}。",
+    "家里长辈想找个舒服地方养老的，今天{人物}带你看看{养老院}。",
+    "一直想给爸妈多对比几家养老院的，今天{人物}带你看看{养老院}。",
+    "给长辈选养老院不知道看啥的，今天{人物}带你实地看看{养老院}。",
+    "有朋友让帮忙多看看靠谱养老院，今天{人物}带你走进{养老院}。",
+    "正在帮家里老人挑居住环境的，今天{人物}带你看看{养老院}。",
+    "想早点给长辈物色合适养老院的，今天{人物}带你看看{养老院}。",
+    "很多家庭都在问养老院怎么挑，今天{人物}带你看看{养老院}。",
+    "打算给父母找个放心养老地方的，今天{人物}带你看看{养老院}。",
+    "想了解养老院真实日常和条件的，今天{人物}带你看看{养老院}。",
+    "最近好多家属在咨询养老院，今天{人物}带你看看{养老院}。",
+    "帮爸妈看养老院怕走弯路的，今天{人物}先带你看看{养老院}。",
+    "想给家里老人找个住得踏实的地方，今天{人物}带你看看{养老院}。",
+    "平时总刷到养老院却没实地看过的，今天{人物}带你走进{养老院}。",
+]
+
+DEFAULT_GLOBAL_OPENING_HOOKS: dict[str, Any] = {
+    "enabled": True,
+    "templates": list(DEFAULT_OPENING_HOOK_TEMPLATES),
+}
+
+PLAIN_SPEECH_GUARD_RULE = (
+    "纯文本事实与大白话铁律："
+    "1）口播中的每一个房间、设施、物件、服务、数字和细节必须且只能来自机构文字原文，严禁编造或提及任何原文没写的内容；"
+    "2）用中老年人和子女平时聊天真会说的大白话，严禁生造晦涩别扭的动补词或书面腔（如“安排得开”“温柔托底”“保驾护航”“品质栖居”“赋能”），"
+    "要把原文里的宣传口号和广告升华句洗成平实具体的事实说明（例如把“空间都安排得开”改成“都有专门的房间/场地很齐全”）；"
+    "3）同一核心事实或同一高频词（如“空调新风”“日常健康”）在全篇只讲一遍，严禁相邻两句重复念同一意思，也不要在同一句里反复出现同一个词。"
+)
 
 PRESET_BANNED_PACKS: dict[str, dict[str, Any]] = {
     "medical": {
@@ -55,6 +92,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
+            "useOpeningHookLibrary": True,
             "openingStyles": ["家属提问", "从具体安排讲起", "直接介绍"],
         },
         "body": {
@@ -89,6 +127,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
+            "useOpeningHookLibrary": True,
             "openingStyles": ["子女焦虑提问", "选院常见困扰", "场景痛点直击"],
         },
         "body": {
@@ -123,6 +162,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
+            "useOpeningHookLibrary": True,
             "openingStyles": ["第一印象切入", "居住细节切入", "帮长辈踩点视角"],
         },
         "body": {
@@ -157,6 +197,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
             "firstSentenceMaxChars": 34,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
+            "useOpeningHookLibrary": True,
             "openingStyles": ["照护需求直切", "分区能力亮点", "就医保障切入"],
         },
         "body": {
@@ -191,6 +232,7 @@ FACTORY_TEXT_STYLES: list[dict[str, Any]] = [
             "firstSentenceMaxChars": 28,
             "requireInstitutionInOpening": True,
             "institutionMentionOnce": True,
+            "useOpeningHookLibrary": True,
             "openingStyles": ["一句话直出卖点", "区位亮点速览", "核心优势快切"],
         },
         "body": {
@@ -288,6 +330,9 @@ def normalize_style_rule(raw: Any, *, fallback: dict[str, Any] | None = None, st
         "institutionMentionOnce": bool(
             raw_opening.get("institutionMentionOnce", base_opening["institutionMentionOnce"])
         ),
+        "useOpeningHookLibrary": bool(
+            raw_opening.get("useOpeningHookLibrary", base_opening.get("useOpeningHookLibrary", True))
+        ),
         "openingStyles": opening_styles,
     }
 
@@ -361,6 +406,101 @@ def normalize_global_banned_words(raw: Any) -> dict[str, Any]:
     return {"enabled": enabled, "action": action, "words": words}
 
 
+def _clean_opening_templates(raw_templates: Any, *, max_items: int = 80, max_len: int = 100) -> list[str]:
+    if isinstance(raw_templates, str):
+        items = re.split(r"[\r\n]+", raw_templates)
+    elif isinstance(raw_templates, list):
+        items = raw_templates
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        line = re.sub(r"\s+", " ", item).strip()[:max_len]
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        out.append(line)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def normalize_global_opening_hooks(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return deepcopy(DEFAULT_GLOBAL_OPENING_HOOKS)
+    enabled = bool(raw.get("enabled", True))
+    if "templates" in raw:
+        templates = _clean_opening_templates(raw.get("templates"))
+    else:
+        templates = list(DEFAULT_OPENING_HOOK_TEMPLATES)
+    return {"enabled": enabled, "templates": templates}
+
+
+def save_global_opening_hooks(cfg: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("全站开头钩子模板库配置格式不正确。")
+    if payload.get("resetDefault") is True:
+        normalized = deepcopy(DEFAULT_GLOBAL_OPENING_HOOKS)
+    else:
+        normalized = normalize_global_opening_hooks(payload)
+        if normalized["enabled"] and not normalized["templates"]:
+            raise ValueError("启用固定开头钩子库时，至少需要保留 1 条开头模板。")
+    cfg.setdefault("settings", {})["opening_hooks"] = normalized
+    return normalized
+
+
+def select_opening_hook_template(templates: list[str] | tuple[str, ...], task_id: str, index: int) -> str:
+    clean = [t.strip() for t in (templates or ()) if isinstance(t, str) and t.strip()]
+    if not clean:
+        return ""
+    ordered = list(clean)
+    Random(f"opening-hook:{task_id}").shuffle(ordered)
+    return ordered[int(index) % len(ordered)]
+
+
+def render_opening_hook(template: str, institution_name: str, person_name: str = "") -> str:
+    text = str(template or "").strip()
+    if not text:
+        return ""
+    raw_inst = str(institution_name or "").strip()
+    spoken_inst = raw_inst
+    prev = None
+    while prev != spoken_inst:
+        prev = spoken_inst
+        spoken_inst = re.sub(r"（[^（）]*）|\([^()]*\)", "", spoken_inst)
+    spoken_inst = spoken_inst.strip() or raw_inst
+    person = re.sub(r"（[^（）]*）|\([^()]*\)", "", str(person_name or "")).strip()
+
+    out = text.replace("{{养老院}}", spoken_inst).replace("{养老院}", spoken_inst)
+    if person:
+        out = out.replace("{{人物}}", person).replace("{人物}", person)
+    else:
+        out = out.replace("今天{{人物}}带", "今天带").replace("今天{人物}带", "今天带")
+        out = out.replace("今天{{人物}}先带", "今天先带").replace("今天{人物}先带", "今天先带")
+        out = out.replace("{{人物}}", "我").replace("{人物}", "我")
+    prev = None
+    while prev != out:
+        prev = out
+        out = re.sub(r"（[^（）]*）|\([^()]*\)", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    if out and out[-1] not in "。！？!?":
+        out += "。"
+    return out
+
+
+def extract_opening_hooks(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract frozen globalOpeningHooks from task['narrationRules']; legacy tasks without it stay disabled."""
+    if not isinstance(snapshot, dict):
+        return {"enabled": False, "templates": []}
+    raw = snapshot.get("globalOpeningHooks")
+    if isinstance(raw, dict):
+        return normalize_global_opening_hooks(raw)
+    return {"enabled": False, "templates": []}
+
+
 def _strip_meta(style: dict[str, Any]) -> dict[str, Any]:
     keys = ("name", "category", "description", "tone", "opening", "body", "ending", "guard")
     return {k: style[k] for k in keys if k in style}
@@ -415,11 +555,13 @@ def load_text_styles_state(cfg: dict[str, Any]) -> dict[str, Any]:
         row["isDefault"] = row["id"] == default_id
 
     banned = normalize_global_banned_words(settings.get("global_banned_words"))
+    opening_hooks = normalize_global_opening_hooks(settings.get("opening_hooks"))
     return {
         "defaultTextStyleId": default_id,
         "textStyles": items,
         "globalBannedWords": banned,
         "bannedWordPacks": list(PRESET_BANNED_PACKS.values()),
+        "globalOpeningHooks": opening_hooks,
     }
 
 
@@ -549,6 +691,7 @@ def freeze_batch_narration_rules(
         merged = deepcopy(base)
         overridden = False
     banned = normalize_global_banned_words((cfg.get("settings") or {}).get("global_banned_words"))
+    opening_hooks = normalize_global_opening_hooks((cfg.get("settings") or {}).get("opening_hooks"))
     return {
         "styleId": base["id"],
         "styleName": base["name"],
@@ -556,6 +699,7 @@ def freeze_batch_narration_rules(
         "overridden": overridden,
         "rules": _strip_meta(merged),
         "globalBannedWords": banned,
+        "globalOpeningHooks": opening_hooks,
     }
 
 
@@ -633,7 +777,12 @@ def find_banned_hits(lines: list[str], banned: dict[str, Any] | None) -> dict[in
     return hits
 
 
-def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: str | None = None) -> str:
+def build_narration_system_prompt(
+    snapshot: dict[str, Any] | None,
+    *,
+    dialect: str | None = None,
+    bound_opening: str | None = None,
+) -> str:
     """Dynamically build the narration drafting system prompt from a frozen rules snapshot."""
     rules, banned = extract_rules(snapshot)
     opening = rules["opening"]
@@ -642,7 +791,7 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     guard = rules["guard"]
 
     parts: list[str] = [
-        f"为长辈和家属写一条养老机构介绍口播，以机构原文为唯一事实依据，让初次听到这家机构的人也能听懂。\n总体口吻：{rules['tone']}",
+        f"为长辈和家属写一条养老机构介绍口播，以机构文字原文为唯一事实依据，让初次听到这家机构的人也能听懂。\n总体口吻：{rules['tone']}",
     ]
     if dialect:
         from voice_dialects import narration_dialect_guidance
@@ -651,35 +800,45 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
             parts.append(dialect_note)
 
     # Opening block
-    first_limit = int(opening["firstSentenceMaxChars"])
-    soft_hi = max(18, min(first_limit - 8, 26))
-    rhythm_example = (
-        "参考节奏（约 22 字，勿照抄原句，须按「本条变化参数」灵活起句）：「今日带大家睇下康宁老年公寓，呢度专做失智照护。」"
-        if dialect == "yue"
-        else "参考节奏（约 21 字，勿照抄原句，须按「本条变化参数」灵活起句）：「家里有失智长辈的，带您看看康宁老年公寓。」"
-    )
-    open_constraints: list[str] = [
-        opening["prompt"],
-        "观众是初次刷到视频，开头必须自带完整前提（先交代给谁看或介绍哪家机构再切入亮点），严禁无前提直接用“先看 XX/再看 XX/接着看……”这类半路插话式过渡词起头。",
-        (
-            f"第 1 句字数锚点：目标 18–{soft_hi} 字，硬上限严禁超过 {first_limit} 字"
-            "（标点不计，程序按首个「。！？!?」切第 1 句，逗号不断句；第 1 句最多用 1 个逗号，不要塞入多个并列亮点或长清单）。"
-        ),
-        rhythm_example,
-    ]
-    if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
-        open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间），且全文只说一次，正文和结尾不重复报院名。")
-    elif opening["requireInstitutionInOpening"]:
-        open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间）。")
-    elif opening["institutionMentionOnce"]:
-        open_constraints.append("「机构口播名」全文只说一次，不要重复报院名。")
-    parts.append("【开头要求】" + " ".join(open_constraints))
-
-    # Body & ending block
     adapt_hook = False
     if dialect:
         from voice_dialects import adapts_closing_hook_for_dialect
         adapt_hook = adapts_closing_hook_for_dialect(dialect)
+    first_limit = int(opening["firstSentenceMaxChars"])
+    soft_hi = max(18, min(first_limit - 8, 26))
+    if bound_opening:
+        if adapt_hook:
+            open_constraints = [
+                f"第 1 段只写 1 句短句（即数字人出场句）：必须以「固定开头钩子」为蓝本，严格保留人物称呼、机构口播名与原意，自然转为地道广东话（粤语）口语（禁括号）；第 2 段直接承接介绍机构核心特点，正文和结尾不重复报院名。",
+            ]
+        else:
+            open_constraints = [
+                "第 1 段只写 1 句短句（即数字人出场句）：必须原样使用输入中的「固定开头钩子」，一字不改；第 2 段直接自然承接介绍这家机构的核心特点，正文和结尾不重复报院名。",
+            ]
+    else:
+        rhythm_example = (
+            "参考节奏（约 22 字，勿照抄原句，须按「本条变化参数」灵活起句）：「今日带大家睇下康宁老年公寓，呢度专做失智照护。」"
+            if dialect == "yue"
+            else "参考节奏（约 21 字，勿照抄原句，须按「本条变化参数」灵活起句）：「家里有失智长辈的，带您看看康宁老年公寓。」"
+        )
+        open_constraints = [
+            opening["prompt"],
+            "观众是初次刷到视频，开头必须自带完整前提（先交代给谁看或介绍哪家机构再切入亮点），严禁无前提直接用“先看 XX/再看 XX/接着看……”这类半路插话式过渡词起头。",
+            (
+                f"第 1 句字数锚点：目标 18–{soft_hi} 字，硬上限严禁超过 {first_limit} 字"
+                "（标点不计，程序按首个「。！？!?」切第 1 句，逗号不断句；第 1 句最多用 1 个逗号，不要塞入多个并列亮点或长清单）。"
+            ),
+            rhythm_example,
+        ]
+        if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
+            open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间），且全文只说一次，正文和结尾不重复报院名。")
+        elif opening["requireInstitutionInOpening"]:
+            open_constraints.append("须在第 1 段直接自然说出输入中的「机构口播名」（原样使用，不要加括号，也不要把地名插进机构口播名中间）。")
+        elif opening["institutionMentionOnce"]:
+            open_constraints.append("「机构口播名」全文只说一次，不要重复报院名。")
+    parts.append("【开头要求】" + " ".join(open_constraints))
+
+    # Body & ending block
     if ending["respectPersonHook"]:
         end_tail = (
             "若「咨询引导」为固定片尾钩子，最后一段须保留人物称呼、数字、引流关键词与原意并转为地道广东话（粤语）口语（禁括号），字数计入全稿；全稿只需这一句结尾，倒数第 2 段只讲机构事实，严禁再写额外收尾或咨询引导。"
@@ -697,7 +856,7 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     parts.append(f"【正文要求】{body['prompt']} {tiered_body_guide}\n【结尾要求】{body_cta_note}{ending['prompt']}{end_tail}")
 
     # Hard guardrails & length
-    guard_lines: list[str] = []
+    guard_lines: list[str] = [PLAIN_SPEECH_GUARD_RULE]
     if guard["forbidParentheses"]:
         guard_lines.append(
             "严禁使用任何中英文括号；若机构名或原文带括号说明（例如「某养老院（XX分院）」），口播直接省略括号及括号内文字（只念「某养老院」），需交代地名或补充信息时用正常语句自然说出。"
@@ -716,7 +875,12 @@ def build_narration_system_prompt(snapshot: dict[str, Any] | None, *, dialect: s
     return "\n\n".join(parts)
 
 
-def build_narration_repair_prompt(snapshot: dict[str, Any] | None, *, dialect: str | None = None) -> str:
+def build_narration_repair_prompt(
+    snapshot: dict[str, Any] | None,
+    *,
+    dialect: str | None = None,
+    bound_opening: str | None = None,
+) -> str:
     """Dynamically build the local repair system prompt aligned with the frozen rules snapshot."""
     rules, banned = extract_rules(snapshot)
     opening = rules["opening"]
@@ -732,31 +896,42 @@ def build_narration_repair_prompt(snapshot: dict[str, Any] | None, *, dialect: s
         if dialect_note:
             lines.append(dialect_note)
 
+    adapt_hook = False
+    if dialect:
+        from voice_dialects import adapts_closing_hook_for_dialect
+        adapt_hook = adapts_closing_hook_for_dialect(dialect)
     first_limit = int(opening["firstSentenceMaxChars"])
     soft_hi = max(18, min(first_limit - 8, 26))
-    open_notes: list[str] = [
-        (
-            f"若改第 1 段，只写 1 句短句（目标 18–{soft_hi} 字，硬上限 {first_limit} 字；"
-            "程序按首个「。！？!?」切第 1 句，逗号不断句，最多用 1 个逗号），"
-            "自带完整前提，严禁无前提用“先看/再看/接着看……”起头"
-        ),
-        "若第 1 段字数偏紧，把原开头里的区位、数字、照护对象清单或多余亮点顺移到第 2 段承接，不要硬塞在第 1 句里",
-    ]
-    if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
-        open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字），正文与结尾不重复院名")
-    elif opening["requireInstitutionInOpening"]:
-        open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字）")
-    elif opening["institutionMentionOnce"]:
-        open_notes.append("机构口播名全文只说一次")
+    if bound_opening:
+        open_notes = [
+            "第 1 段绑定了固定开头钩子，须保留人物称呼、机构口播名与原意并保持地道广东话（粤语）口语"
+            if adapt_hook
+            else "第 1 段为固定开头钩子，原样保留不得改写"
+        ]
+    else:
+        open_notes = [
+            (
+                f"若改第 1 段，只写 1 句短句（目标 18–{soft_hi} 字，硬上限 {first_limit} 字；"
+                "程序按首个「。！？!?」切第 1 句，逗号不断句，最多用 1 个逗号），"
+                "自带完整前提，严禁无前提用“先看/再看/接着看……”起头"
+            ),
+            "若第 1 段字数偏紧，把原开头里的区位、数字、照护对象清单或多余亮点顺移到第 2 段承接，不要硬塞在第 1 句里",
+        ]
+        if opening["requireInstitutionInOpening"] and opening["institutionMentionOnce"]:
+            open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字），正文与结尾不重复院名")
+        elif opening["requireInstitutionInOpening"]:
+            open_notes.append("第 1 段自然说出机构口播名（省略括号及括号内文字）")
+        elif opening["institutionMentionOnce"]:
+            open_notes.append("机构口播名全文只说一次")
     lines.append("【开头修订】" + "；".join(open_notes) + "。")
 
     lines.append(
         "【字数与删改策略】替回原稿后须落在「替换段落字数」允许区间内（不得超出合计最多）。"
         "不要按比例平均缩水各段：已简练的短段可原样保留或微调，优先大刀阔斧压缩字数多、并列举例多或套话多的正文长段（同类留 2–3 个代表项，允许舍弃不超过规则上限的次要要点）；偏短时补充有原文依据的具体细节。"
-        "保留适用对象、服务条件与本条切入方式，正文不重复开头已讲过的事实。"
+        "保留适用对象、服务条件与本条切入方式，正文不重复开头或其他段落已讲过的事实。"
     )
 
-    guard_items: list[str] = []
+    guard_items: list[str] = [PLAIN_SPEECH_GUARD_RULE]
     if guard["forbidParentheses"]:
         guard_items.append("严禁出现任何中英文括号")
     if guard["forbidReportTone"]:
@@ -765,10 +940,6 @@ def build_narration_repair_prompt(snapshot: dict[str, Any] | None, *, dialect: s
         guard_items.append("中间正文段不插留言/评论/私信引导")
     if banned.get("enabled") and banned.get("words"):
         guard_items.append("禁词黑名单：" + "、".join(banned["words"]))
-    adapt_hook = False
-    if dialect:
-        from voice_dialects import adapts_closing_hook_for_dialect
-        adapt_hook = adapts_closing_hook_for_dialect(dialect)
     if ending["respectPersonHook"]:
         guard_items.append(
             "结尾留单一咨询动作；若绑定固定片尾钩子，保留人物称呼、数字、引流关键词与原意并保持地道广东话（粤语）口语"

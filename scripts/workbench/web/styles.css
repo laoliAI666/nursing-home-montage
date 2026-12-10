@@ -723,6 +723,7 @@ dialog.style-suite-picker-dialog {
 }
 
 /* Text Style Presets Grid & Cards (风格库 · 文本风格) */
+.ts-global-opening-bar,
 .ts-global-banned-bar {
   display: flex;
   align-items: center;
@@ -733,7 +734,65 @@ dialog.style-suite-picker-dialog {
   border: 1px solid #cddbc8;
   border-radius: 12px;
   padding: 13px 16px;
+  margin-bottom: 12px;
+}
+.ts-global-banned-bar {
   margin-bottom: 18px;
+}
+.ts-global-opening-bar code,
+.ts-oh-body code {
+  background: #e6efe2;
+  color: #1f4c35;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+.ts-opening-hooks-dialog {
+  width: min(840px, 94vw);
+}
+.ts-oh-body {
+  padding: 16px 20px;
+  max-height: 66vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ts-oh-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ts-oh-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.ts-oh-idx {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #eaf2e6;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 7px;
+}
+.ts-oh-fields {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ts-oh-preview {
+  font-size: 12px;
+  color: var(--muted);
+  padding-left: 2px;
 }
 .ts-global-banned-info {
   display: flex;

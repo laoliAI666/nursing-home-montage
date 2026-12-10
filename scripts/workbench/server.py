@@ -588,6 +588,7 @@ class App:
             "preferences": {"music": cfg.get("settings", {}).get("music", {}).get("enabled", True), "coverHeader": cfg.get("settings", {}).get("cover", {}).get("header_text", ""), "coverTemplate": default_cover, "videoStyle": default_video, "textStyle": ts_state["defaultTextStyleId"]},
             "globalBannedWords": ts_state["globalBannedWords"] if can_settings else {"enabled": ts_state["globalBannedWords"]["enabled"], "action": ts_state["globalBannedWords"]["action"], "count": len(ts_state["globalBannedWords"]["words"])},
             "bannedWordPacks": ts_state["bannedWordPacks"] if can_settings else [],
+            "globalOpeningHooks": ts_state["globalOpeningHooks"],
             "publish": pub_settings,
             "brand": self.brand_state(cfg),
             "agent": self.agent_state(),
@@ -632,6 +633,7 @@ class App:
             "textStyles": ts_state["textStyles"],
             "globalBannedWords": ts_state["globalBannedWords"],
             "bannedWordPacks": ts_state["bannedWordPacks"],
+            "globalOpeningHooks": ts_state["globalOpeningHooks"],
             "demoAssets": {
                 "host": "/media/style-demo/virtual-host.png",
                 "room": "/media/style-demo/scene-room.jpg",
@@ -684,6 +686,14 @@ class App:
             saved = _save_bw(cfg, values)
             self.pc.write(self.pc.directory() / "project.json", cfg)
         return {"globalBannedWords": saved, "styles": self.styles_state(), "config": self.config()}
+
+    def save_global_opening_hooks(self, values):
+        from text_styles import save_global_opening_hooks as _save_oh
+        with self.transaction():
+            cfg = self.pc.load()
+            saved = _save_oh(cfg, values)
+            self.pc.write(self.pc.directory() / "project.json", cfg)
+        return {"globalOpeningHooks": saved, "styles": self.styles_state(), "config": self.config()}
 
     def set_default_style(self, values):
         with self.transaction():
@@ -1248,6 +1258,13 @@ class App:
         person_hooks = {pid: hook for pid in ordered_person_ids if pid in profiles and (hook := person_closing_hook(profiles[pid]))}
         if person_hooks:
             task['personClosingHooks'] = person_hooks
+        person_spoken_names = {
+            pid: spoken_name
+            for pid in ordered_person_ids
+            if pid in profiles and (spoken_name := str(profiles[pid].get('spoken_name') or profiles[pid].get('name') or '').strip())
+        }
+        if person_spoken_names:
+            task['personSpokenNames'] = person_spoken_names
         person_dialects = {pid: d for pid in ordered_person_ids if pid in profiles and (d := str(profiles[pid].get('voice_dialect') or '').strip())}
         if person_dialects:
             task['personVoiceDialects'] = person_dialects
@@ -1295,6 +1312,8 @@ class App:
             task_settings['videoMusicTracks'] = {pid: {'enabled': True, 'resource': row['resource'], 'id': row['id'], 'name': row['name']} for pid, row in task['videoMusicTracks'].items()}
         if task.get('personClosingHooks'):
             task_settings['personClosingHooks'] = task['personClosingHooks']
+        if task.get('personSpokenNames'):
+            task_settings['personSpokenNames'] = task['personSpokenNames']
         if task.get('personVoiceDialects'):
             task_settings['personVoiceDialects'] = task['personVoiceDialects']
         if task.get('personVisualStyles'):
@@ -2433,6 +2452,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "styles.text_manage")
                 res = self.app.delete_text_style(v)
                 self.app.auth.log_audit(actor, action="styles.text_delete", resource_type="text_style", resource_id=str(v.get("id") or ""), summary=f"删除自定义文本风格「{res.get('name', '')}」", ip=ip)
+                return self.reply(200, res)
+            if url.path == "/api/styles/opening-hooks":
+                self.require_perm(actor, "styles.text_manage")
+                res = self.app.save_global_opening_hooks(v)
+                oh = res["globalOpeningHooks"]
+                self.app.auth.log_audit(actor, action="styles.opening_hooks_update", resource_type="settings", summary=f"更新全站固定开头钩子库（{'已启用' if oh['enabled'] else '已停用'}，共 {len(oh['templates'])} 条）", ip=ip)
                 return self.reply(200, res)
             if url.path == "/api/settings/banned-words":
                 self.require_perm(actor, "settings.update")

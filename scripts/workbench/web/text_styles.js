@@ -30,6 +30,18 @@
     return { enabled: true, action: 'repair', words: [], count: bw?.count || 0 };
   }
 
+  function currentOpeningHooks() {
+    const oh = state?.styles?.globalOpeningHooks || state?.config?.globalOpeningHooks;
+    if (oh && Array.isArray(oh.templates)) return oh;
+    return { enabled: true, templates: [] };
+  }
+
+  function previewOpeningTemplate(tpl, person = '梅子', inst = '椿萱茂老年公寓') {
+    return String(tpl || '')
+      .replace(/\{\{养老院\}\}|\{养老院\}/g, inst)
+      .replace(/\{\{人物\}\}|\{人物\}/g, person);
+  }
+
   function bannedWordPacks() {
     return state?.styles?.bannedWordPacks || state?.config?.bannedWordPacks || [];
   }
@@ -76,8 +88,22 @@
   window.renderTextStylesBanner = function renderTextStylesBanner() {
     const bw = currentBannedWords();
     const count = Array.isArray(bw.words) ? bw.words.length : (bw.count || 0);
+    const oh = currentOpeningHooks();
+    const ohCount = Array.isArray(oh.templates) ? oh.templates.length : 0;
+    const sampleHook = ohCount ? previewOpeningTemplate(oh.templates[0]) : '';
     const canSettings = hasP('settings.read') || hasP('settings.update');
-    return `<div class="ts-global-banned-bar">
+    const canManage = hasP('styles.text_manage');
+    return `<div class="ts-global-opening-bar">
+      <div class="ts-global-banned-info">
+        ${icon('spark')}
+        <div>
+          <strong>全站固定开头钩子库：${oh.enabled ? `已启用（共 ${ohCount} 条默认开场 · 所有数字人共用）` : `已停用（库内保留 ${ohCount} 条）`}</strong>
+          <small>批量出片自动轮换并替换 <code>{人物}</code> 与 <code>{养老院}</code>，杜绝突兀或割裂开场${sampleHook ? ` · 示例：「${E(sampleHook)}」` : ''}。</small>
+        </div>
+      </div>
+      <button type="button" class="secondary" data-action="manage-opening-hooks">${canManage ? '管理开头钩子库' : '查看开头钩子库'}</button>
+    </div>
+    <div class="ts-global-banned-bar">
       <div class="ts-global-banned-info">
         ${icon('shield')}
         <div>
@@ -88,6 +114,142 @@
       ${canSettings ? `<a class="secondary" href="#settings/banned-words">去设置违禁词 ${icon('arrow-right')}</a>` : ''}
     </div>`;
   };
+
+  function openOpeningHooksModal() {
+    const canEdit = hasP('styles.text_manage');
+    const draft = deepClone(currentOpeningHooks());
+    if (!Array.isArray(draft.templates)) draft.templates = [];
+
+    const dialog = document.createElement('dialog');
+    dialog.className = 'style-dialog ts-modal-dialog ts-opening-hooks-dialog';
+    const close = () => { dialog.close(); dialog.remove(); };
+
+    function renderDialog() {
+      const dis = canEdit ? '' : 'disabled';
+      dialog.innerHTML = `
+        <div class="style-dialog-head">
+          <h2>全站固定开头钩子库 <span class="ts-chip is-builtin">所有数字人共用 · 共 ${draft.templates.length} 条</span></h2>
+          <button type="button" data-close aria-label="关闭">${icon('close')}</button>
+        </div>
+        <div class="ts-oh-body">
+          <div class="ts-sec-card">
+            <div class="switch-row" style="margin-top:0">
+              <label>
+                <strong>启用固定开头钩子库（推荐开启）</strong>
+                <small class="ts-sw-desc">开启后，多条视频自动轮换下方句式并替换 <code>{人物}</code>（当前数字人）与 <code>{养老院}</code>（当前机构口播名），第 1 句原样锁定。</small>
+              </label>
+              <input type="checkbox" class="switch" id="oh-enabled" ${draft.enabled ? 'checked' : ''} ${dis}>
+            </div>
+            ${canEdit ? `<div class="ts-tag-input-row" style="margin-top:12px">
+              <input class="input" id="oh-new-input" maxlength="100" placeholder="输入新的开头模板，使用 {人物} 和 {养老院} 占位，例如：有家属问养老院怎么选，今天{人物}带你看看{养老院}。">
+              <button type="button" class="secondary ts-btn-sm" id="oh-add-btn">添加模板</button>
+            </div>` : ''}
+          </div>
+          <div class="ts-sec-card">
+            <div class="label-row" style="margin-bottom:8px">
+              <label class="field-label" style="margin:0">当前钩子列表（共 ${draft.templates.length} 条，每条支持占位符 <code>{人物}</code> / <code>{养老院}</code>）</label>
+              <span class="subtle">实时预览按「梅子」+「椿萱茂老年公寓」展示</span>
+            </div>
+            <div class="ts-oh-list">
+              ${draft.templates.length ? draft.templates.map((tpl, idx) => `
+                <div class="ts-oh-row">
+                  <span class="ts-oh-idx">${idx + 1}</span>
+                  <div class="ts-oh-fields">
+                    <input class="input ts-oh-input" data-oh-edit="${idx}" maxlength="100" value="${E(tpl)}" ${dis}>
+                    <small class="ts-oh-preview" data-oh-preview="${idx}">预览：${E(previewOpeningTemplate(tpl))}</small>
+                  </div>
+                  ${canEdit ? `<button type="button" class="text-button ts-btn-danger" data-oh-rm="${idx}" aria-label="删除第 ${idx + 1} 条">删除</button>` : ''}
+                </div>
+              `).join('') : '<p class="subtle">暂无开头模板，请添加或恢复默认 20 条。</p>'}
+            </div>
+          </div>
+        </div>
+        <div class="ts-modal-foot">
+          <div class="ts-modal-foot-left">
+            ${canEdit ? '<button type="button" class="secondary ts-btn-sm ts-btn-warn" id="oh-reset-btn">恢复默认 20 条</button>' : ''}
+            <span class="inline-error" data-oh-error role="alert"></span>
+          </div>
+          <div class="ts-modal-foot-right">
+            <button type="button" class="secondary" data-close>${canEdit ? '取消' : '关闭'}</button>
+            ${canEdit ? '<button type="button" class="primary" id="oh-save-btn">保存开头钩子库</button>' : ''}
+          </div>
+        </div>`;
+
+      dialog.querySelectorAll('[data-close]').forEach(b => { b.onclick = close; });
+      dialog.querySelector('#oh-enabled')?.addEventListener('change', e => {
+        draft.enabled = e.target.checked;
+      });
+      const addTpl = () => {
+        const inp = dialog.querySelector('#oh-new-input');
+        const val = (inp?.value || '').trim();
+        if (!val) return;
+        if (!draft.templates.includes(val)) draft.templates.push(val.slice(0, 100));
+        renderDialog();
+      };
+      dialog.querySelector('#oh-add-btn')?.addEventListener('click', addTpl);
+      dialog.querySelector('#oh-new-input')?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); addTpl(); }
+      });
+      dialog.querySelectorAll('[data-oh-edit]').forEach(inp => {
+        inp.addEventListener('input', () => {
+          const idx = Number(inp.dataset.ohEdit);
+          draft.templates[idx] = inp.value;
+          const prevEl = dialog.querySelector(`[data-oh-preview="${idx}"]`);
+          if (prevEl) prevEl.textContent = `预览：${previewOpeningTemplate(inp.value)}`;
+        });
+      });
+      dialog.querySelectorAll('[data-oh-rm]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          draft.templates.splice(Number(btn.dataset.ohRm), 1);
+          renderDialog();
+        });
+      });
+      dialog.querySelector('#oh-reset-btn')?.addEventListener('click', async e => {
+        const errEl = dialog.querySelector('[data-oh-error]');
+        if (errEl) errEl.textContent = '';
+        await busy(e.currentTarget, async () => {
+          try {
+            const res = await api('/api/styles/opening-hooks', { resetDefault: true });
+            state.styles = res.styles;
+            state.config = res.config;
+            draft.enabled = res.globalOpeningHooks.enabled;
+            draft.templates = deepClone(res.globalOpeningHooks.templates);
+            renderDialog();
+            notify(`已恢复默认 ${draft.templates.length} 条开头钩子`);
+            if (route === 'styles') renderStylesPage();
+          } catch (err) {
+            if (errEl) errEl.textContent = err.message;
+          }
+        });
+      });
+      dialog.querySelector('#oh-save-btn')?.addEventListener('click', async e => {
+        const errEl = dialog.querySelector('[data-oh-error]');
+        if (errEl) errEl.textContent = '';
+        const cleaned = draft.templates.map(x => String(x || '').trim()).filter(Boolean);
+        if (draft.enabled && !cleaned.length) {
+          if (errEl) errEl.textContent = '启用固定开头钩子库时，至少需要保留 1 条开头模板';
+          return;
+        }
+        await busy(e.currentTarget, async () => {
+          try {
+            const res = await api('/api/styles/opening-hooks', { enabled: draft.enabled, templates: cleaned });
+            state.styles = res.styles;
+            state.config = res.config;
+            notify(`已保存全站固定开头钩子库（共 ${res.globalOpeningHooks.templates.length} 条）`);
+            close();
+            if (route === 'styles') renderStylesPage();
+          } catch (err) {
+            if (errEl) errEl.textContent = err.message;
+          }
+        });
+      });
+    }
+
+    document.body.append(dialog);
+    dialog.showModal();
+    dialog.addEventListener('click', e => { if (e.target === dialog) close(); });
+    renderDialog();
+  }
 
   function textStyleCardHtml(entry) {
     const canManage = hasP('styles.text_manage');
@@ -179,7 +341,7 @@
     const isBatch = mode === 'batch-override';
     const isNew = mode === 'global-new';
     const draft = deepClone(source);
-    if (!draft.opening) draft.opening = { prompt: '', firstSentenceMaxChars: 34, requireInstitutionInOpening: true, institutionMentionOnce: true, openingStyles: ['家属提问', '从具体安排讲起', '直接介绍'] };
+    if (!draft.opening) draft.opening = { prompt: '', firstSentenceMaxChars: 34, requireInstitutionInOpening: true, institutionMentionOnce: true, useOpeningHookLibrary: true, openingStyles: ['家属提问', '从具体安排讲起', '直接介绍'] };
     if (!draft.body) draft.body = { prompt: '', omissionLimit: 2, wordCountMode: 'auto', minChars: 195, maxChars: 245, similarityLimit: 90 };
     if (!draft.ending) draft.ending = { prompt: '', defaultCta: '邀请有意了解参观的家属留言。', respectPersonHook: true };
     if (!draft.guard) draft.guard = { forbidParentheses: true, forbidReportTone: true, forbidBodyCta: true };
@@ -276,8 +438,12 @@
             <textarea class="input ts-textarea" data-bind="opening.prompt" rows="4" maxlength="800" ${dis}>${E(op.prompt || '')}</textarea>
           </div>
           <div class="ts-sec-card">
-            <h3>开场节奏与养老院名字规则</h3>
-            <div class="form-group">
+            <h3>固定开头钩子库与开场节奏</h3>
+            <div class="switch-row" style="margin-top:0">
+              <label><strong>优先使用全站固定开头钩子库（自动替换 {人物} 与 {养老院}，推荐开启）${helpTip('开了之后怎么运作？', '出片时直接从全站 20 条固定开头句式里轮换选取，自动填入当前数字人和养老院名字，不再让 AI 即兴编开头，避免突兀和衔接割裂。')}</strong><small class="ts-sw-desc">关闭后才会按下方自由开场指令与切入方式由 AI 自行写开头</small></label>
+              <input class="switch" type="checkbox" data-bind-bool="opening.useOpeningHookLibrary" ${op.useOpeningHookLibrary !== false ? 'checked' : ''} ${dis}>
+            </div>
+            <div class="form-group" style="margin-top:12px">
               <div class="label-row">
                 <label class="field-label">开场第一句话最长多少字${helpTip('为什么要限制第一句字数？', '开头第一句是数字人出镜讲完就退场的话。如果写太长，数字人会讲超 10 秒显得拖沓；建议 24–34 字（朗读约 6–9 秒）最自然。')}</label>
                 <strong data-first-max-label>${E(charsToSecLabel(op.firstSentenceMaxChars))}</strong>
@@ -592,6 +758,11 @@
   }, true);
 
   document.addEventListener('click', async e => {
+    const manageOhBtn = e.target.closest('[data-action="manage-opening-hooks"]');
+    if (manageOhBtn) {
+      openOpeningHooksModal();
+      return;
+    }
 
     const newBtn = e.target.closest('[data-action="new-text-style"]');
     if (newBtn) {

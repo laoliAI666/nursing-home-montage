@@ -502,6 +502,50 @@ class Production:
         item = (ch.get('library') or {}).get(default_id) if default_id else None
         return str(item.get('text') or '').strip() if isinstance(item, dict) else ''
 
+    def person_spoken_name_for(self, task, index):
+        specs = task.get('videoSpecs') or [{'person': task['person'], 'personName': task.get('personName', '')}] * task['count']
+        spec = specs[index] if 0 <= index < len(specs) and isinstance(specs[index], dict) else {}
+        person_id = spec.get('person') or task.get('person')
+        names = task.get('personSpokenNames') or {}
+        if person_id and person_id in names and str(names[person_id] or '').strip():
+            return str(names[person_id]).strip()
+        if str(spec.get('personName') or '').strip():
+            return str(spec['personName']).strip()
+        if person_id:
+            try:
+                person = self.app.pc.load().get('people', {}).get(person_id) or {}
+                spoken = str(person.get('spoken_name') or person.get('name') or '').strip()
+                if spoken:
+                    return spoken
+            except Exception:
+                pass
+        return ''
+
+    def opening_hook_for(self, task, index, institution_name=''):
+        if task.get('revisedNarration'):
+            return ''
+        rules = task.get('narrationRules')
+        if not isinstance(rules, dict):
+            return ''
+        from text_styles import (
+            extract_opening_hooks,
+            extract_rules,
+            render_opening_hook,
+            select_opening_hook_template,
+        )
+        style_rules, _ = extract_rules(rules)
+        if not style_rules['opening'].get('useOpeningHookLibrary', True):
+            return ''
+        opening_hooks = extract_opening_hooks(rules)
+        if not opening_hooks.get('enabled') or not opening_hooks.get('templates'):
+            return ''
+        tpl = select_opening_hook_template(opening_hooks['templates'], str(task.get('id') or ''), index)
+        if not tpl:
+            return ''
+        inst = str(institution_name or task.get('institutionName') or '').strip()
+        person_name = self.person_spoken_name_for(task, index)
+        return render_opening_hook(tpl, inst, person_name)
+
     def voice_dialect_for(self, task, index):
         specs = task.get('videoSpecs') or [{'person': task['person']}] * task['count']
         person_id = specs[index]['person'] if 0 <= index < len(specs) else task.get('person')
@@ -523,9 +567,16 @@ class Production:
         rules = task.get('narrationRules')
         draft_budget = draft_budget_window(budget, rules=rules)
         bound_hook = self.closing_hook_for(task, index)
+        bound_opening = self.opening_hook_for(task, index, context.get('institutionName') or task.get('institutionName') or '')
+        person_spoken_name = self.person_spoken_name_for(task, index)
         bound_dialect = self.voice_dialect_for(task, index)
-        from voice_dialects import adapts_closing_hook_for_dialect, cantonese_hook_adaptation_issue
+        from voice_dialects import (
+            adapts_closing_hook_for_dialect,
+            cantonese_hook_adaptation_issue,
+            cantonese_opening_adaptation_issue,
+        )
         adapt_hook = bool(bound_hook and adapts_closing_hook_for_dialect(bound_dialect))
+        adapt_opening = bool(bound_opening and adapts_closing_hook_for_dialect(bound_dialect))
         prior = [paragraphs(self.read(folder/item['plan'])) for item in items]
         receipt = (folder or self.job)/f'narration-draft-{index + 1:04d}.json'
         log = self.read(receipt, {'firstReturn':None,'repairs':0})
@@ -578,19 +629,32 @@ class Production:
             prompt_options['rules'] = rules
         if bound_hook:
             prompt_options['closing_hook'] = bound_hook
+        if bound_opening:
+            prompt_options['opening_hook'] = bound_opening
+        if person_spoken_name:
+            prompt_options['person_name'] = person_spoken_name
         if bound_dialect:
             prompt_options['dialect'] = bound_dialect
         if complete:
             log['variation'] = variation
+            if bound_opening:
+                log['openingHook'] = bound_opening
 
         def apply_bound_hook(parts):
-            if bound_hook and parts:
+            out = list(parts)
+            if bound_opening and out:
+                if adapt_opening:
+                    if not str(out[0] or '').strip():
+                        out[0] = bound_opening
+                else:
+                    out[0] = bound_opening
+            if bound_hook and out:
                 if adapt_hook:
-                    if not str(parts[-1] or '').strip():
-                        return [*parts[:-1], bound_hook]
-                    return list(parts)
-                return [*parts[:-1], bound_hook]
-            return list(parts)
+                    if not str(out[-1] or '').strip():
+                        out[-1] = bound_hook
+                else:
+                    out[-1] = bound_hook
+            return out
 
         def paragraph_sizes(parts):
             return [script_units({'sentences': [{'text': text}]}) for text in parts]
@@ -604,13 +668,24 @@ class Production:
             self.write(receipt, log)
 
         def issues_for(parts):
-            style = narration_issues(parts, rules=rules, skip_banned_last=bool(bound_hook))
+            lock_open = bool(bound_opening and not adapt_opening)
+            lock_close = bool(bound_hook and not adapt_hook)
+            style = narration_issues(
+                parts,
+                rules=rules,
+                skip_banned_last=bool(bound_hook),
+                institution=context.get('institutionName', ''),
+                skip_first=lock_open,
+                skip_last=lock_close,
+            )
             notes = list(style.values())
             positions = set(style)
             forbid_body_cta = True if not style_rules else bool(style_rules['guard'].get('forbidBodyCta', True))
             req_open_name = True if not style_rules else bool(style_rules['opening'].get('requireInstitutionInOpening', True))
             mention_once = True if not style_rules else bool(style_rules['opening'].get('institutionMentionOnce', True))
             first_sent_limit = 34 if not style_rules else int(style_rules['opening'].get('firstSentenceMaxChars', 34))
+            if bound_opening:
+                first_sent_limit = max(first_sent_limit, len(spoken_characters(bound_opening)) + (6 if adapt_opening else 0))
             sim_limit = SIMILARITY_LIMIT if not style_rules else int(style_rules['body'].get('similarityLimit', SIMILARITY_LIMIT))
             if forbid_body_cta:
                 cta_re = re.compile(r'欢迎留言|留言了解|评论区(?:扣|留)|预约参观|私信(?:我|了解)')
@@ -623,15 +698,15 @@ class Production:
             if complete and name:
                 body_parts = parts[:-1] if bound_hook and len(parts) > 1 else parts
                 mentions = [index for index, part in enumerate(body_parts) if name in spoken_characters(part)]
-                if req_open_name and (not mentions or mentions[0] != 0):
+                if req_open_name and not lock_open and (not mentions or mentions[0] != 0):
                     notes.append(f'开头第 1 段须直接说出机构口播名「{spoken_inst}」（不要带括号，也不要把括号内的地名插在机构名中间）。')
                     positions.add(0)
                 if mention_once and sum(spoken_characters(part).count(name) for part in body_parts) > 1:
                     notes.append('机构名称只说一次，保留开头的介绍。')
                     positions.update(index for index in mentions[1:])
-                    if len(mentions) == 1 and mentions[0] == 0:
+                    if not lock_open and len(mentions) == 1 and mentions[0] == 0:
                         positions.add(0)
-            if complete and parts:
+            if complete and parts and not lock_open:
                 first_sent = re.split(r'[。！？!?]', parts[0], maxsplit=1)[0]
                 first_sent_chars = len(spoken_characters(first_sent))
                 if first_sent_chars > first_sent_limit:
@@ -654,7 +729,7 @@ class Production:
                 middle = range(1, len(parts) - 1)
                 count = len(middle) if abs(goal-total) > 28 else 2
                 if complete and abs(total - goal) <= 24:
-                    if total > goal and sizes[0] > max(40, draft_budget['sections']['hook'] + 14):
+                    if not lock_open and total > goal and sizes[0] > max(40, draft_budget['sections']['hook'] + 14):
                         positions.add(0)
                     else:
                         positions.add(max(middle, key=sizes.__getitem__))
@@ -662,7 +737,7 @@ class Production:
                     positions.update(sorted(middle, key=sizes.__getitem__,reverse=total > goal)[:count])
                     if complete and total > goal:
                         # Compress middle body paragraphs first; only pull opening paragraph when clearly bloated.
-                        if sizes[0] > max(40, draft_budget['sections']['hook'] + 14):
+                        if not lock_open and sizes[0] > max(40, draft_budget['sections']['hook'] + 14):
                             positions.add(0)
                         if not bound_hook and sizes[-1] > draft_budget['sections']['cta']:
                             positions.add(len(sizes) - 1)
@@ -670,15 +745,21 @@ class Production:
                 match = similarity_issue(parts[:-1], previous, context['institutionName'], limit=sim_limit)
                 if match:
                     similarity, repeated = match
-                    positions.update(repeated or range(0, len(parts) - 1))
+                    positions.update(repeated or range(1 if lock_open else 0, len(parts) - 1))
                     sections = '、'.join(str(i + 1) for i in repeated)
                     notes.append(f'正文和本批已有稿的相似度为 {similarity:.1f}%，达到 {sim_limit}%。'
                                  f'重新组织第 {sections or "已指定"} 段的句式和衔接，保持事实和顺序。')
+            if adapt_opening and parts:
+                if open_issue := cantonese_opening_adaptation_issue(parts[0], bound_opening, bound_dialect):
+                    notes.append(open_issue)
+                    positions.add(0)
             if adapt_hook and parts:
                 if hook_issue := cantonese_hook_adaptation_issue(parts[-1], bound_hook, bound_dialect):
                     notes.append(hook_issue)
                     positions.add(len(parts) - 1)
-            if bound_hook and not adapt_hook and len(parts) > 1:
+            if lock_open and len(parts) > 1:
+                positions.discard(0)
+            if lock_close and len(parts) > 1:
                 positions.discard(len(parts) - 1)
             return notes, sorted(positions)
 
@@ -764,6 +845,20 @@ class Production:
                             f'注意：你上一轮几乎没有补充字数（仅从 {prev_total} 字变到 {cur_total} 字），本次必须实质补充至少 {need_add} 字有原文依据的具体服务或空间细节。'
                         )
                 prev_total = cur_total
+                if not notes and complete and not log.get('polished') and hasattr(self.editor, 'polish_narration'):
+                    log['polished'] = True
+                    polished = apply_bound_hook(self.editor.polish_narration(
+                        parts,
+                        context,
+                        draft_budget,
+                        lock_first=bool(bound_opening and not adapt_opening),
+                        lock_last=bool(bound_hook and not adapt_hook),
+                        rules=rules,
+                        dialect=bound_dialect,
+                    ))
+                    if polished != parts and not issues_for(polished)[0]:
+                        parts = polished
+                        record_attempt('plain_speech_polish', parts)
                 if not notes and draft_only:
                     log['textReadyUnits'] = sum(paragraph_sizes(parts))
                     record_metrics('narration_draft_ready', extra={'draftOnly': True})
@@ -778,7 +873,8 @@ class Production:
                                 context['media'] = self.editor.media(folder or self.job, self.read((folder or self.job)/'inventory.json'))
                             spoken, sentence_to_para = build_spoken_segments(parts)
                             plan, angles = self.editor.plan(task,index,context,facts,[],feedback,
-                                                            evidence=evidence,candidate=candidate,spoken=spoken)
+                                                            evidence=evidence,candidate=candidate,spoken=spoken,
+                                                            opening_hook=bound_opening)
                             candidate = {'plan':plan,**angles}
 
                             def review(job):
@@ -859,7 +955,7 @@ class Production:
                 if 'media' not in context:
                     context['media'] = self.editor.media(folder or self.job, self.read((folder or self.job)/'inventory.json'))
                 spoken, _ = build_spoken_segments(fallback_parts)
-                plan, angles = self.editor.plan(task, index, context, facts, [], '', evidence=evidence, spoken=spoken)
+                plan, angles = self.editor.plan(task, index, context, facts, [], '', evidence=evidence, spoken=spoken, opening_hook=bound_opening)
 
                 def review_best_effort(job):
                     self.invoke('validate-plan', job=job)

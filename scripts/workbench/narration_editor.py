@@ -23,7 +23,123 @@ ABRUPT_OPENING_PATTERN = re.compile(
 )
 
 
-def narration_issues(lines, *, rules=None, skip_banned_last=False):
+def _longest_common_substring(a: str, b: str) -> str:
+    """Find longest contiguous common substring excluding separator '|'."""
+    if not a or not b:
+        return ''
+    best = ''
+    for seg_a in a.split('|'):
+        if len(seg_a) <= len(best):
+            continue
+        for seg_b in b.split('|'):
+            if len(seg_b) <= len(best):
+                continue
+            m, n = len(seg_a), len(seg_b)
+            prev = [0] * (n + 1)
+            for i in range(1, m + 1):
+                cur = [0] * (n + 1)
+                ca = seg_a[i - 1]
+                for j in range(1, n + 1):
+                    if ca == seg_b[j - 1]:
+                        v = prev[j - 1] + 1
+                        cur[j] = v
+                        if v > len(best):
+                            best = seg_a[i - v:i]
+                prev = cur
+    return best
+
+
+def _mask_fixed_terms(text: str, institution: str = '') -> str:
+    fixed = {spoken_characters(institution), *FIXED_TERMS}
+    if institution:
+        company = re.search(r'[（(]([^）)]+)[）)]', institution)
+        if company:
+            fixed.add(spoken_characters(company[1]))
+            fixed.add(spoken_characters(re.sub(r'[（(][^）)]+[）)]', '', institution)))
+    fixed.discard('')
+    cleaned = spoken_characters(text)
+    if not fixed:
+        return cleaned
+    pattern = re.compile('|'.join(map(re.escape, sorted(fixed, key=len, reverse=True))))
+    return pattern.sub('|', cleaned)
+
+
+def intra_script_repetition_issue(lines, institution='', *, skip_first=False, skip_last=False):
+    """Detect duplicated phrases across sentences (especially adjacent) and clunky intra-sentence echoes."""
+    issues = {}
+    if not isinstance(lines, list) or not lines:
+        return issues
+    masked = [_mask_fixed_terms(str(line or ''), institution) for line in lines]
+    total = len(lines)
+
+    # 1. Cross-sentence duplication (adjacent >= 7 chars, non-adjacent >= 9 chars, or high 4-gram overlap)
+    for j in range(1, total):
+        if skip_last and j == total - 1:
+            continue
+        mj = masked[j]
+        if len(mj.replace('|', '')) < 7:
+            continue
+        grams_j = Counter(
+            seg[k:k + 4]
+            for seg in mj.split('|')
+            for k in range(len(seg) - 3)
+        )
+        for i in range(j):
+            if skip_first and i == 0:
+                continue
+            mi = masked[i]
+            if len(mi.replace('|', '')) < 7:
+                continue
+            lcs = _longest_common_substring(mi, mj)
+            threshold = 7 if (j == i + 1) else 9
+            if len(lcs) >= threshold:
+                issues[j] = (
+                    f'第 {j + 1} 段与第 {i + 1} 段连续重复了「{lcs}」，'
+                    '请删去重复表述或改写为原文中尚未讲到的其他要点。'
+                )
+                break
+            grams_i = Counter(
+                seg[k:k + 4]
+                for seg in mi.split('|')
+                for k in range(len(seg) - 3)
+            )
+            min_grams = min(grams_i.total(), grams_j.total())
+            overlap = (grams_i & grams_j).total()
+            if min_grams >= 5 and overlap >= 4 and (overlap / min_grams) >= 0.45:
+                issues[j] = (
+                    f'第 {j + 1} 段与第 {i + 1} 段内容高度重复，'
+                    '请合并或替换为原文中尚未讲到的具体信息，避免反复念同一件事。'
+                )
+                break
+
+    # 2. Intra-sentence clunky repetition (same 4+ char phrase echoed across clauses in one sentence)
+    for i, line in enumerate(lines):
+        if i in issues:
+            continue
+        if (skip_first and i == 0) or (skip_last and i == total - 1):
+            continue
+        clauses = [c.strip() for c in re.split(r'[，,；;：:。！？!?]+', str(line or '')) if c.strip()]
+        if len(clauses) < 2:
+            continue
+        masked_clauses = [_mask_fixed_terms(c, institution) for c in clauses]
+        found = ''
+        for a in range(len(masked_clauses)):
+            for b in range(a + 1, len(masked_clauses)):
+                lcs = _longest_common_substring(masked_clauses[a], masked_clauses[b])
+                if len(lcs) >= 4:
+                    found = lcs
+                    break
+            if found:
+                break
+        if found:
+            issues[i] = (
+                f'第 {i + 1} 段同一句内重复出现了「{found}」，'
+                '请精简掉重复词，用自然顺口的大白话重写。'
+            )
+    return issues
+
+
+def narration_issues(lines, *, rules=None, skip_banned_last=False, institution='', skip_first=False, skip_last=False):
     forbid_parens = True
     forbid_report = True
     banned = None
@@ -38,13 +154,22 @@ def narration_issues(lines, *, rules=None, skip_banned_last=False):
             issues[i] = f'第 {i + 1} 段包含括号。删掉括号及括号内的文字，括号里的内容不需要念出来。'
         elif forbid_report and (match := REPORT_LANGUAGE.search(line)):
             issues[i] = f'第 {i + 1} 段使用了核验口吻「{match.group()}」。改成直接向家属介绍。'
-        if i == 0 and isinstance(line, str) and (abrupt := ABRUPT_OPENING_PATTERN.search(line)):
+        if i == 0 and not skip_first and isinstance(line, str) and (abrupt := ABRUPT_OPENING_PATTERN.search(line)):
             msg = f'第 1 段开头不能在没有前提的情况下直接用「{abrupt.group().strip()}」起头。请先自然交代城市、适用对象或机构背景再切入，不要像说到一半才插进来。'
             issues[0] = (issues[0] + ' ' + msg) if 0 in issues else msg
+    for idx, msg in intra_script_repetition_issue(
+        lines,
+        institution=institution,
+        skip_first=skip_first,
+        skip_last=(skip_last or skip_banned_last),
+    ).items():
+        issues[idx] = (issues[idx] + ' ' + msg) if idx in issues else msg
     if isinstance(banned, dict) and banned.get('enabled') and banned.get('action') == 'repair':
         from text_styles import find_banned_hits
         check_lines = lines[:-1] if skip_banned_last and len(lines) > 1 else lines
         for idx, words in find_banned_hits(check_lines, banned).items():
+            if skip_first and idx == 0:
+                continue
             msg = f'第 {idx + 1} 段命中全站禁词「{"、".join(words)}」，请删去或改用合规表述。'
             issues[idx] = (issues[idx] + ' ' + msg) if idx in issues else msg
     return issues
