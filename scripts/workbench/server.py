@@ -522,7 +522,15 @@ class App:
                 voice_training = self.voice_training.public({**p, 'id': ident}, cfg=cfg)
                 accounts = person_platform_accounts(p)
                 bindings = person_platform_bindings(p)
-                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and self.pc.asset_path(p.get("portrait")) and self.pc.asset_path(p.get("portrait")).is_file()), "hasPortrait": bool(p.get("portrait")), "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
+                portrait_path = self.pc.asset_path(p.get("portrait"))
+                portrait_exists = bool(portrait_path and portrait_path.is_file())
+                portrait_version = str(p.get("portrait_version") or "").strip()
+                if not portrait_version and portrait_exists:
+                    try:
+                        portrait_version = str(portrait_path.stat().st_mtime_ns)
+                    except OSError:
+                        portrait_version = ""
+                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
                 people[-1]['voiceProfiles'] = {
                     key: {name: profile.get(name) for name in ('speaker', 'custom_speaker_id')}
                     for key, profile in voice_profiles(p).items()
@@ -2128,6 +2136,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/people/voice-drafts':
                 self.require_perm(actor, "people.voice_clone")
                 return self.start_voice_draft(actor, parse_qs(url.query), ip)
+            match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/portrait', url.path)
+            if match:
+                self.require_perm(actor, "people.update", message="没有更换数字人图片的权限。")
+                return self.upload_person_portrait(match[1], parse_qs(url.query), actor=actor, ip=ip)
             match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/voice-sample', url.path)
             if match:
                 self.require_any_perm(actor, "people.update", "people.voice_clone", message="没有上传数字人录音样本的权限。")
@@ -2623,6 +2635,19 @@ class Handler(BaseHTTPRequestHandler):
         self.app.auth.log_audit(actor, action="people.voice_clone", resource_type="person", resource_id=target or result['id'],
                                 summary="发起数字人音色复刻", ip=ip)
         return self.reply(202, result)
+
+    def upload_person_portrait(self, ident, q, actor=None, *, ip=""):
+        from person_upload import MAX_IMAGE_BYTES, replace_person_portrait
+        length = int(self.headers.get('Content-Length', 0))
+        if self.headers.get('Content-Type', '').split(';')[0] != 'application/octet-stream' or not 0 < length <= MAX_IMAGE_BYTES:
+            raise ValueError('请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。')
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError('图片上传中断，请重新选择。')
+        result = replace_person_portrait(self.app, ident, q.get('name', [''])[0], data, run_command)
+        if actor:
+            self.app.auth.log_audit(actor, action="people.update", resource_type="person", resource_id=ident, summary=f"更换数字人「{result['name']}」的人物图片", ip=ip)
+        return self.reply(200, {'id': ident, 'portraitVersion': result['portraitVersion'], 'config': self.app.config(actor=actor)})
 
     def upload_voice_sample(self, ident, q):
         from voice_training import MAX_AUDIO_BYTES

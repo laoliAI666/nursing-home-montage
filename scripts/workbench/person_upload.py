@@ -47,6 +47,46 @@ def read_form(content_type, body):
     return parts, (photo_suffix, photo), (audio_suffix, recording)
 
 
+def _normalize_portrait(photo_suffix, photo_data, staging, run, *, stem='portrait', source_stem='source-image'):
+    if photo_suffix not in IMAGE_FORMATS or not 0 < len(photo_data) <= MAX_IMAGE_BYTES:
+        raise ValueError('请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。')
+    image = staging / (source_stem + photo_suffix)
+    image.write_bytes(photo_data)
+    portrait = staging / (stem + '.png')
+    result = run(['ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
+                  '-f', IMAGE_FORMATS[photo_suffix], '-max_pixels', '40000000', '-i', image,
+                  '-vf', r'scale=min(1600\,iw):min(1600\,ih):force_original_aspect_ratio=decrease',
+                  '-frames:v', '1', portrait], capture_output=True, timeout=30)
+    if result.returncode or not portrait.is_file():
+        raise ValueError('无法读取这张人物图片，请重新选择。')
+    if portrait.stat().st_size >= 4_700_000:
+        raise ValueError('处理后的人物图片过大，请换一张背景更简单的图片。')
+    portrait_version = hashlib.sha256(portrait.read_bytes()).hexdigest()[:12]
+    return portrait, image, portrait_version
+
+
+def _person_has_active_tasks(app, ident):
+    try:
+        tasks = app.tasks() if hasattr(app, 'tasks') else []
+        queue_items = app.queue.data().get('items', []) if hasattr(app, 'queue') and app.queue else []
+    except Exception:
+        return True
+    active_ids = {
+        x['taskId'] for x in queue_items
+        if x.get('status') in ('queued', 'assigned', 'running', 'stopping', 'needs_input') or not x.get('settled')
+    }
+    active_ids.update(
+        t['id'] for t in tasks
+        if t.get('status') in ('queued', 'running', 'stopping', 'needs_input')
+    )
+    for t in tasks:
+        if t.get('id') not in active_ids:
+            continue
+        if t.get('person') == ident or any(s.get('person') == ident for s in (t.get('videoSpecs') or [])):
+            return True
+    return False
+
+
 def create_person(app, values, photo, recording, run, *, actor_id=None):
     if not values.get('name', '').strip():
         raise ValueError('请填写人物名称。')
@@ -58,19 +98,10 @@ def create_person(app, values, photo, recording, run, *, actor_id=None):
     fingerprint = hashlib.sha256(hashlib.sha256(photo_data).digest() + hashlib.sha256(audio_data).digest()).hexdigest()
     with tempfile.TemporaryDirectory(prefix='.person-upload-', dir=folder.parent) as directory:
         staging = Path(directory)
-        image = staging / ('source-image' + photo_suffix)
         audio = staging / ('source-audio' + audio_suffix)
-        image.write_bytes(photo_data)
         audio.write_bytes(audio_data)
-        portrait, sample = staging / 'portrait.png', staging / 'sample.wav'
-        result = run(['ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-                      '-f', IMAGE_FORMATS[photo_suffix], '-max_pixels', '40000000', '-i', image,
-                      '-vf', r'scale=min(1600\,iw):min(1600\,ih):force_original_aspect_ratio=decrease',
-                      '-frames:v', '1', portrait], capture_output=True, timeout=30)
-        if result.returncode or not portrait.is_file():
-            raise ValueError('无法读取这张人物图片，请重新选择。')
-        if portrait.stat().st_size >= 4_700_000:
-            raise ValueError('处理后的人物图片过大，请换一张背景更简单的图片。')
+        portrait, image, portrait_version = _normalize_portrait(photo_suffix, photo_data, staging, run)
+        sample = staging / 'sample.wav'
         app.voice_training.normalize_sample(audio, sample)
         root = app.pc.directory().resolve()
         files = {key: str((folder / path.name).relative_to(root)) for key, path in (
@@ -85,7 +116,7 @@ def create_person(app, values, photo, recording, run, *, actor_id=None):
                 return retry['id']
             cfg['connections'].setdefault('main', {'provider': 'volcengine'})
             person = {'id': ident, 'connection': 'main', 'speaker': None, 'status': 'needs_voice',
-                      'source_hash': fingerprint, **files}
+                      'source_hash': fingerprint, 'portrait_version': portrait_version, **files}
             binding = None
             if actor_id is not None:
                 if retry:
@@ -104,3 +135,73 @@ def create_person(app, values, photo, recording, run, *, actor_id=None):
                 shutil.rmtree(folder)
                 raise
     return ident
+
+
+def replace_person_portrait(app, ident, filename, photo_data, run):
+    clean_name = str(filename or '').strip()
+    if not clean_name or Path(clean_name).name != clean_name or '\\' in clean_name or '\x00' in clean_name:
+        raise ValueError('图片文件名格式不正确，请重新选择。')
+    photo_suffix = Path(clean_name).suffix.lower()
+    if photo_suffix not in IMAGE_FORMATS or not 0 < len(photo_data) <= MAX_IMAGE_BYTES:
+        raise ValueError('请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。')
+    cfg = app.pc.load()
+    if ident not in cfg.get('people', {}):
+        raise ValueError('人物不存在')
+    folder = app.voice_training.folder(ident)
+    folder.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:12]
+    root = app.pc.directory().resolve()
+    old_refs = []
+    dest_portrait = folder / f'portrait-{token}.png'
+    dest_source = folder / f'source-image-{token}{photo_suffix}'
+    with tempfile.TemporaryDirectory(prefix='.portrait-replace-', dir=folder.parent) as directory:
+        staging = Path(directory)
+        portrait, image, portrait_version = _normalize_portrait(
+            photo_suffix, photo_data, staging, run,
+            stem=f'portrait-{token}', source_stem=f'source-image-{token}')
+        with app.transaction():
+            cfg = app.pc.load()
+            if ident not in cfg.get('people', {}):
+                raise ValueError('人物不存在')
+            person = cfg['people'][ident]
+            old_refs = [person.get('portrait'), person.get('portrait_source'), person.get('cover_portrait')]
+            shutil.move(str(portrait), str(dest_portrait))
+            shutil.move(str(image), str(dest_source))
+            try:
+                person['portrait'] = str(dest_portrait.resolve().relative_to(root))
+                person['portrait_source'] = str(dest_source.resolve().relative_to(root))
+                person['portrait_version'] = portrait_version
+                person.pop('cover_portrait', None)
+                app.pc.write(root / 'project.json', cfg)
+            except Exception:
+                dest_portrait.unlink(missing_ok=True)
+                dest_source.unlink(missing_ok=True)
+                raise
+            person_name = person.get('name') or ident
+            other_referenced = set()
+            for other_id, other in cfg.get('people', {}).items():
+                if other_id == ident:
+                    continue
+                for key in ('portrait', 'portrait_source', 'cover_portrait'):
+                    ref_path = app.pc.asset_path(other.get(key))
+                    if ref_path:
+                        try:
+                            other_referenced.add(ref_path.resolve())
+                        except OSError:
+                            pass
+    if not _person_has_active_tasks(app, ident):
+        folder_resolved = folder.resolve()
+        keep = {dest_portrait.resolve(), dest_source.resolve()} | other_referenced
+        for raw_ref in old_refs:
+            old_path = app.pc.asset_path(raw_ref)
+            if not old_path:
+                continue
+            try:
+                resolved = old_path.resolve()
+                if resolved in keep or not resolved.is_relative_to(folder_resolved):
+                    continue
+                if resolved.is_file():
+                    resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {'id': ident, 'name': person_name, 'portraitVersion': portrait_version}

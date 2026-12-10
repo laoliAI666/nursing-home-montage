@@ -77,7 +77,7 @@ PERMISSION_MODULES: list[dict[str, Any]] = [
         "permissions": [
             {"code": "people.read", "kind": "read", "label": "查看数字人与试听", "description": "浏览数字人列表、形象资料与试听音色预览"},
             {"code": "people.create", "kind": "create", "label": "新建数字人", "description": "上传人物照片与录音创建新数字人"},
-            {"code": "people.update", "kind": "update", "label": "编辑资料与绑定账号", "description": "修改名称、配乐、风格、片尾钩子与分发账号绑定"},
+            {"code": "people.update", "kind": "update", "label": "编辑资料与绑定账号", "description": "修改名称、更换人物图片、配乐、风格、片尾钩子与分发账号绑定"},
             {"code": "people.voice_clone", "kind": "action", "label": "发起音色复刻（付费）", "description": "上传录音并调用语音平台接口复刻或重训音色"},
             {"code": "people.delete", "kind": "delete", "label": "删除数字人", "description": "删除数字人配置与本地人物素材"},
         ],

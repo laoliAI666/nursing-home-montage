@@ -2,6 +2,12 @@
 const $ = (s, r = document) => r.querySelector(s);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const E = escapeHTML;
+function personPortraitUrl(p) {
+  if (!p || !p.id) return '';
+  const v = p.portraitVersion ? ('?v=' + encodeURIComponent(p.portraitVersion)) : '';
+  return `/media/person/${encodeURIComponent(p.id)}${v}`;
+}
+window.personPortraitUrl = personPortraitUrl;
 const paths = {
   clapper:'<path d="M4 8h16v12H4zM4 8l-1-4 16-3 1 4M7 3l3 4M13 2l3 4"/>',
   grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
@@ -230,7 +236,7 @@ function renderCreate() {
   if (person && !createDraft.person) createDraft.person = person.id;
   const source = createDraft.source || '';
   const folderName = source.split(/[\\/]/).filter(Boolean).pop();
-  main.innerHTML = `${heading('让实拍素材，讲一个好故事。','从一份机构资料，到一条完整视频。交给你的 Agent。',`<div class="heading-note">${icon('shield')} 本地保存，随时继续</div>`)}${!allConfigured() ? `<div class="setup-banner">${icon('spark')}<div><h3>${!hasServices() || !hasPerson() ? '先用几分钟，准备好你的工作台' : '素材和人物已就绪，连接 Agent 即可制作'}</h3><p>${!hasServices() ? '填好服务 Key，配置一个数字人，以后每次直接开始。' : !hasPerson() ? '补齐人物照片与音色，让每条视频都有自己的主角。' : '沿用 Agent 的 Agent 与 skill，制作进度会同步到这里。'}</p></div><a class="secondary" href="${hasServices() && hasPerson() ? '#settings' : '#onboarding'}">${hasServices() && hasPerson() ? '连接 '+a.label : '开始准备'} ${icon('arrow-right')}</a></div>` : ''}<div class="create-grid"><section class="panel create-panel"><div class="panel-top"><h2>开始一条新视频</h2><span class="draft-label">${icon('save')} 制作草稿自动保留</span></div><form id="create-form"><div class="form-group"><div class="label-row"><label>机构素材</label><button type="button" class="text-button" data-action="import-source">导入文件夹 ${icon('arrow-up-right')}</button></div><button type="button" class="source-select" id="source-drop" data-action="pick-source"><span class="source-icon">${icon('folder')}</span><span class="source-content"><strong>${E(folderName || '选择本地素材文件夹')}</strong><small>${source ? '已选择 · 点击更换' : '实拍视频、照片，以及机构的文字介绍'}</small></span>${icon(source ? 'check' : 'plus')}</button>${source ? `<p class="source-path">${E(source)}</p>` : ''}<div id="source-info">${sourceInfo()}</div><details class="file-table"><summary>手动填写文件夹路径</summary><input class="input" name="source" value="${E(source)}" placeholder="粘贴本地文件夹路径"><button class="text-button" type="button" data-action="scan-source">读取这个文件夹 ${icon('arrow-right')}</button></details></div><div class="form-group"><div class="label-row"><label for="requirements">你想怎么介绍这家机构？<span class="optional">可选</span></label></div><textarea id="requirements" name="requirements" placeholder="比如：带家属看看这里的一天，突出餐饮、活动和居住环境，语气亲切自然。">${E(createDraft.requirements)}</textarea><p class="form-help">AI 会结合真实资料写文案、选镜头。你只需要说清楚想表达什么。</p></div><details class="form-group" ${createDraft.facts ? 'open' : ''}><summary class="field-label">补充机构介绍<span class="optional">素材里没有文字介绍时填写</span></summary><textarea name="facts" aria-label="机构事实介绍" style="margin-top:11px" placeholder="填写机构名称、位置、设施与服务等真实信息。">${E(createDraft.facts)}</textarea></details><div class="form-group"><div class="label-row"><label for="person-select">这次，谁来出镜？</label><a class="text-button" href="#people">管理数字人 ${icon('chevron-right')}</a></div><div class="person-picker">${person?.hasPortrait ? `<img class="person-thumb" id="selected-portrait" src="/media/person/${E(person.id)}" alt="${E(person.name)}">` : `<span class="person-thumb" style="display:grid;place-items:center">${icon('person')}</span>`}<select name="person" id="person-select" ${!people.length ? 'disabled' : ''}>${people.length ? people.map(p => `<option value="${E(p.id)}" ${person?.id === p.id ? 'selected' : ''}>${E(p.name)}</option>`).join('') : '<option>先添加一个数字人</option>'}</select>${person?.ready ? badge('已就绪') : badge('待配置','warn')}</div></div><div class="form-row"><div class="form-group"><label class="field-label" for="title-input" style="margin-bottom:9px">给作品起个名字<span class="optional">可选</span></label><input class="input" id="title-input" name="title" value="${E(createDraft.title)}" placeholder="例如：养老院探访 · 日常生活"></div><div class="form-group"><label class="field-label" for="count-input" style="margin-bottom:9px">制作数量</label><select name="count" id="count-input">${[1,2,3,5,10].map(n => `<option value="${n}" ${Number(createDraft.count || 1) === n ? 'selected' : ''}>${n} 条${n > 1 ? ' · 同机构不同讲法' : ''}</option>`).join('')}</select></div></div><div class="switch-row"><label for="music-check">${icon('music')} 添加轻柔背景音乐</label><input class="switch" id="music-check" name="music" type="checkbox" ${(createDraft.music ?? c.preferences.music) ? 'checked' : ''}></div><div class="error-slot" id="create-error" role="alert"></div><button class="primary wide" type="submit">${icon('spark')} 开始制作 ${icon('arrow-right')}</button><p class="submit-hint">自动保存任务 · 页面可随时关闭，保持本地服务运行即可</p></form></section>${previewPanel()}</div>${stages()}<div class="section-heading"><h2>最近的制作</h2><a class="text-button" href="#works">全部作品 ${icon('arrow-right')}</a></div><div id="recent-tasks">${taskRows(state.tasks.slice(0,3))}</div>`;
+  main.innerHTML = `${heading('让实拍素材，讲一个好故事。','从一份机构资料，到一条完整视频。交给你的 Agent。',`<div class="heading-note">${icon('shield')} 本地保存，随时继续</div>`)}${!allConfigured() ? `<div class="setup-banner">${icon('spark')}<div><h3>${!hasServices() || !hasPerson() ? '先用几分钟，准备好你的工作台' : '素材和人物已就绪，连接 Agent 即可制作'}</h3><p>${!hasServices() ? '填好服务 Key，配置一个数字人，以后每次直接开始。' : !hasPerson() ? '补齐人物照片与音色，让每条视频都有自己的主角。' : '沿用 Agent 的 Agent 与 skill，制作进度会同步到这里。'}</p></div><a class="secondary" href="${hasServices() && hasPerson() ? '#settings' : '#onboarding'}">${hasServices() && hasPerson() ? '连接 '+a.label : '开始准备'} ${icon('arrow-right')}</a></div>` : ''}<div class="create-grid"><section class="panel create-panel"><div class="panel-top"><h2>开始一条新视频</h2><span class="draft-label">${icon('save')} 制作草稿自动保留</span></div><form id="create-form"><div class="form-group"><div class="label-row"><label>机构素材</label><button type="button" class="text-button" data-action="import-source">导入文件夹 ${icon('arrow-up-right')}</button></div><button type="button" class="source-select" id="source-drop" data-action="pick-source"><span class="source-icon">${icon('folder')}</span><span class="source-content"><strong>${E(folderName || '选择本地素材文件夹')}</strong><small>${source ? '已选择 · 点击更换' : '实拍视频、照片，以及机构的文字介绍'}</small></span>${icon(source ? 'check' : 'plus')}</button>${source ? `<p class="source-path">${E(source)}</p>` : ''}<div id="source-info">${sourceInfo()}</div><details class="file-table"><summary>手动填写文件夹路径</summary><input class="input" name="source" value="${E(source)}" placeholder="粘贴本地文件夹路径"><button class="text-button" type="button" data-action="scan-source">读取这个文件夹 ${icon('arrow-right')}</button></details></div><div class="form-group"><div class="label-row"><label for="requirements">你想怎么介绍这家机构？<span class="optional">可选</span></label></div><textarea id="requirements" name="requirements" placeholder="比如：带家属看看这里的一天，突出餐饮、活动和居住环境，语气亲切自然。">${E(createDraft.requirements)}</textarea><p class="form-help">AI 会结合真实资料写文案、选镜头。你只需要说清楚想表达什么。</p></div><details class="form-group" ${createDraft.facts ? 'open' : ''}><summary class="field-label">补充机构介绍<span class="optional">素材里没有文字介绍时填写</span></summary><textarea name="facts" aria-label="机构事实介绍" style="margin-top:11px" placeholder="填写机构名称、位置、设施与服务等真实信息。">${E(createDraft.facts)}</textarea></details><div class="form-group"><div class="label-row"><label for="person-select">这次，谁来出镜？</label><a class="text-button" href="#people">管理数字人 ${icon('chevron-right')}</a></div><div class="person-picker">${person?.hasPortrait ? `<img class="person-thumb" id="selected-portrait" data-person-portrait="${E(person.id)}" src="${E(personPortraitUrl(person))}" alt="${E(person.name)}">` : `<span class="person-thumb" style="display:grid;place-items:center">${icon('person')}</span>`}<select name="person" id="person-select" ${!people.length ? 'disabled' : ''}>${people.length ? people.map(p => `<option value="${E(p.id)}" ${person?.id === p.id ? 'selected' : ''}>${E(p.name)}</option>`).join('') : '<option>先添加一个数字人</option>'}</select>${person?.ready ? badge('已就绪') : badge('待配置','warn')}</div></div><div class="form-row"><div class="form-group"><label class="field-label" for="title-input" style="margin-bottom:9px">给作品起个名字<span class="optional">可选</span></label><input class="input" id="title-input" name="title" value="${E(createDraft.title)}" placeholder="例如：养老院探访 · 日常生活"></div><div class="form-group"><label class="field-label" for="count-input" style="margin-bottom:9px">制作数量</label><select name="count" id="count-input">${[1,2,3,5,10].map(n => `<option value="${n}" ${Number(createDraft.count || 1) === n ? 'selected' : ''}>${n} 条${n > 1 ? ' · 同机构不同讲法' : ''}</option>`).join('')}</select></div></div><div class="switch-row"><label for="music-check">${icon('music')} 添加轻柔背景音乐</label><input class="switch" id="music-check" name="music" type="checkbox" ${(createDraft.music ?? c.preferences.music) ? 'checked' : ''}></div><div class="error-slot" id="create-error" role="alert"></div><button class="primary wide" type="submit">${icon('spark')} 开始制作 ${icon('arrow-right')}</button><p class="submit-hint">自动保存任务 · 页面可随时关闭，保持本地服务运行即可</p></form></section>${previewPanel()}</div>${stages()}<div class="section-heading"><h2>最近的制作</h2><a class="text-button" href="#works">全部作品 ${icon('arrow-right')}</a></div><div id="recent-tasks">${taskRows(state.tasks.slice(0,3))}</div>`;
   bindCreate();
 }
 function sourceInfo() { return scanResult && scanResult.folder === createDraft.source ? `<div class="source-files"><span>${icon('video')}${scanResult.counts.video} 段视频</span><span>${icon('image')}${scanResult.counts.image} 张照片</span><span>${icon('text')}${scanResult.counts.text} 份介绍</span></div><details class="file-table"><summary>查看 ${scanResult.files.length} 个素材文件</summary><ul>${scanResult.files.slice(0,100).map(f => `<li>${icon(f.kind === 'video' ? 'video' : f.kind === 'image' ? 'image' : 'text')}${E(f.name)}</li>`).join('')}</ul></details>` : ''; }
@@ -251,7 +257,7 @@ function bindCreate() {
       } catch (err) { error.textContent = err.message; }
     });
   });
-  $('#person-select').addEventListener('change', () => { const person = state.config.people.find(p => p.id === f.elements.person.value); const img = $('#selected-portrait'); if (img && person?.hasPortrait) {img.src = '/media/person/' + person.id; img.alt = person.name;} });
+  $('#person-select').addEventListener('change', () => { const person = state.config.people.find(p => p.id === f.elements.person.value); const img = $('#selected-portrait'); if (img && person?.hasPortrait) {img.src = personPortraitUrl(person); img.dataset.personPortrait = person.id; img.alt = person.name;} });
 }
 function credentialStatus(saved) {
   return saved ? `<span class="saved-mark">${icon('check')} 已保存</span>` : badge('待填写','warn');
@@ -1327,11 +1333,30 @@ function renderPeople() {
       styleLine = `封面：${cName} · 视频：${vName}`;
     }
     const dialectPrefix = p.voice_dialect ? `方言：${dialectLabel(p.voice_dialect, true)} · ` : '';
-    return `<article class="person-card"><div class="portrait-area">${p.hasPortrait ? `<img src="/media/person/${E(p.id)}" alt="${E(p.name)}的数字人照片">` : ''}${p.isDefault ? badge('默认出镜') : ''}</div><div class="person-card-content"><h2>${E(p.name)} <span data-person-ready="${E(p.id)}">${personReadiness(p)}</span></h2><p class="person-card-styles">${E(dialectPrefix + styleLine)}</p><button class="secondary" data-action="edit-person" data-id="${E(p.id)}">编辑人物资料 ${icon('arrow-right')}</button></div></article>`;
+    return `<article class="person-card"><div class="portrait-area">${p.hasPortrait ? `<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片">` : ''}${p.isDefault ? badge('默认出镜') : ''}</div><div class="person-card-content"><h2>${E(p.name)} <span data-person-ready="${E(p.id)}">${personReadiness(p)}</span></h2><p class="person-card-styles">${E(dialectPrefix + styleLine)}</p><button class="secondary" data-action="edit-person" data-id="${E(p.id)}">编辑人物资料 ${icon('arrow-right')}</button></div></article>`;
   }).join('')}<button class="add-person" data-action="add-person">${icon('plus')}<strong>添加一位新数字人</strong><small>形象、声音、风格、配乐与平台账号<br>一次绑好，做片直接复用。</small></button></div>`;
   if (editPerson !== undefined && (!personEditorDialog || !personEditorDialog.isConnected)) {
     openPersonEditor(editPerson);
   }
+}
+function personPortraitEditor(p) {
+  return `<div class="form-group person-portrait-editor">
+    <label class="field-label">人物图片</label>
+    <div class="person-portrait-row">
+      <div class="person-portrait-preview" id="person-portrait-preview">
+        ${p.hasPortrait ? `<img src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片">` : icon('person')}
+      </div>
+      <div class="person-portrait-controls">
+        <div class="person-portrait-actions">
+          <button type="button" class="secondary" data-action="replace-person-portrait">${icon('image')} 更换人物图片</button>
+        </div>
+        <input type="file" id="person-portrait-replace" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" hidden>
+        <p class="form-help">上传一张正面照片。支持 JPG、PNG 或 WebP，最多 20 MB；更换后立即生效，仅影响后续新生成的视频。</p>
+        <p class="form-help person-portrait-status" id="person-portrait-status" role="status"></p>
+        <p class="inline-error error-slot" id="person-portrait-error" role="alert"></p>
+      </div>
+    </div>
+  </div>`;
 }
 function personUploadFields() {
   return `<div class="form-row person-upload-fields">
@@ -1401,7 +1426,7 @@ function personEditor() {
             <section class="person-module" id="person-module-profile" data-module="profile">
               <div class="person-module-head"><span class="person-module-icon">${icon('person')}</span><div><h3>个人信息与形象</h3><p>数字人基础称呼、出镜照片与默认身份。</p></div></div>
               <div class="form-group"><label class="field-label" for="person-name">人物名称</label><input class="input" id="person-name" name="name" value="${E(p?.name)}" placeholder="例如：小林" required></div>
-              ${p ? '' : personUploadFields()}
+              ${p ? personPortraitEditor(p) : personUploadFields()}
               <div class="switch-row"><label for="person-default">设为默认出镜人物</label><input class="switch" type="checkbox" name="default" id="person-default" ${p?.isDefault||!state.config.people.length?'checked':''}></div>
             </section>
 
@@ -1668,6 +1693,65 @@ function bindPerson() {
     note.textContent=file?'已选择录音 · '+file.name:'';
     paintPersonVoice(form);
   });
+  const portraitBtn = form.querySelector('[data-action="replace-person-portrait"]');
+  const portraitInput = form.querySelector('#person-portrait-replace');
+  const portraitPreview = form.querySelector('#person-portrait-preview');
+  const portraitStatus = form.querySelector('#person-portrait-status');
+  const portraitError = form.querySelector('#person-portrait-error');
+  if (portraitBtn && portraitInput) {
+    portraitBtn.addEventListener('click', () => portraitInput.click());
+    portraitInput.addEventListener('change', async event => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      event.target.value = '';
+      if (portraitError) portraitError.textContent = '';
+      if (portraitStatus) portraitStatus.textContent = '';
+      const current = editing();
+      if (!current) return;
+      const ext = (file.name.match(/\.[^.]+$/)?.[0] || '').toLowerCase();
+      if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext) || !file.size || file.size > 20 * 1024 * 1024) {
+        if (portraitError) portraitError.textContent = '请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。';
+        return;
+      }
+      if (portraitStatus) portraitStatus.textContent = `正在上传并处理「${file.name}」…`;
+      await busy(portraitBtn, async () => {
+        try {
+          const response = await fetch(`/api/people/${encodeURIComponent(current.id)}/portrait?name=${encodeURIComponent(file.name)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: file,
+          });
+          const out = await response.json();
+          if (!response.ok) throw new Error(out.error || '人物图片更换失败');
+          if (out.config) state.config = out.config;
+          const updated = state.config.people.find(item => item.id === current.id) || { ...current, hasPortrait: true, portraitVersion: out.portraitVersion || '' };
+          const nextUrl = personPortraitUrl(updated);
+          if (portraitPreview) {
+            portraitPreview.innerHTML = `<img src="${E(nextUrl)}" alt="${E(updated.name)}的数字人照片">`;
+          }
+          document.querySelectorAll(`[data-person-portrait="${CSS.escape(current.id)}"]`).forEach(img => {
+            img.src = nextUrl;
+          });
+          if (route === 'people') {
+            document.querySelectorAll('.person-card').forEach(card => {
+              const editBtn = card.querySelector(`[data-action="edit-person"][data-id="${CSS.escape(current.id)}"]`);
+              if (!editBtn) return;
+              const area = card.querySelector('.portrait-area');
+              if (area && !area.querySelector('img')) {
+                area.insertAdjacentHTML('afterbegin', `<img data-person-portrait="${E(current.id)}" src="${E(nextUrl)}" alt="${E(updated.name)}的数字人照片">`);
+              }
+            });
+          }
+          if (portraitStatus) portraitStatus.textContent = '人物图片已更换，后续新生成的视频将使用新图片。';
+          notify('人物图片已更换');
+        } catch (err) {
+          if (portraitStatus) portraitStatus.textContent = '';
+          if (portraitError) portraitError.textContent = err.message || '人物图片更换失败';
+          notify(err.message || '人物图片更换失败', true);
+        }
+      });
+    });
+  }
   paintPersonVoice(form);
   const musicSelect = $('#person-music-track');
   const musicPreview = $('#person-music-preview');

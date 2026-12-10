@@ -531,7 +531,7 @@ function openStyleDetailModal(kind, id) {
                     const checked = p.cover_template_id === coverEntry.id && (!p.video_style_id || p.video_style_id === videoEntry.id);
                     const curCover = p.cover_template_id ? findCoverStyle(p.cover_template_id)?.name : '默认';
                     const curVideo = p.video_style_id ? findVideoStyle(p.video_style_id)?.name : '默认';
-                    return `<label class="style-bind-person"><input type="checkbox" value="${E(p.id)}" ${checked ? 'checked' : ''}>${p.hasPortrait ? `<img src="/media/person/${E(p.id)}" alt="">` : icon('person')}<span><strong>${E(p.name)}</strong><small>当前：${curCover === curVideo ? E(curCover) : `封面 ${E(curCover)} · 视频 ${E(curVideo)}`}</small></span></label>`;
+                    return `<label class="style-bind-person"><input type="checkbox" value="${E(p.id)}" ${checked ? 'checked' : ''}>${p.hasPortrait ? `<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="">` : icon('person')}<span><strong>${E(p.name)}</strong><small>当前：${curCover === curVideo ? E(curCover) : `封面 ${E(curCover)} · 视频 ${E(curVideo)}`}</small></span></label>`;
                   }).join('')}</div>
                   <button type="button" class="primary wide" id="modal-save-bind">${icon('check')} 保存数字人绑定</button>`
                 : `<p class="form-help" style="margin:0">已绑定数字人：${(coverEntry.boundPeople || []).length ? E(coverEntry.boundPeople.map(p => p.name).join('、')) : '暂无'}（无绑定权限）。</p>`)

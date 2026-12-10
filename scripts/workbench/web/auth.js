@@ -579,7 +579,7 @@ function applyPagePermissions() {
     hide('[data-action="add-person"]');
   }
   if (!window.hasPerm('people.update')) {
-    hide('[data-action="edit-person"], [data-action="upload-person-music"]');
+    hide('[data-action="edit-person"], [data-action="upload-person-music"], [data-action="replace-person-portrait"]');
   }
   if (!window.hasPerm('people.voice_clone')) {
     hide('[data-action="start-voice-training"], [data-action="pick-voice-sample"], [data-action="generate-voice-sample"], [data-action="view-voice-slots"]');
