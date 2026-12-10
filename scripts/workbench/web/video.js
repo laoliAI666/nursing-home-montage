@@ -124,11 +124,11 @@ async function renderCoverEdit(detail) {
     if (videoPage !== page) return;
     const coverStyles = state.styles?.covers || [];
     const initialTemplate = draft.template || payload.template || 'teal-adaptive';
-    const initial = { title: draft.title ?? payload.title, highlights: draft.highlights ?? payload.highlights, labels: draft.labels ?? payload.labels, template: initialTemplate };
+    const initial = { header_text: draft.header_text ?? payload.header_text ?? '养老院探访', title: draft.title ?? payload.title, highlights: draft.highlights ?? payload.highlights, labels: draft.labels ?? payload.labels, template: initialTemplate };
     const styleSelectHtml = coverStyles.length
       ? `<div class="form-group"><label class="field-label" for="cover-template-select">封面样式</label><select id="cover-template-select">${coverStyles.map(s => `<option value="${E(s.id)}" ${s.id === initialTemplate ? 'selected' : ''}>${E((s.num ? s.num + ' · ' : '') + s.name + '（' + s.category + '）')}</option>`).join('')}</select></div>`
       : '';
-    $('#cover-form-content').innerHTML = `<div class="bound-identity">${icon('person')}<span>${E(payload.identity.person_name)} · ${E(payload.identity.social_media_name)}<small>${E(payload.institution_name)}</small></span></div><form id="cover-edit-form">${styleSelectHtml}<div class="form-group"><label class="field-label" for="cover-title">封面主标题</label><textarea id="cover-title" rows="2" maxlength="100" placeholder="写一句自然的话，可按语义分成两行。">${E(initial.title)}</textarea></div><div class="form-group"><label class="field-label" for="cover-highlights">高亮词<span class="optional">可选</span></label><input class="input" id="cover-highlights" value="${E(initial.highlights.join('、'))}" placeholder="填写标题里的词，多个用顿号分隔"></div><div class="cover-tags">${initial.labels.map((x, i) => `<div class="form-group"><label class="field-label" for="cover-label-${i}">标签${['一', '二', '三'][i]}</label><input class="input" id="cover-label-${i}" value="${E(x)}" maxlength="30"></div>`).join('')}</div><details class="cover-photo-settings"><summary>调整三张实地图</summary><p class="form-help">仅显示这家机构的照片和视频。选视频时使用实拍画面。</p>${[0, 1, 2].map(i => `<div class="form-group"><label class="field-label" for="cover-photo-${i}">图片${['一', '二', '三'][i]}</label><select id="cover-photo-${i}"><option value="">保留当前图片</option>${assets.map(a => `<option value="${a.id}" ${coverInput.photos[i] === a.id ? 'selected' : ''}>${E(a.name)}</option>`).join('')}</select></div>`).join('')}</details><p id="cover-layout-status" class="form-help" role="status">正在检查排版…</p><p class="form-help">固定头标：${E(payload.header_text)}。人物、署名和机构全称沿用本条身份。</p><div id="cover-operation">${operationHtml(detail.operation)}</div><div id="cover-submit-error" class="inline-error" role="alert"></div><div class="cover-submit-actions"><button class="secondary" type="button" id="export-cover" disabled>${icon('download')} 导出 PNG</button><button class="primary" type="submit" id="apply-cover" disabled>${icon('check')} 确认并更新视频首帧</button></div><p id="cover-save-status" class="submit-hint">封面草稿自动保存；确认后直接更新当前成品封面与首帧。</p></form>`;
+    $('#cover-form-content').innerHTML = `<div class="bound-identity">${icon('person')}<span>${E(payload.identity.person_name)} · ${E(payload.identity.social_media_name)}<small>${E(payload.institution_name)}</small></span></div><form id="cover-edit-form">${styleSelectHtml}<div class="form-group"><label class="field-label" for="cover-header-text">顶部头标</label><input class="input" id="cover-header-text" value="${E(initial.header_text)}" maxlength="40" placeholder="例如：养老院探访"></div><div class="form-group"><label class="field-label" for="cover-title">封面主标题</label><textarea id="cover-title" rows="2" maxlength="100" placeholder="写一句自然的话，可按语义分成两行。">${E(initial.title)}</textarea></div><div class="form-group"><label class="field-label" for="cover-highlights">高亮词<span class="optional">可选</span></label><input class="input" id="cover-highlights" value="${E(initial.highlights.join('、'))}" placeholder="填写标题里的词，多个用顿号分隔"></div><div class="cover-tags">${initial.labels.map((x, i) => `<div class="form-group"><label class="field-label" for="cover-label-${i}">标签${['一', '二', '三'][i]}</label><input class="input" id="cover-label-${i}" value="${E(x)}" maxlength="30"></div>`).join('')}</div><details class="cover-photo-settings"><summary>调整三张实地图</summary><p class="form-help">仅显示这家机构的照片和视频。选视频时使用实拍画面。</p>${[0, 1, 2].map(i => `<div class="form-group"><label class="field-label" for="cover-photo-${i}">图片${['一', '二', '三'][i]}</label><select id="cover-photo-${i}"><option value="">保留当前图片</option>${assets.map(a => `<option value="${a.id}" ${coverInput.photos[i] === a.id ? 'selected' : ''}>${E(a.name)}</option>`).join('')}</select></div>`).join('')}</details><p id="cover-layout-status" class="form-help" role="status">正在检查排版…</p><p class="form-help">人物、署名和机构全称沿用本条身份。顶部头标修改仅作用于当前视频。</p><div id="cover-operation">${operationHtml(detail.operation)}</div><div id="cover-submit-error" class="inline-error" role="alert"></div><div class="cover-submit-actions"><button class="secondary" type="button" id="export-cover" disabled>${icon('download')} 导出 PNG</button><button class="primary" type="submit" id="apply-cover" disabled>${icon('check')} 确认并更新视频首帧</button></div><p id="cover-save-status" class="submit-hint">封面草稿自动保存；确认后直接更新当前成品封面与首帧。</p></form>`;
     const { mountCover } = await import('/assets/covers/engine/cover_engine.mjs');
     if (videoPage !== page) return;
     let report, photoPending = coverInput.photos.some(Boolean), applyPending = ['queued', 'running', 'stopping'].includes(detail.operation?.status);
@@ -145,6 +145,7 @@ async function renderCoverEdit(detail) {
       });
     };
     const fields = () => ({
+      header_text: $('#cover-header-text').value,
       title: $('#cover-title').value,
       highlights: $('#cover-highlights').value.split(/[,，、]/).map(x => x.trim()).filter(Boolean),
       labels: [0, 1, 2].map(i => $('#cover-label-' + i).value),
@@ -154,7 +155,7 @@ async function renderCoverEdit(detail) {
     });
     const mountCurrentTemplate = async (tplId, curValues) => {
       const chosenStyle = coverStyles.find(s => s.id === tplId);
-      const nextPayload = { ...payload, template: tplId, title: curValues.title, highlights: curValues.highlights, labels: curValues.labels, photos: payload.photos.map(p => ({ ...p })) };
+      const nextPayload = { ...payload, template: tplId, header_text: curValues.header_text, title: curValues.title, highlights: curValues.highlights, labels: curValues.labels, photos: payload.photos.map(p => ({ ...p })) };
       if (chosenStyle && tplId !== 'teal-adaptive') {
         nextPayload.styleSpec = chosenStyle.coverSpec;
         nextPayload.styleName = chosenStyle.name;
@@ -192,7 +193,7 @@ async function renderCoverEdit(detail) {
     f.oninput = e => {
       if (e?.target?.id === 'cover-template-select') return;
       const values = fields();
-      coverApp.set({ title: values.title, highlights: values.highlights.join('、'), tags: values.labels });
+      coverApp.set({ header: values.header_text, header_text: values.header_text, title: values.title, highlights: values.highlights.join('、'), tags: values.labels });
       persistDraft(values);
     };
     $('#cover-template-select')?.addEventListener('change', async e => {

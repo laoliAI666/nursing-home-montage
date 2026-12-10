@@ -585,7 +585,7 @@ class App:
             "defaultPerson": cfg.get("default_person"),
             "voice": voice_public,
             "connection": {"speech": bool(keys[0]), "ak": bool(keys[1]), "sk": bool(keys[2]), "storage": storage, "cloneMode": c.get("clone_mode") or self.voice_training.default_mode, "speakerPool": c.get("speaker_pool", []) if can_settings else []},
-            "preferences": {"music": cfg.get("settings", {}).get("music", {}).get("enabled", True), "coverHeader": cfg.get("settings", {}).get("cover", {}).get("header_text", ""), "coverTemplate": default_cover, "videoStyle": default_video, "textStyle": ts_state["defaultTextStyleId"]},
+            "preferences": {"music": cfg.get("settings", {}).get("music", {}).get("enabled", True), "coverHeader": cfg.get("settings", {}).get("cover", {}).get("header_text") or "养老院探访", "coverTemplate": default_cover, "videoStyle": default_video, "textStyle": ts_state["defaultTextStyleId"]},
             "globalBannedWords": ts_state["globalBannedWords"] if can_settings else {"enabled": ts_state["globalBannedWords"]["enabled"], "action": ts_state["globalBannedWords"]["action"], "count": len(ts_state["globalBannedWords"]["words"])},
             "bannedWordPacks": ts_state["bannedWordPacks"] if can_settings else [],
             "globalOpeningHooks": ts_state["globalOpeningHooks"],
@@ -959,7 +959,7 @@ class App:
             if "music" in preferences:
                 patch["settings"]["music"] = {"enabled": bool(preferences["music"])}
             if "coverHeader" in preferences:
-                patch["settings"]["cover"] = {"header_text": str(preferences["coverHeader"]).strip()[:40]}
+                patch["settings"]["cover"] = {"header_text": str(preferences["coverHeader"]).strip()[:40] or "养老院探访"}
             brand = values.get("brand")
             if isinstance(brand, dict):
                 wb_patch = {}

@@ -262,6 +262,8 @@ def resolved(job):
         typo['collection_index']=None
     if typo.get('reference_asset') and not Path(typo['reference_asset']).is_file():
         typo['reference_asset']=None
+    if not str(out.get('cover',{}).get('header_text') or '').strip():
+        out.setdefault('cover',{})['header_text']='养老院探访'
     return out
 def runtime_files(base=SKILL, include_workbench=True):
     """Only production resources belong in a resumable task engine."""

@@ -77,6 +77,7 @@ export async function mountCover(canvas, input, onchange = () => {}) {
     '服务中心', '居住环境', '活动空间', '院区环境', '颐养社区',
   ];
   const state = {
+    header: String(input.header_text || ''),
     title: String(input.title || ''),
     highlights: Array.isArray(input.highlights)
       ? input.highlights.join('、')
@@ -383,8 +384,14 @@ export async function mountCover(canvas, input, onchange = () => {}) {
     const tags = tagsLayout();
     const brand = brandLayout();
     const identity = identityLayout();
-    const headerText = String(input.header_text || '').trim();
-    const headerErr = !headerText ? '缺少项目固定封面头标。' : null;
+    const headerText = String(state.header ?? input.header_text ?? '').trim();
+    let headerErr = !headerText ? '请填写封面顶部头标。' : null;
+    if (!headerErr && spec.header) {
+      const h = spec.header;
+      const raw = (h.prefix || '') + headerText + (h.suffix || '');
+      const fit = sizedFont([raw], 26, h.size || 46, (h.w || 900) - 44, 72);
+      if (!fit.fit) headerErr = '顶部头标过长，请精简文字。';
+    }
     return {
       title,
       tags,
@@ -695,7 +702,7 @@ export async function mountCover(canvas, input, onchange = () => {}) {
   function drawHeader() {
     const h = spec.header;
     if (!h) return;
-    const raw = (h.prefix || '') + String(input.header_text || '').trim() + (h.suffix || '');
+    const raw = (h.prefix || '') + String(state.header ?? input.header_text ?? '').trim() + (h.suffix || '');
     const maxW = h.w || 900;
     const pref = h.size || 46;
     const fit = sizedFont([raw], 26, pref, maxW - 44, 72);
@@ -1238,6 +1245,7 @@ export async function mountCover(canvas, input, onchange = () => {}) {
       template: input.template || 'custom',
       identity: { ...input.identity },
       institution_name: state.brand,
+      header_text: String(state.header ?? input.header_text ?? '').trim(),
       title_text: state.title,
       title_highlights: words(),
       titleAdjustment,
@@ -1250,6 +1258,9 @@ export async function mountCover(canvas, input, onchange = () => {}) {
       return canvas.toDataURL('image/png');
     },
     set: patch => {
+      if (patch && 'header_text' in patch && !('header' in patch)) {
+        state.header = String(patch.header_text ?? '');
+      }
       Object.assign(state, patch);
       return render();
     },

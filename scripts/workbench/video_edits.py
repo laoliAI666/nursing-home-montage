@@ -215,7 +215,7 @@ class VideoEdits:
 
     def _save_draft(self, ident, index, values, cover=False):
         _, _, _, folder, _ = self.current(ident, index)
-        allowed = ('title', 'highlights', 'labels', 'photos', 'template', 'baseVersion') if cover else ('narration', 'requirements', 'publicationTitle', 'publicationDescription')
+        allowed = ('header_text', 'title', 'highlights', 'labels', 'photos', 'template', 'baseVersion') if cover else ('narration', 'requirements', 'publicationTitle', 'publicationDescription')
         clean = {k: values[k] for k in allowed if k in values}
         if len(json.dumps(clean, ensure_ascii=False)) > 100000:
             raise ValueError('草稿过长')
@@ -264,9 +264,12 @@ class VideoEdits:
                 raise ValueError('正在更新这个视频，请等待完成。')
             data = self.png_bytes(values.get('png',''))
             payload = self.cover_payload(ident,index)['payload']
+            header_text = str(values.get('header_text') if 'header_text' in values else payload.get('header_text', '')).strip()
             title = str(values.get('title','')).strip()
             labels = values.get('labels',[])
             highlights = values.get('highlights',[])
+            if not header_text or len(header_text) > 40:
+                raise ValueError('请填写 1～40 字以内的顶部头标')
             if not title or len(title)>100 or len(labels)!=3 or any(not str(x).strip() or len(str(x))>30 for x in labels):
                 raise ValueError('请填写主标题和三枚简短标签')
             if not isinstance(highlights,list) or any(not str(x) or str(x) not in title.replace('\n','') for x in highlights):
@@ -274,7 +277,7 @@ class VideoEdits:
             template_id = str(values.get('template') or payload.get('template') or self.app.styles.DEFAULT_COVER_ID).strip()
             if not self.app.styles.cover_exists(template_id, self.app.skill):
                 raise ValueError(f'未知封面样式：{template_id}')
-            payload.update(title=title,labels=list(map(str,labels)),highlights=highlights,template=template_id)
+            payload.update(header_text=header_text,title=title,labels=list(map(str,labels)),highlights=highlights,template=template_id)
             if template_id == self.app.styles.DEFAULT_COVER_ID:
                 payload.pop('styleSpec', None)
                 payload.pop('styleName', None)
@@ -308,11 +311,12 @@ class VideoEdits:
                     plan['publication'] = pub
             plan.setdefault('cover',{})['main_title']={'text':title.replace('\n',''),'lines':title.split('\n') if '\n' in title else None,'highlights':highlights}
             plan.setdefault('settings',{}).setdefault('cover',{})['template']=template_id
+            plan['settings']['cover']['header_text']=header_text
             for i,text in enumerate(labels):
                 if len(plan['cover'].get('labels',[]))>i:
                     plan['cover']['labels'][i]['text']=text
             self.write(out/'plan.json',plan)
-            submitted={k:values[k] for k in ('title','highlights','labels','photos','template','baseVersion') if k in values}
+            submitted={k:values[k] for k in ('header_text','title','highlights','labels','photos','template','baseVersion') if k in values}
             operation={'id':key,'status':'queued','message':'已加入队尾，等待更新视频首帧','created':time.time(),'baseVersion':edition['id'],'submittedDraft':submitted}
             queued=self.app.queue.enqueue_cover(ident,int(index),operation,video,out)
             operation['sequence']=queued['sequence']

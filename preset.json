@@ -66,7 +66,7 @@
   "cover": {
     "enabled": true,
     "template": "teal-adaptive",
-    "header_text": null
+    "header_text": "养老院探访"
   },
   "delivery": {
     "enabled": true

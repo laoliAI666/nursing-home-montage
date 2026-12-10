@@ -3,7 +3,7 @@ export const BOUNDS={title:{initial:168,min:112,max:184},tags:{initial:60,min:48
 export async function mountCover(canvas,input,onchange=()=>{}) {
  const CREAM='#FFF6DE',INK='#003F46',CORAL='#FF8569',B=BOUNDS;
  const SEMANTIC_WORDS=['养老院','老年公寓','养老生活','生活照护','照护服务','服务中心','居住环境','活动空间','院区环境'];
- const state={title:input.title,highlights:input.highlights.join('、'),tags:[...input.labels],tagPreferred:60,brand:input.institution_name,boundName:input.identity.social_media_name};
+ const state={header:String(input.header_text||''),title:input.title,highlights:input.highlights.join('、'),tags:[...input.labels],tagPreferred:60,brand:input.institution_name,boundName:input.identity.social_media_name};
  canvas.width=1080;canvas.height=1920;
  const ctx=canvas.getContext('2d'),probe=document.createElement('canvas').getContext('2d');
  const font=new FontFace('CoverBlack',`url(${input.font})`,{weight:'900'});await font.load();document.fonts.add(font);
@@ -57,9 +57,10 @@ function footerFade(brand){const start=Math.round(brand.y-34),end=Math.round(bra
    // Alpha-silhouette dilation produces the outline without changing face pixels.
    const mask=document.createElement('canvas');mask.width=avatar.width;mask.height=avatar.height;const mc=mask.getContext('2d');mc.drawImage(avatar,0,0);mc.globalCompositeOperation='source-in';mc.fillStyle=CREAM;mc.fillRect(0,0,mask.width,mask.height);
    const av=input.avatar_box||[344,717,avatar.width,avatar.height];for(let a=0;a<Math.PI*2;a+=Math.PI/12)ctx.drawImage(mask,av[0]+Math.cos(a)*4,av[1]+Math.sin(a)*4,av[2],av[3]);ctx.drawImage(avatar,...av);ctx.restore();
-   const header=input.header_text,fit=sizedFont([header],56,64,660,75),em=fit.em,w=Math.max(560,Math.min(760,metrics(header,em).w+100));card(88,92,w,100);polygon(ctx,[[76,111],[137,145],[70,185]],CORAL);put(header,em,INK,88+w/2,111,'center');
+   const header=String(state.header??input.header_text??'').trim(),fit=header?sizedFont([header],56,64,660,75):{em:56,fit:false},em=fit.em,w=Math.max(560,Math.min(760,metrics(header||' ',em).w+100));card(88,92,w,100);polygon(ctx,[[76,111],[137,145],[70,185]],CORAL);put(header||'顶部头标待填写',em,header?INK:CORAL,88+w/2,111,'center');
    footerFade(l.brand);drawTitle(l.title);for(let i=0;i<3;i++)drawTag(state.tags[i],l.tags.cards[i],l.positions[i],l.tags.em,i?4:3,false);drawIdentity(l.identity,false);drawName(l.brand,false);
-   if(!fit.fit)l.errors.push('固定头标过长，请调整项目头标。');
+   if(!header)l.errors.push('请填写封面顶部头标。');
+   else if(!fit.fit)l.errors.push('顶部头标过长，请精简文字。');
    canvas.dataset.ready=String(!l.errors.length);canvas.dataset.labelFontSizes=[l.tags.em,l.tags.em,l.tags.em].join(',');onchange(l);return l;
  }
  const originalTitle = state.title;
@@ -86,6 +87,6 @@ function footerFade(brand){const start=Math.round(brand.y-34),end=Math.round(bra
    if (!tagsLayout().error) tagAdjustment = {original:originalTags, resolved:[...state.tags]};
  }
  render();
- return {ready:true,report:()=>({...lastLayout,identity:{...input.identity},institution_name:state.brand,title_text:state.title,title_highlights:words(),titleAdjustment,tagAdjustment,label_texts:[...state.tags],imageGenerationUsed:false}),png:()=>{if(lastLayout.errors.length)throw new Error(lastLayout.errors.join('; '));return canvas.toDataURL('image/png');},
- set:patch=>{Object.assign(state,patch);return render();},replacePhoto:async(i,url)=>{photos[i]=await image(url);input.photos[i]={data:url};return render();}};
+ return {ready:true,report:()=>({...lastLayout,identity:{...input.identity},institution_name:state.brand,header_text:String(state.header??input.header_text??'').trim(),title_text:state.title,title_highlights:words(),titleAdjustment,tagAdjustment,label_texts:[...state.tags],imageGenerationUsed:false}),png:()=>{if(lastLayout.errors.length)throw new Error(lastLayout.errors.join('; '));return canvas.toDataURL('image/png');},
+ set:patch=>{if(patch&&'header_text' in patch&&!('header' in patch))state.header=String(patch.header_text??'');Object.assign(state,patch);return render();},replacePhoto:async(i,url)=>{photos[i]=await image(url);input.photos[i]={data:url};return render();}};
 }
