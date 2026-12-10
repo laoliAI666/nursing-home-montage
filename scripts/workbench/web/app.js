@@ -1045,6 +1045,31 @@ function currentPersonVoice(form, key) {
 function personVoiceFile(form) {
   return form.elements.recording?.files[0] || form.querySelector('#person-voice-file')?.files[0];
 }
+function personSampleUrl(person, provider) {
+  if (!person?.id) return '';
+  const legacy = person.voiceTraining;
+  const reference = provider === 'aliyun' ? legacy?.aliyunClone
+    : provider === 'minimax' ? legacy?.minimaxSwitch
+    : provider === 'volcengine' ? legacy?.volcengineClone : null;
+  if (reference?.hasStagedSample) {
+    const query = new URLSearchParams({provider});
+    if (reference.sampleVersion) query.set('v', reference.sampleVersion);
+    return `/media/person/${encodeURIComponent(person.id)}/sample?${query.toString()}`;
+  }
+  if (person.hasSample || legacy?.hasSample) {
+    const ver = person.sampleVersion || legacy?.sampleVersion || '';
+    return `/media/person/${encodeURIComponent(person.id)}/sample${ver ? '?v=' + encodeURIComponent(ver) : ''}`;
+  }
+  return '';
+}
+function revokePersonDraftSample(form) {
+  const draft = form && personVoiceDrafts.get(form);
+  if (draft?.sampleUrl) {
+    URL.revokeObjectURL(draft.sampleUrl);
+    draft.sampleUrl = '';
+    draft.sampleFile = null;
+  }
+}
 function canResumeSavedVoice(person, choice) {
   const voice = person?.voiceTraining;
   if (choice.provider === 'aliyun') {
@@ -1100,16 +1125,45 @@ function paintPersonVoice(form) {
     : status?.message || (canResume ? legacy?.message || '点击「复刻」继续处理上次的请求。' : '')
       || (!configured ? '请先到工作台设置配置' + voicePlatforms[provider] + '。'
       : !hasSample ? voiceMissingSampleNotice(reference, voicePlatforms[provider]) : '');
-  const player = form.querySelector('#person-clone-demo');
-  const demo = draft.results.get(key)?.demoAudio ||
-    (!draft.results.has(key) && provider === boundVoicePlatform(person || {}) && legacy?.demoAudio);
-  if (demo) {
-    if (player.getAttribute('src') !== demo) player.src = demo;
-  } else if (player.hasAttribute('src')) {
-    player.pause();
-    player.removeAttribute('src');
+  const localFile = personVoiceFile(form);
+  if (localFile !== draft.sampleFile) {
+    if (draft.sampleUrl) URL.revokeObjectURL(draft.sampleUrl);
+    draft.sampleFile = localFile || null;
+    draft.sampleUrl = localFile ? URL.createObjectURL(localFile) : '';
   }
-  player.hidden = !demo;
+  const sampleSrc = localFile ? draft.sampleUrl : personSampleUrl(person, provider);
+  const player = form.querySelector('#person-clone-demo');
+  if (player) {
+    if (sampleSrc) {
+      if (player.getAttribute('src') !== sampleSrc) {
+        player.pause();
+        player.src = sampleSrc;
+        player.load();
+      }
+      player.hidden = false;
+    } else {
+      player.pause();
+      if (player.hasAttribute('src')) {
+        player.removeAttribute('src');
+        player.load();
+      }
+      player.hidden = true;
+    }
+    if (typeof enhanceAudio === 'function') enhanceAudio(player);
+  }
+  const note = form.querySelector('#person-selected-recording');
+  if (note) {
+    if (localFile) {
+      note.hidden = false;
+      note.textContent = '原录音 · ' + localFile.name;
+    } else if (sampleSrc) {
+      note.hidden = false;
+      note.textContent = reference?.hasStagedSample ? '当前参考原录音' : '当前已保存的原录音';
+    } else {
+      note.hidden = true;
+      note.textContent = '';
+    }
+  }
   const missing = !form.elements.name.value.trim() ||
     (form.elements.photo && (!form.elements.photo.files.length || !form.elements.recording.files.length));
   form.querySelector('[type=submit]').disabled = Boolean(!binding || working || draft.saving || missing);
@@ -1484,8 +1538,8 @@ function personEditor() {
                   <button type="button" class="secondary" data-action="start-voice-training">复刻</button>
                 </div>
                 <p id="person-voice-status" class="form-help" role="status"></p>
-                <audio id="person-clone-demo" controls preload="none" aria-label="试听复刻音色" hidden></audio>
-                ${p?`<p id="person-selected-recording" class="form-help" hidden></p>`:''}
+                <audio id="person-clone-demo" controls preload="metadata" aria-label="试听原录音" hidden></audio>
+                <p id="person-selected-recording" class="form-help" hidden></p>
               </div>
               ${p?`<details id="voice-preview" class="form-group" ${p.speaker?'':'hidden'}>
                 <summary class="field-label">试听音色</summary>
@@ -1577,6 +1631,8 @@ function closePersonEditor(restoreFocus = true) {
   personEditorDialog = null;
   personEditorOpener = null;
   if (dialog) {
+    dialog.querySelectorAll('audio').forEach(a => a.pause());
+    revokePersonDraftSample(dialog.querySelector('#person-form'));
     if (dialog.open) dialog.close();
     dialog.remove();
   }
@@ -1588,6 +1644,8 @@ function openPersonEditor(personId, opener = null) {
   clearVoicePreview();
   if (typeof closeSelect === 'function') closeSelect();
   if (personEditorDialog && personEditorDialog.isConnected) {
+    personEditorDialog.querySelectorAll('audio').forEach(a => a.pause());
+    revokePersonDraftSample(personEditorDialog.querySelector('#person-form'));
     personEditorDialog.innerHTML = personEditor();
     bindPerson();
     window.applyPagePermissions?.();
@@ -1650,7 +1708,7 @@ function syncPersonVoice(form) {
 function bindPerson() {
   const form = $('#person-form');
   if (!form) return;
-  const draft = {results:new Map(), attempts:new Map(), active:null, saving:false};
+  const draft = {results:new Map(), attempts:new Map(), active:null, saving:false, sampleFile:null, sampleUrl:''};
   personVoiceDrafts.set(form, draft);
   const dialogRoot = form.closest('.person-editor-dialog') || form;
   const scrollArea = dialogRoot.querySelector('.person-modal-content');
@@ -1770,16 +1828,14 @@ function bindPerson() {
     if (src) await runNewPhotoCrop(src, false);
   });
   dialogRoot.addEventListener('close', () => {
+    form.querySelectorAll('audio').forEach(a => a.pause());
+    revokePersonDraftSample(form);
     if (newPhotoPreviewUrl) {
       URL.revokeObjectURL(newPhotoPreviewUrl);
       newPhotoPreviewUrl = '';
     }
   }, { once: true });
-  form.querySelector('#person-voice-file')?.addEventListener('change', event=>{
-    const note=form.querySelector('#person-selected-recording');
-    const file=event.target.files[0];
-    note.hidden=!file;
-    note.textContent=file?'已选择录音 · '+file.name:'';
+  form.querySelector('#person-voice-file')?.addEventListener('change', () => {
     paintPersonVoice(form);
   });
   const portraitBtn = form.querySelector('[data-action="replace-person-portrait"]');

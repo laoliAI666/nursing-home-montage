@@ -166,6 +166,27 @@ class VoiceTraining:
         conn = connections.get(person.get('connection') or 'main', {})
         return bool(self.pc.connection_keys(conn)[0])
 
+    @staticmethod
+    def _file_version(path):
+        if not path or not path.is_file():
+            return ''
+        try:
+            return str(path.stat().st_mtime_ns)
+        except OSError:
+            return ''
+
+    def sample_path(self, ident, person, *, provider=None):
+        record = self.read(self.path(ident), {})
+        staged_field = {'aliyun': 'aliyunSample', 'minimax': 'minimaxSample', 'volcengine': 'volcengineSample'}.get(provider)
+        if staged_field:
+            staged = self.pc.asset_path(record.get(staged_field))
+            if staged and staged.is_file():
+                return staged
+        sample = self.pc.asset_path((person or {}).get('sample'))
+        if sample and sample.is_file():
+            return sample
+        return None
+
     def public(self, person, cfg=None):
         record = self.read(self.path(person['id']), {})
         state = record.get('workbench', {})
@@ -187,6 +208,7 @@ class VoiceTraining:
         retryable = not bound and retryable_registration(record)
         can_query = bool(phase and phase not in UNSENT and not retryable and (not bound or retraining))
         has_sample = bool(sample and sample.is_file())
+        sample_version = self._file_version(sample) if has_sample else ''
         demo = record.get('demo', {})
         replace_postpaid = not bound and record.get('speaker_id') == 'custom_speaker_id' and state_name not in ACTIVE
         needs_slot = not bound and (
@@ -197,10 +219,13 @@ class VoiceTraining:
         ali_started = record.get('provider') == 'aliyun' and phase != 'ready'
         ali_resuming = ali_started and phase in ('submitted', 'submission_unknown', 'confirmed')
         ali_sample = self.pc.asset_path(record.get('aliyunSample'))
+        ali_staged = bool(ali_sample and ali_sample.is_file())
         ali_can_upload = state_name not in ACTIVE and not ali_resuming and (not can_query or needs_slot or ali_started)
         aliyun_clone = {
             'started': ali_started, 'model': record.get('model') if ali_started else None,
-            'hasSample': has_sample or bool(ali_sample and ali_sample.is_file()),
+            'hasSample': has_sample or ali_staged,
+            'hasStagedSample': ali_staged,
+            'sampleVersion': self._file_version(ali_sample) if ali_staged else sample_version,
             'canUpload': ali_can_upload,
             'canStart': state_name not in ACTIVE and (not can_query or needs_slot or ali_started),
             'resuming': ali_resuming,
@@ -210,21 +235,27 @@ class VoiceTraining:
         minimax_switch = None
         if can_replace_with_minimax(person):
             staged = self.pc.asset_path(record.get('minimaxSample'))
+            mini_staged = bool(staged and staged.is_file())
             mini_started = switching and record.get('provider') == 'minimax'
             can_edit = state_name not in ACTIVE and not ali_resuming and (
                 not mini_started or phase in UNSENT or phase == 'retryable')
             minimax_switch = {
                 'started': mini_started,
-                'hasSample': has_sample or bool(staged and staged.is_file()),
+                'hasSample': has_sample or mini_staged,
+                'hasStagedSample': mini_staged,
+                'sampleVersion': self._file_version(staged) if mini_staged else sample_version,
                 'canUpload': can_edit,
                 'canStart': can_edit or (mini_started and phase == 'confirmed' and state_name not in ACTIVE),
                 'canGenerateFromBound': bool(bound and can_edit and bound_configured),
                 'boundProvider': bound_provider,
             }
         volc_sample = self.pc.asset_path(record.get('volcengineSample'))
+        volc_staged = bool(volc_sample and volc_sample.is_file())
         volc_can_upload = state_name not in ACTIVE and not ali_resuming and (not can_query or needs_slot)
         volcengine_clone = {
-            'hasSample': has_sample or bool(volc_sample and volc_sample.is_file()),
+            'hasSample': has_sample or volc_staged,
+            'hasStagedSample': volc_staged,
+            'sampleVersion': self._file_version(volc_sample) if volc_staged else sample_version,
             'canUpload': volc_can_upload,
             'canGenerateFromBound': bool(bound and volc_can_upload and bound_configured),
             'boundProvider': bound_provider,
@@ -233,6 +264,7 @@ class VoiceTraining:
             'state': state_name,
             'message': permission_message(http_status, record) if needs_permission else message,
             'hasSample': has_sample,
+            'sampleVersion': sample_version,
             'canUpload': can_retrain or (not bound and (not phase or phase in UNSENT or retryable)
                                          and state.get('state') not in ACTIVE),
             'canRetry': retryable and has_sample,

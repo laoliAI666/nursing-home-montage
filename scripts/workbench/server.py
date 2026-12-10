@@ -530,7 +530,9 @@ class App:
                         portrait_version = str(portrait_path.stat().st_mtime_ns)
                     except OSError:
                         portrait_version = ""
-                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
+                sample_exists = bool(voice_training.get("hasSample"))
+                sample_version = str(voice_training.get("sampleVersion") or "")
+                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "hasSample": sample_exists, "sampleVersion": sample_version, "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
                 people[-1]['voiceProfiles'] = {
                     key: {name: profile.get(name) for name in ('speaker', 'custom_speaker_id')}
                     for key, profile in voice_profiles(p).items()
@@ -2844,6 +2846,12 @@ class Handler(BaseHTTPRequestHandler):
         if parts[2] == "person" and len(parts) == 4:
             p = self.app.pc.load()["people"].get(parts[3], {})
             return self.file(self.app.pc.asset_path(p.get("portrait")))
+        if parts[2] == "person" and len(parts) == 5 and parts[4] == "sample":
+            p = self.app.pc.load()["people"].get(parts[3])
+            if not p:
+                raise ValueError("人物不存在")
+            provider = parse_qs(urlsplit(self.path).query).get("provider", [""])[0]
+            return self.file(self.app.voice_training.sample_path(parts[3], p, provider=provider))
         if parts[2] == "reference" and len(parts) == 4:
             baseline = read(self.app.project / "项目状态.json", {}).get("latestApprovedDelivery", {})
             video = Path(baseline.get("path", ""))
@@ -2914,6 +2922,19 @@ class Handler(BaseHTTPRequestHandler):
                 return "private, max-age=86400"
         return "no-store"
 
+    @staticmethod
+    def _media_content_type(path: Path) -> str:
+        audio_types = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".m4a": "audio/mp4",
+            ".aac": "audio/aac",
+            ".flac": "audio/flac",
+            ".ogg": "audio/ogg",
+            ".opus": "audio/opus",
+        }
+        return audio_types.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
     def _try_accel_redirect(self, path: Path, download: bool) -> bool:
         """Delegate verified media file streaming to Nginx via X-Accel-Redirect when configured."""
         prefix = str(getattr(self.server, "media_accel_prefix", "") or "").strip()
@@ -2929,7 +2950,7 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import quote
         accel_uri = prefix.rstrip("/") + "/" + "/".join(quote(part, safe="") for part in rel.parts)
         self.send_response(200)
-        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Content-Type", self._media_content_type(path))
         self.send_header("Cache-Control", self._media_cache_control(download))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Accel-Redirect", accel_uri)
@@ -2959,7 +2980,7 @@ class Handler(BaseHTTPRequestHandler):
             if start > end or start >= size:
                 return self.reply(416, {"error": "文件范围超出长度"})
         self.send_response(206 if ranged else 200)
-        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Content-Type", self._media_content_type(path))
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Cache-Control", self._media_cache_control(download))
         self.send_header("X-Content-Type-Options", "nosniff")

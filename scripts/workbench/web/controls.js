@@ -38,16 +38,55 @@ document.addEventListener('pointerdown',e=>{if(activeSelect&&!activeSelect.popup
 document.addEventListener('scroll',e=>{if(activeSelect&&!activeSelect.popup.contains(e.target))closeSelect();},true);
 window.addEventListener('resize',()=>closeSelect());
 function enhanceAudio(audio){
-  if(styledAudio.has(audio))return;
-  const label=audio.getAttribute('aria-label')||'音乐';const player=document.createElement('div');player.className='audio-player';audio.before(player);player.append(audio);audio.controls=false;audio.classList.add('audio-source');
-  player.insertAdjacentHTML('beforeend',`<button type="button" class="audio-play" aria-label="播放 ${E(label)}">${icon('play')}</button><div class="audio-position"><input type="range" min="0" max="100" value="0" step="0.1" aria-label="${E(label)}播放进度" disabled><span class="audio-time">0:00 / ${audio.dataset.duration?musicDuration(Number(audio.dataset.duration)):'—'}</span></div><button type="button" class="audio-mute" aria-label="静音" aria-pressed="false">${icon('volume')}</button>`);
+  const existing=styledAudio.get(audio);
+  if(existing){existing.syncShell();return;}
+  const getLabel=()=>audio.getAttribute('aria-label')||'音频';
+  const player=document.createElement('div');player.className='audio-player';audio.before(player);player.append(audio);audio.controls=false;audio.classList.add('audio-source');
+  player.insertAdjacentHTML('beforeend',`<button type="button" class="audio-play" aria-label="播放 ${E(getLabel())}">${icon('play')}</button><div class="audio-position"><input type="range" min="0" max="100" value="0" step="0.1" aria-label="${E(getLabel())}播放进度" disabled><span class="audio-time">0:00 / ${audio.dataset.duration?musicDuration(Number(audio.dataset.duration)):'—'}</span></div><button type="button" class="audio-mute" aria-label="静音" aria-pressed="false">${icon('volume')}</button>`);
   const play=player.querySelector('.audio-play'),mute=player.querySelector('.audio-mute'),seek=player.querySelector('input'),time=player.querySelector('.audio-time');
-  const sync=()=>{play.innerHTML=icon(audio.paused?'play':'pause');play.setAttribute('aria-label',(audio.paused?'播放 ':'暂停 ')+label);const duration=Number.isFinite(audio.duration)?audio.duration:Number(audio.dataset.duration)||0;seek.disabled=!audio.readyState;seek.max=duration||100;seek.value=audio.currentTime;time.textContent=musicDuration(audio.currentTime)+' / '+(duration?musicDuration(duration):'—');seek.style.setProperty('--played',(duration?audio.currentTime/duration*100:0)+'%');};
-  play.onclick=async()=>{try{if(audio.paused)await audio.play();else audio.pause();}catch{notify('这首音乐暂时无法播放，请检查文件或重新上传。',true);}sync();};seek.oninput=()=>{audio.currentTime=Number(seek.value);sync();};mute.onclick=()=>{audio.muted=!audio.muted;mute.setAttribute('aria-pressed',String(audio.muted));mute.setAttribute('aria-label',audio.muted?'取消静音':'静音');mute.innerHTML=icon(audio.muted?'muted':'volume');};
-  ['play','pause','timeupdate','loadedmetadata','ended','durationchange'].forEach(event=>audio.addEventListener(event,sync));audio.addEventListener('error',()=>{play.disabled=true;time.textContent='文件不可用';});styledAudio.set(audio,player);sync();
+  let lastSrc=audio.getAttribute('src')||'',loadError=false;
+  const sync=()=>{
+    const label=getLabel();
+    const hasSrc=Boolean(audio.getAttribute('src')||audio.currentSrc);
+    player.hidden=audio.hidden;
+    play.disabled=!hasSrc||loadError;
+    play.innerHTML=icon(audio.paused?'play':'pause');
+    play.setAttribute('aria-label',(audio.paused?'播放 ':'暂停 ')+label);
+    seek.setAttribute('aria-label',label+'播放进度');
+    if(loadError){seek.disabled=true;time.textContent='文件不可用';return;}
+    const duration=Number.isFinite(audio.duration)?audio.duration:Number(audio.dataset.duration)||0;
+    seek.disabled=!hasSrc||!audio.readyState;
+    seek.max=duration||100;
+    seek.value=audio.currentTime;
+    time.textContent=musicDuration(audio.currentTime)+' / '+(duration?musicDuration(duration):'—');
+    seek.style.setProperty('--played',(duration?audio.currentTime/duration*100:0)+'%');
+  };
+  const syncShell=()=>{
+    const nextSrc=audio.getAttribute('src')||'';
+    if(nextSrc!==lastSrc){lastSrc=nextSrc;loadError=false;}
+    sync();
+  };
+  play.onclick=async()=>{
+    if(!audio.getAttribute('src')&&!audio.currentSrc)return;
+    try{if(audio.paused)await audio.play();else audio.pause();}catch{notify('这段音频暂时无法播放，请检查文件或重新上传。',true);}
+    sync();
+  };
+  seek.oninput=()=>{audio.currentTime=Number(seek.value);sync();};
+  mute.onclick=()=>{audio.muted=!audio.muted;mute.setAttribute('aria-pressed',String(audio.muted));mute.setAttribute('aria-label',audio.muted?'取消静音':'静音');mute.innerHTML=icon(audio.muted?'muted':'volume');};
+  ['loadstart','emptied','play','pause','timeupdate','loadedmetadata','canplay','ended','durationchange'].forEach(event=>audio.addEventListener(event,()=>{
+    if(event==='loadstart'||event==='loadedmetadata'||event==='canplay'||event==='emptied')loadError=false;
+    sync();
+  }));
+  audio.addEventListener('error',()=>{
+    if(!audio.getAttribute('src')&&!audio.currentSrc){loadError=false;sync();return;}
+    loadError=true;
+    sync();
+  });
+  styledAudio.set(audio,{player,syncShell});
+  syncShell();
 }
 function refreshControls(){document.querySelectorAll('summary').forEach(summary=>{if(styledDisclosures.has(summary))return;summary.insertAdjacentHTML('beforeend','<span class="disclosure-chevron">'+icon('chevron-down')+'</span>');styledDisclosures.add(summary);});document.querySelectorAll('select').forEach(enhanceSelect);document.querySelectorAll('audio').forEach(enhanceAudio);if(activeSelect&&!activeSelect.select.isConnected)closeSelect();}
 const controlObserver=new MutationObserver(()=>{cancelAnimationFrame(controlFrame);controlFrame=requestAnimationFrame(refreshControls);});
-controlObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled','selected','aria-label']});
+controlObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled','selected','aria-label','hidden','src']});
 document.addEventListener('input',e=>{if(e.target.tagName==='SELECT'&&styledSelects.has(e.target))syncSelect(e.target,styledSelects.get(e.target));});
 refreshControls();
