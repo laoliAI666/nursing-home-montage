@@ -1826,7 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path in ('/assets/covers/engine/cover_engine.mjs', '/assets/covers/teal-adaptive/layout.mjs', '/assets/styles/stickers.mjs'):
                 return self.file(self.app.skill / url.path.lstrip('/'))
             filename = {
-                "/": "index.html", "/app.js": "app.js", "/library.js": "library.js", "/video.js": "video.js",
+                "/": "index.html", "/app.js": "app.js", "/portrait_cropper.js": "portrait_cropper.js", "/library.js": "library.js", "/video.js": "video.js",
                 "/music.js": "music.js", "/controls.js": "controls.js", "/queue.js": "queue.js",
                 "/styles.js": "styles.js", "/styles.css": "styles.css", "/text_styles.js": "text_styles.js", "/materials.js": "materials.js",
                 "/materials.css": "materials.css", "/publish.js": "publish.js", "/publish.css": "publish.css",

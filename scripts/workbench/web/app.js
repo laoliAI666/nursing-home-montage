@@ -40,6 +40,7 @@ const paths = {
   'arrow-up':'<path d="M12 19V5m-6 6 6-6 6 6"/>'
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.clapper}</svg>`;
+window.icon = icon;
 function hydrateIcons(root = document) { root.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
 let state, route = 'create', selectedTask, editPerson, personEditorDialog = null, personEditorOpener = null, worksFilter = 'all', uploadTarget = 'source', scanResult, toastTimer;
 let createDraft = {};
@@ -1351,7 +1352,7 @@ function personPortraitEditor(p) {
           <button type="button" class="secondary" data-action="replace-person-portrait">${icon('image')} 更换人物图片</button>
         </div>
         <input type="file" id="person-portrait-replace" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" hidden>
-        <p class="form-help">上传一张正面照片。支持 JPG、PNG 或 WebP，最多 20 MB；更换后立即生效，仅影响后续新生成的视频。</p>
+        <p class="form-help">上传一张正面照片，选图后可裁切（默认 9:16，支持 3:4 / 自由比例）。支持 JPG、PNG 或 WebP，最多 20 MB；更换后立即生效，仅影响后续新生成的视频。</p>
         <p class="form-help person-portrait-status" id="person-portrait-status" role="status"></p>
         <p class="inline-error error-slot" id="person-portrait-error" role="alert"></p>
       </div>
@@ -1362,8 +1363,15 @@ function personUploadFields() {
   return `<div class="form-row person-upload-fields">
     <div class="form-group">
       <label class="field-label" for="person-photo">人物图片 <span class="optional">必填</span></label>
-      <input class="input" type="file" id="person-photo" name="photo" accept=".jpg,.jpeg,.png,.webp" aria-describedby="person-photo-help" required>
-      <p id="person-photo-help" class="form-help">上传一张正面照片。JPG、PNG 或 WebP，最多 20 MB。</p>
+      <input class="input" type="file" id="person-photo" name="photo" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" aria-describedby="person-photo-help" required>
+      <p id="person-photo-help" class="form-help">上传一张正面照片，选图后可裁切（默认 9:16，支持 3:4 / 自由比例）。JPG、PNG 或 WebP，最多 20 MB。</p>
+      <div class="person-new-photo-preview" id="person-photo-crop-preview" hidden>
+        <img id="person-photo-crop-img" src="" alt="已裁切的人物照片预览">
+        <div class="person-new-photo-meta">
+          <strong id="person-photo-crop-name"></strong>
+          <button type="button" class="text-button" data-action="recrop-new-photo">重新裁切</button>
+        </div>
+      </div>
     </div>
     <div class="form-group">
       <label class="field-label" for="person-recording">人物音频 <span class="optional">必填</span></label>
@@ -1683,9 +1691,90 @@ function bindPerson() {
     if(resetNote){resetNote.textContent='';resetNote.hidden=true;}
   });
   form.elements.name.addEventListener('input',()=>paintPersonVoice(form));
-  for (const input of [form.elements.photo, form.elements.recording]) {
-    input?.addEventListener('change',()=>paintPersonVoice(form));
-  }
+  form.elements.recording?.addEventListener('change',()=>paintPersonVoice(form));
+  let rawNewPhotoFile = null;
+  let croppedNewPhotoFile = null;
+  let newPhotoPreviewUrl = '';
+  const assignFileInput = (input, file) => {
+    if (!input) return;
+    if (!file) {
+      input.value = '';
+      return;
+    }
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+    } catch (_) {}
+  };
+  const showNewPhotoPreview = file => {
+    const wrap = form.querySelector('#person-photo-crop-preview');
+    const img = form.querySelector('#person-photo-crop-img');
+    const nameEl = form.querySelector('#person-photo-crop-name');
+    if (newPhotoPreviewUrl) {
+      URL.revokeObjectURL(newPhotoPreviewUrl);
+      newPhotoPreviewUrl = '';
+    }
+    if (!wrap || !img || !file) {
+      if (wrap) wrap.hidden = true;
+      return;
+    }
+    newPhotoPreviewUrl = URL.createObjectURL(file);
+    img.src = newPhotoPreviewUrl;
+    if (nameEl) nameEl.textContent = file.name;
+    wrap.hidden = false;
+  };
+  const runNewPhotoCrop = async (sourceFile, isInitialPick) => {
+    const errorSlot = form.querySelector('#person-error');
+    if (errorSlot) errorSlot.textContent = '';
+    const ext = (sourceFile.name.match(/\.[^.]+$/)?.[0] || '').toLowerCase();
+    if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext) || !sourceFile.size || sourceFile.size > 20 * 1024 * 1024) {
+      if (errorSlot) errorSlot.textContent = '请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。';
+      assignFileInput(form.elements.photo, croppedNewPhotoFile);
+      paintPersonVoice(form);
+      return;
+    }
+    try {
+      const cropped = typeof window.openPortraitCropper === 'function'
+        ? await window.openPortraitCropper(sourceFile, { defaultPreset: '9:16', confirmLabel: '确认裁切' })
+        : sourceFile;
+      if (!cropped) {
+        if (isInitialPick) assignFileInput(form.elements.photo, croppedNewPhotoFile);
+        paintPersonVoice(form);
+        return;
+      }
+      rawNewPhotoFile = sourceFile;
+      croppedNewPhotoFile = cropped;
+      assignFileInput(form.elements.photo, cropped);
+      showNewPhotoPreview(cropped);
+      paintPersonVoice(form);
+    } catch (err) {
+      if (errorSlot) errorSlot.textContent = err.message || '无法读取这张人物图片，请重新选择。';
+      if (isInitialPick) assignFileInput(form.elements.photo, croppedNewPhotoFile);
+      paintPersonVoice(form);
+    }
+  };
+  form.elements.photo?.addEventListener('change', async event => {
+    const file = event.target.files?.[0];
+    if (!file) {
+      rawNewPhotoFile = null;
+      croppedNewPhotoFile = null;
+      showNewPhotoPreview(null);
+      paintPersonVoice(form);
+      return;
+    }
+    await runNewPhotoCrop(file, true);
+  });
+  form.querySelector('[data-action="recrop-new-photo"]')?.addEventListener('click', async () => {
+    const src = rawNewPhotoFile || croppedNewPhotoFile;
+    if (src) await runNewPhotoCrop(src, false);
+  });
+  dialogRoot.addEventListener('close', () => {
+    if (newPhotoPreviewUrl) {
+      URL.revokeObjectURL(newPhotoPreviewUrl);
+      newPhotoPreviewUrl = '';
+    }
+  }, { once: true });
   form.querySelector('#person-voice-file')?.addEventListener('change', event=>{
     const note=form.querySelector('#person-selected-recording');
     const file=event.target.files[0];
@@ -1713,13 +1802,24 @@ function bindPerson() {
         if (portraitError) portraitError.textContent = '请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。';
         return;
       }
-      if (portraitStatus) portraitStatus.textContent = `正在上传并处理「${file.name}」…`;
+      let uploadFile = file;
+      if (typeof window.openPortraitCropper === 'function') {
+        try {
+          const cropped = await window.openPortraitCropper(file, { defaultPreset: '9:16', confirmLabel: '确认裁切并上传' });
+          if (!cropped) return;
+          uploadFile = cropped;
+        } catch (err) {
+          if (portraitError) portraitError.textContent = err.message || '无法读取这张人物图片，请重新选择。';
+          return;
+        }
+      }
+      if (portraitStatus) portraitStatus.textContent = `正在上传并处理「${uploadFile.name}」…`;
       await busy(portraitBtn, async () => {
         try {
-          const response = await fetch(`/api/people/${encodeURIComponent(current.id)}/portrait?name=${encodeURIComponent(file.name)}`, {
+          const response = await fetch(`/api/people/${encodeURIComponent(current.id)}/portrait?name=${encodeURIComponent(uploadFile.name)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
-            body: file,
+            body: uploadFile,
           });
           const out = await response.json();
           if (!response.ok) throw new Error(out.error || '人物图片更换失败');
@@ -1836,6 +1936,7 @@ function bindPerson() {
         if (data.has('id')) {
           await api('/api/people', {...Object.fromEntries(data), default:form.elements.default.checked});
         } else {
+          if (croppedNewPhotoFile) data.set('photo', croppedNewPhotoFile, croppedNewPhotoFile.name);
           await api('/api/people', undefined, {method:'POST', body:data});
         }
         if (form.isConnected) closePersonEditor(true);

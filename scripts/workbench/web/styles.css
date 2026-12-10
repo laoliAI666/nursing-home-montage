@@ -1570,6 +1570,135 @@ dialog.person-editor-dialog:not([open]) {
 .person-portrait-status {
   color: var(--pine-deep);
 }
+.person-new-photo-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+}
+.person-new-photo-preview[hidden] {
+  display: none;
+}
+.person-new-photo-preview img {
+  width: 48px;
+  height: 64px;
+  border-radius: 6px;
+  object-fit: cover;
+  object-position: top center;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+}
+.person-new-photo-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.person-new-photo-meta strong {
+  font-size: 12px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+dialog.portrait-crop-dialog {
+  width: min(740px, calc(100vw - 24px));
+  max-height: calc(100vh - 28px);
+  display: flex;
+  flex-direction: column;
+}
+dialog.portrait-crop-dialog:not([open]) {
+  display: none;
+}
+.portrait-crop-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line);
+  background: #f7faf4;
+}
+.portrait-crop-ratios {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.portrait-ratio-btn {
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.portrait-ratio-btn:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+.portrait-ratio-btn.active {
+  background: var(--pine);
+  border-color: var(--pine);
+  color: #f4f8ee;
+  font-weight: 600;
+}
+.portrait-crop-stage {
+  flex: 1;
+  min-height: 240px;
+  padding: 16px;
+  background: #10241f;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#portrait-crop-canvas {
+  display: block;
+  touch-action: none;
+}
+.portrait-crop-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 24px 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+.portrait-crop-error {
+  padding: 4px 24px 0;
+  margin: 0;
+}
+.portrait-crop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 24px;
+  border-top: 1px solid var(--line);
+  background: #fbfcf9;
+  margin-top: 10px;
+}
+.portrait-crop-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
 @media (max-width: 760px) {
   dialog.person-editor-dialog {
     width: calc(100vw - 16px);
