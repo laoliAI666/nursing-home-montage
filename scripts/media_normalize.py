@@ -241,16 +241,174 @@ _SCENE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("medical", re.compile(r"康复|理疗|医务室|诊室|护士站|护理站|评估室|体检|理疗床|康复器械|诊疗|医疗")),
     ("dining", re.compile(r"餐厅|食堂|用餐|就餐|餐桌|美食|营养餐|膳食|点餐|厨房|菜品")),
     ("room", re.compile(r"居室|卧室|房间|单人间|双人间|套房|床位|床头|衣柜|居家空间|样板间|阳台房")),
-    ("garden", re.compile(r"户外|花园|庭院|草坪|步道|凉亭|绿化|广场|露台|屋顶花园|树荫|公园|室外")),
+    (
+        "garden",
+        re.compile(
+            r"户外|花园|庭院|草坪|步道|凉亭|绿化|广场|露台|屋顶花园|树荫|公园|室外|农场|院内空地|"
+            r"楼外.*(?:遮阳伞|竹椅|座椅|树木|花坛|休闲)|遮阳伞.*(?:竹椅|座椅|户外|楼外)"
+        ),
+    ),
     ("activity", re.compile(r"活动室|书画|棋牌|麻将|台球|乒乓|影音|电影|手工|唱歌|舞蹈|瑜伽|健身|阅览|图书|多感官|娱乐")),
     ("lobby", re.compile(r"大厅|前厅|大堂|接待|前台|入口大厅|中庭")),
     ("corridor", re.compile(r"走廊|过道|通道|电梯厅|连廊|楼梯")),
     ("lounge", re.compile(r"公共休闲|休息区|会客厅|茶吧|阳光房|咖啡吧|公共区域|公区|客厅")),
-    ("exterior", re.compile(r"外立面|门头|外观|大楼|建筑|院区全景|大门|航拍|楼宇|园区入口")),
+    ("exterior", re.compile(r"外立面|门头|外观|大楼|建筑|院区全景|大门|航拍|楼宇|园区入口|金属字.*墙面|招牌")),
     ("detail", re.compile(r"特写|展柜|相框|荣誉墙|奖牌|标牌|门牌|海报|宣传栏|证书")),
 )
 
 GENERIC_SAFE_SCENE_TYPES = frozenset({"exterior", "lobby", "corridor", "lounge"})
+
+_SENTENCE_SCENE_RULES: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
+    (re.compile(r"户外|休闲广场|广场|花园|空中花园|庭院|步道|散步|绿化|露台|公园|室外|院区环境"), ("garden", "exterior")),
+    (re.compile(r"餐厅|食堂|膳食|营养餐|餐食|三餐|就餐|用餐|低盐|低脂|饮食"), ("dining", "lounge")),
+    (re.compile(r"浴室|卫生间|洗手间|淋浴|沐浴|马桶|洗漱"), ("bathroom", "room")),
+    (re.compile(r"居室|房间|卧室|单人间|双人间|套房|床位|房型|分区住|自理生活区|生活照护区|适老"), ("room", "corridor", "lounge")),
+    (re.compile(r"活动室|书画|棋牌|台球|乒乓|影音|阅览|阅读|手工|文娱|多功能活动|娱乐|社交"), ("activity", "lounge")),
+    (re.compile(r"医务室|康复|理疗|医护|护理|健康监测|慢病|诊疗|三甲|就医|急救|救助"), ("medical", "lounge", "corridor")),
+    (re.compile(r"大堂|大厅|前台|接待|会客"), ("lobby", "lounge")),
+    (re.compile(r"位置|位于|坐落|地址|街道|轨道|地铁|公交|交通|区位|出门坐车|大门"), ("exterior", "garden", "lobby")),
+)
+
+_GENERIC_FILE_STEM_RE = re.compile(
+    r"^(?:微信视频|微信图片|wechat|img|vid|mov|dsc|pxl|dcim|screenshot|screenrecording|"
+    r"video|image|photo|clip|file|media|asset|cut|shot|render|final|export|mmexport|tmp|"
+    r"[0-9a-f]{6,})$",
+    re.IGNORECASE,
+)
+
+_STOP_DESC_WORDS = frozenset({
+    "画面", "显示", "可见", "镜头", "两帧", "之间", "移动", "视角", "发生", "左右", "左侧", "右侧",
+    "上方", "下方", "远处", "旁边", "内部", "区域", "空间", "环境", "背景", "配有", "设有", "摆放",
+    "铺有", "装有", "带有", "进入", "露出", "转向", "摇向", "平移", "摇摄", "室内", "墙面", "地面",
+    "门前", "实景", "机构", "养老", "公寓", "老年", "仅作", "同机构",
+})
+
+_SIGNAGE_EXTERIOR_RE = re.compile(r"大门|门头|门牌|招牌|金属字|石材墙面|院墙|园区入口")
+
+
+def infer_sentence_scene_types(text: str) -> tuple[str, ...]:
+    """Infer preferred media sceneTypes (ordered by relevance) from a narration sentence."""
+    content = str(text or "").strip()
+    if not content:
+        return ()
+    ordered: list[str] = []
+    for pat, scenes in _SENTENCE_SCENE_RULES:
+        if pat.search(content):
+            for st in scenes:
+                if st not in ordered:
+                    ordered.append(st)
+    return tuple(ordered)
+
+
+def _meaningful_filename_stem(path: str) -> str:
+    base = Path(str(path or "")).stem.strip()
+    if not base:
+        return ""
+    # Strip trailing copy/index suffixes like "大门1", "大门_02", "门头 (2)", "大门-2".
+    cleaned = re.sub(r"(?:[\s_\-–—]*(?:\(\d+\)|（\d+）|\d+|copy|副本|新版|旧版))+$", "", base, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"[\s_\-–—]+", "", cleaned)
+    if len(cleaned) < 2 or _GENERIC_FILE_STEM_RE.match(cleaned):
+        return ""
+    return cleaned.lower()
+
+
+def _desc_bigrams(text: str) -> set[str]:
+    clean_text = re.sub(r"仅作同机构环境背景[。．.]*", "", str(text or ""))
+    # Strip quoted institution names so different shots mentioning the brand don't falsely collide
+    # unless they also share visual subject terms.
+    tokens = re.findall(r"[\u4e00-\u9fff]{2,}", clean_text)
+    grams: set[str] = set()
+    for tok in tokens:
+        if tok in _STOP_DESC_WORDS:
+            continue
+        if len(tok) <= 2:
+            grams.add(tok)
+        else:
+            for i in range(len(tok) - 1):
+                bg = tok[i : i + 2]
+                if bg not in _STOP_DESC_WORDS:
+                    grams.add(bg)
+    return grams
+
+
+def compute_scene_groups(items: list[dict]) -> dict[str, str]:
+    """Cluster visually/subject-identical assets (e.g., 大门1.mp4 and 大门2.mp4) into shared scene groups.
+
+    Each item should contain ``path`` (unique key) and optionally ``name``, ``description``, ``sceneType``.
+    Returns a mapping ``{path: group_id}`` where clustered items share the same ``group_id``.
+    """
+    valid = [item for item in items if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]]
+    n = len(valid)
+    if n == 0:
+        return {}
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    stems: list[str] = []
+    scenes: list[str] = []
+    grams_list: list[set[str]] = []
+    signage_flags: list[bool] = []
+    for item in valid:
+        path = item["path"]
+        name = str(item.get("name") or Path(path).name)
+        desc = str(item.get("description") or "")
+        st = item.get("sceneType")
+        if not isinstance(st, str) or st not in VALID_SCENE_TYPES:
+            st = classify_media_semantics(desc, name)["sceneType"]
+        stems.append(_meaningful_filename_stem(name))
+        scenes.append(st)
+        grams_list.append(_desc_bigrams(desc))
+        signage_flags.append(bool(_SIGNAGE_EXTERIOR_RE.search(f"{name} {desc}")) and st == "exterior")
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            # 1. Explicit numbered sequence of the same named subject (e.g., 大门1 / 大门2, 卧室A / 卧室B).
+            if stems[i] and stems[i] == stems[j] and (scenes[i] == scenes[j] or "other" in (scenes[i], scenes[j])):
+                union(i, j)
+                continue
+            # 2. Both are entrance/signage exterior shots of the same institution gate/wall.
+            if signage_flags[i] and signage_flags[j]:
+                union(i, j)
+                continue
+            # 3. Same sceneType with high visual-description bigram overlap.
+            if scenes[i] == scenes[j] and scenes[i] != "other":
+                gi, gj = grams_list[i], grams_list[j]
+                if len(gi) >= 4 and len(gj) >= 4:
+                    inter = len(gi & gj)
+                    union_len = len(gi | gj)
+                    if union_len > 0 and (inter / union_len) >= 0.48:
+                        union(i, j)
+
+    roots_to_members: dict[int, list[int]] = {}
+    for idx in range(n):
+        roots_to_members.setdefault(find(idx), []).append(idx)
+
+    result: dict[str, str] = {}
+    cluster_seq = 1
+    for root in sorted(roots_to_members):
+        members = roots_to_members[root]
+        if len(members) >= 2:
+            gid = f"G{cluster_seq}"
+            cluster_seq += 1
+            for idx in members:
+                result[valid[idx]["path"]] = gid
+        else:
+            idx = members[0]
+            result[valid[idx]["path"]] = f"S:{valid[idx]['path']}"
+    return result
 
 
 def classify_media_semantics(

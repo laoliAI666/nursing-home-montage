@@ -1071,7 +1071,13 @@ class Production:
         shots_list = self.read(self.job / 'shot-list.json', [])
         inv_files = self.read(self.job / 'inventory.json', {}).get('files') or []
         media_rev = self.read(self.job / 'independent-media-review.json', {})
-        from media_normalize import classify_media_semantics, is_specific_place_label, safe_context_label
+        from media_normalize import (
+            classify_media_semantics,
+            compute_scene_groups,
+            infer_sentence_scene_types,
+            is_specific_place_label,
+            safe_context_label,
+        )
 
         # Find affected sentence indices from blocking timestamps or shot metadata.
         affected_indices = set()
@@ -1100,26 +1106,42 @@ class Production:
         if not affected_indices:
             return False
 
-        # Build safe generic HD video/image replacement pool.
+        # Build scene-grouped replacement pool with global usage counts and semantic types.
         visual_candidates = []
         for row in inv_files:
             if row.get('kind') not in ('video', 'image'):
                 continue
             rev = media_rev.get(row.get('sha256', ''), {}) if isinstance(media_rev, dict) else {}
+            desc = rev.get('description', '')
             sem = classify_media_semantics(
-                rev.get('description', ''),
+                desc,
                 row.get('path', ''),
                 scene_type=rev.get('sceneType'),
                 generic_safe=rev.get('genericSafe') if isinstance(rev.get('genericSafe'), bool) else None,
             )
             visual_candidates.append({
                 'path': row['path'],
+                'name': Path(row['path']).name,
                 'kind': row['kind'],
                 'duration': float(row.get('duration') or 0),
+                'description': desc,
+                'sceneType': sem['sceneType'],
                 'genericSafe': sem['genericSafe'],
                 'lowRes': bool(row.get('lowRes') or rev.get('lowRes')),
             })
-        visual_candidates.sort(key=lambda r: (0 if r['genericSafe'] else 1, 1 if r['lowRes'] else 0, 0 if r['kind'] == 'video' else 1, -r['duration']))
+        scene_groups = compute_scene_groups(visual_candidates)
+        used_counts = {}
+        for sent in sentences:
+            for sh in (sent.get('shots') or []):
+                if isinstance(sh, dict) and isinstance(sh.get('path'), str):
+                    used_counts[sh['path']] = used_counts.get(sh['path'], 0) + 1
+        sentence_durations = {}
+        for sh in (shots_list or []):
+            si = sh.get('sentenceIndex')
+            if isinstance(si, int):
+                du = float(sh.get('duration') or (float(sh.get('end', 0)) - float(sh.get('start', 0))))
+                if du > 0:
+                    sentence_durations[si] = sentence_durations.get(si, 0.0) + du
 
         changed = False
         repaired_notes = []
@@ -1136,19 +1158,90 @@ class Production:
                     repaired_notes.append(f'第 {idx + 1} 句角标「{cur_label}」调整为「{new_label or "无"}」')
             if (has_media_issue or has_label_issue) and 0 < idx < len(sentences) - 1 and visual_candidates:
                 cur_paths = {sh.get('path') for sh in (sent.get('shots') or []) if isinstance(sh, dict)}
-                replacement = next((c for c in visual_candidates if c['path'] not in cur_paths and c['genericSafe']), None)
-                if replacement is None and has_media_issue:
-                    replacement = next((c for c in visual_candidates if c['path'] not in cur_paths), None)
-                if replacement is not None:
-                    sent['shots'] = [{
-                        'path': replacement['path'],
-                        'sourceStart': 0,
-                        'weight': 1,
-                        'match': 'context',
-                        'description': '视觉复核自动返修替换为院区安全通用背景镜头',
-                    }]
+                prev_shots = sentences[idx - 1].get('shots') or []
+                next_shots = sentences[idx + 1].get('shots') or []
+                prev_group = scene_groups.get(prev_shots[-1].get('path')) if prev_shots and isinstance(prev_shots[-1], dict) else None
+                next_group = scene_groups.get(next_shots[0].get('path')) if next_shots and isinstance(next_shots[0], dict) else None
+                avoid_groups = {g for g in (prev_group, next_group) if g}
+                sentence_scenes = infer_sentence_scene_types(sent.get('text', ''))
+                target_sec = sentence_durations.get(idx) or max(2.5, len(re.findall(r'[\u4e00-\u9fffA-Za-z0-9]', str(sent.get('text', '')))) / 3.4)
+                min_shots = max(1, min(4, int((target_sec + 3.99) // 4.0)))
+
+                def _cand_rank(c):
+                    st = c['sceneType']
+                    gid = scene_groups.get(c['path'])
+                    in_cur = 1 if c['path'] in cur_paths else 0
+                    same_neighbor = 1 if (gid and gid in avoid_groups) else 0
+                    if sentence_scenes and st in sentence_scenes:
+                        topic_fit = 0
+                        scene_rank = sentence_scenes.index(st)
+                    else:
+                        topic_fit = 1
+                        scene_rank = 10
+                    safe_ok = 0 if (topic_fit == 0 or c['genericSafe']) else 1
+                    low_res = 1 if c['lowRes'] else 0
+                    return (
+                        in_cur,
+                        same_neighbor,
+                        topic_fit,
+                        scene_rank,
+                        safe_ok,
+                        low_res,
+                        used_counts.get(c['path'], 0),
+                        0 if c['kind'] == 'video' else 1,
+                        -c['duration'],
+                    )
+
+                ranked = sorted(visual_candidates, key=_cand_rank)
+                picked = []
+                picked_paths = set()
+                picked_groups = set()
+                covered = 0.0
+                for allow_fallback_safe in (False, True):
+                    for c in ranked:
+                        if covered >= target_sec and len(picked) >= min_shots:
+                            break
+                        if len(picked) >= 4:
+                            break
+                        if c['path'] in cur_paths or c['path'] in picked_paths:
+                            continue
+                        topic_match = bool(sentence_scenes and c['sceneType'] in sentence_scenes)
+                        if not allow_fallback_safe and not (topic_match or c['genericSafe']):
+                            continue
+                        if not has_media_issue and not (topic_match or c['genericSafe']):
+                            continue
+                        gid = scene_groups.get(c['path'])
+                        if gid and gid in picked_groups:
+                            continue
+                        if not picked and gid and gid == prev_group:
+                            continue
+                        picked.append(c)
+                        picked_paths.add(c['path'])
+                        if gid:
+                            picked_groups.add(gid)
+                        covered += (c['duration'] if c['kind'] == 'video' and c['duration'] > 0 else 4.5)
+                    if covered >= target_sec and len(picked) >= min_shots:
+                        break
+                if picked:
+                    # Keep the tail shot's scene group distinct from next sentence's opening shot if possible.
+                    if len(picked) > 1 and next_group and scene_groups.get(picked[-1]['path']) == next_group:
+                        swap_idx = next((i for i in range(len(picked) - 1) if scene_groups.get(picked[i]['path']) != next_group), None)
+                        if swap_idx is not None and (swap_idx > 0 or scene_groups.get(picked[-1]['path']) != prev_group):
+                            picked[swap_idx], picked[-1] = picked[-1], picked[swap_idx]
+                    sent['shots'] = [
+                        {
+                            'path': c['path'],
+                            'sourceStart': 0,
+                            'weight': 1,
+                            'match': 'context',
+                            'description': '视觉复核自动返修替换为院区主题/安全背景镜头',
+                        }
+                        for c in picked
+                    ]
+                    for c in picked:
+                        used_counts[c['path']] = used_counts.get(c['path'], 0) + 1
                     changed = True
-                    repaired_notes.append(f'第 {idx + 1} 句已自动替换安全背景镜头')
+                    repaired_notes.append(f'第 {idx + 1} 句已自动替换 {len(picked)} 个不同场景背景镜头')
 
         if not changed:
             return False

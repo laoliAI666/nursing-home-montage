@@ -194,7 +194,7 @@ def caption_parts(s, typography, protected, characters, cursor, *, focus_terms=(
     return result
 
 
-def fit_shot_windows(shots, files, count, fps, *, fallback_pool=None):
+def fit_shot_windows(shots, files, count, fps, *, fallback_pool=None, group_of=None):
     """Allocate measured narration frames within the reviewed source footage."""
     if count<len(shots):raise ValueError('Too many shots for this sentence')
     weights=[shot.get('weight',1) for shot in shots]
@@ -223,16 +223,32 @@ def fit_shot_windows(shots, files, count, fps, *, fallback_pool=None):
             starts[i]=min(starts[i],max(0,row['duration']-lengths[i]/fps))
     fitted=[[shot,start,length] for shot,start,length in zip(shots,starts,lengths)]
     if remaining and fallback_pool:
-        # Fill shortfall from distinct alternate footage before ever replaying a clip.
-        for alt in fallback_pool:
-            if not remaining:break
-            if fitted and alt['path']==fitted[-1][0]['path']:continue
-            row=files[alt['path']]
-            cap=remaining if row['kind']!='video' else math.floor((row['duration']+.001)*fps+1e-9)
-            if cap<fps and cap<remaining:continue
-            extra=min(remaining,cap)
-            if extra>0:
-                fitted.append([alt,0,extra]);remaining-=extra
+        # Fill shortfall from distinct scene groups first, then distinct paths, before ever replaying a clip.
+        used_groups={group_of(item[0]['path']) for item in fitted} if group_of else set()
+        used_groups.discard(None)
+        used_paths_local={item[0]['path'] for item in fitted}
+        for strict_group in (True, False):
+            if not remaining:
+                break
+            for alt in fallback_pool:
+                if not remaining:break
+                alt_path=alt['path']
+                if alt_path in used_paths_local:continue
+                if fitted and alt_path==fitted[-1][0]['path']:continue
+                alt_group=group_of(alt_path) if group_of else None
+                if strict_group and alt_group and alt_group in used_groups:
+                    continue
+                if not strict_group and alt_group and fitted and group_of and alt_group==group_of(fitted[-1][0]['path']):
+                    continue
+                row=files[alt_path]
+                cap=remaining if row['kind']!='video' else math.floor((row['duration']+.001)*fps+1e-9)
+                if cap<fps and cap<remaining:continue
+                extra=min(remaining,cap)
+                if extra>0:
+                    fitted.append([alt,0,extra]);remaining-=extra
+                    used_paths_local.add(alt_path)
+                    if alt_group:
+                        used_groups.add(alt_group)
     if remaining:
         # Replay a reviewed moving shot from this sentence only when no alternate footage exists.
         index=max(range(len(shots)),key=lengths.__getitem__)
@@ -356,19 +372,30 @@ def build(job):
     (job/'subtitles.srt').write_text('\n\n'.join(str(i+1)+'\n'+stamp(c['start'])+' --> '+stamp(c['end'])+'\n'+'\n'.join(c['lines']) for i,c in enumerate(cues))+'\n', encoding='utf-8')
     source_root=Path(read(job/'inventory.json')['source']);shots=[];ledger=[]
     media_review = read(job/'independent-media-review.json') if (job/'independent-media-review.json').is_file() else {}
-    from media_normalize import classify_media_semantics, ensure_compatible_media, is_specific_place_label, safe_context_label
+    from media_normalize import (
+        classify_media_semantics,
+        compute_scene_groups,
+        ensure_compatible_media,
+        infer_sentence_scene_types,
+        is_specific_place_label,
+        safe_context_label,
+    )
     sem_by_path = {}
+    group_inputs = []
     for r in files.values():
         if r['kind'] not in ('video', 'image'):
             continue
         rev = media_review.get(r['sha256'], {}) if isinstance(media_review, dict) else {}
+        desc = rev.get('description', '')
         sem = classify_media_semantics(
-            rev.get('description', ''),
+            desc,
             r['path'],
             scene_type=rev.get('sceneType'),
             generic_safe=rev.get('genericSafe') if isinstance(rev.get('genericSafe'), bool) else None,
         )
         sem_by_path[r['path']] = {**sem, 'lowRes': bool(r.get('lowRes') or rev.get('lowRes'))}
+        group_inputs.append({'path': r['path'], 'name': Path(r['path']).name, 'description': desc, 'sceneType': sem['sceneType']})
+    scene_groups = compute_scene_groups(group_inputs)
     used_paths={}
     for s in plan['sentences']:
         for sh in s['shots']:
@@ -376,6 +403,7 @@ def build(job):
     visual_files=[r for r in files.values() if r['kind'] in ('video','image')]
     sentence_shot_spans = {}
     norm_cache_dir = pc.directory() / 'cache' / 'normalized-media'
+    prev_shot_group = None
     for si,sentence in enumerate(plan['sentences']):
         selected=sentence['shots'];start_frame=round(boundaries[si]*fps);last_frame=round(boundaries[si+1]*fps);count=last_frame-start_frame
         running=start_frame
@@ -383,18 +411,44 @@ def build(job):
         next_first=(plan['sentences'][si+1]['shots'][0]['path']
                     if si+1<len(plan['sentences']) and plan['sentences'][si+1].get('shots') else None)
         avoid={sh['path'] for sh in selected}|({next_first} if next_first else set())
+        next_first_group = scene_groups.get(next_first) if next_first else None
+        avoid_groups = (
+            {scene_groups.get(sh['path']) for sh in selected if sh['path'] in scene_groups}
+            | ({prev_shot_group} if prev_shot_group else set())
+            | ({next_first_group} if next_first_group else set())
+        )
+        avoid_groups.discard(None)
         direct_scenes = {
             sem_by_path.get(sh['path'], {}).get('sceneType')
             for sh in selected
             if sh.get('match') == 'direct' and sem_by_path.get(sh['path'], {}).get('sceneType') not in (None, 'other')
         }
+        sentence_scenes = infer_sentence_scene_types(sentence.get('text', ''))
         pool_rows=[r for r in visual_files if (not moving_only or r['kind']=='video') and r['path'] not in avoid]
         def _pool_rank(r):
             info = sem_by_path.get(r['path'], {})
-            same_scene = 0 if (direct_scenes and info.get('sceneType') in direct_scenes) else 1
-            safe_generic = 0 if info.get('genericSafe') else 1
+            st = info.get('sceneType')
+            gid = scene_groups.get(r['path'])
+            same_group = 1 if (gid and gid in avoid_groups) else 0
+            if direct_scenes and st in direct_scenes:
+                scene_rank = 0
+            elif sentence_scenes and st in sentence_scenes:
+                scene_rank = 1 + sentence_scenes.index(st)
+            else:
+                scene_rank = 10
+            topic_fit = scene_rank < 10
+            safe_generic = 0 if (topic_fit or info.get('genericSafe')) else 1
             low_res = 1 if info.get('lowRes') else 0
-            return (same_scene, safe_generic, low_res, used_paths.get(r['path'], 0), 0 if r['kind'] == 'video' else 1, -float(r.get('duration', 0)))
+            return (
+                same_group,
+                0 if topic_fit else 1,
+                scene_rank,
+                safe_generic,
+                low_res,
+                used_paths.get(r['path'], 0),
+                0 if r['kind'] == 'video' else 1,
+                -float(r.get('duration', 0)),
+            )
         pool_rows.sort(key=_pool_rank)
         fallback_pool=[
             {
@@ -408,7 +462,10 @@ def build(job):
             for r in pool_rows
         ]
         spans = []
-        for s,src_start,length in fit_shot_windows(selected,files,count,fps,fallback_pool=fallback_pool):
+        fitted_windows = fit_shot_windows(
+            selected, files, count, fps, fallback_pool=fallback_pool, group_of=scene_groups.get
+        )
+        for s,src_start,length in fitted_windows:
             used_paths[s['path']]=used_paths.get(s['path'],0)+1
             st=running/fps;running+=length;end=running/fps
             row=files[s['path']];orig=(source_root/s['path']).resolve()
@@ -446,6 +503,8 @@ def build(job):
             shots.append(shot)
             spans.append((st, end - st, match_kind, is_fb))
             ledger.append({'file':shot['asset'],'source':str(orig),'sha256':row['sha256'],'kind':row['kind'],'modified':normalized})
+        if fitted_windows:
+            prev_shot_group = scene_groups.get(fitted_windows[-1][0]['path'])
         sentence_shot_spans[si] = spans
     write(job/'shot-list.json',shots);write(job/'asset-sources.json',ledger)
     from content_review import shot_audit

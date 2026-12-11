@@ -196,7 +196,7 @@ class Editor:
             if missing:observe(missing)
             for ident in missing:
                 if candidates[ident]['sha256'] not in stored:observe([ident])
-        from media_normalize import classify_media_semantics
+        from media_normalize import classify_media_semantics, compute_scene_groups
         result = []
         for x in visual:
             if x['sha256'] not in stored:
@@ -209,6 +209,12 @@ class Editor:
             merged = {k: x[k] for k in ('path', 'kind', 'duration', 'width', 'height')} | st_row
             merged['lowRes'] = bool(x.get('lowRes') or st_row.get('lowRes'))
             result.append(merged)
+        groups = compute_scene_groups(result)
+        group_counts = Counter(groups.values())
+        for item in result:
+            gid = groups.get(item['path'])
+            if gid and group_counts.get(gid, 0) >= 2:
+                item['sceneGroup'] = gid
         # Prioritize HD assets before low-resolution (<720p) assets while preserving relative order
         result.sort(key=lambda item: (1 if item.get('lowRes') else 0))
         if result and not any(x['kind'] == 'video' and x['motion'] for x in result):
@@ -575,12 +581,30 @@ class Editor:
 
     @staticmethod
     def ensure_shot_variety_and_coverage(sentences, selected, fact_media):
-        """Eliminate consecutive duplicate clips and ensure enough footage duration per sentence."""
+        """Eliminate consecutive duplicate/same-scene-group clips and ensure enough footage duration per sentence."""
         if len(selected) < 2:
             return
 
+        from media_normalize import classify_media_semantics, compute_scene_groups, infer_sentence_scene_types
+
         specific_room = ('浴室', '淋浴', '卫生间', '洗手间', '马桶', '洗手台', '浴椅', '扶手', '拉绳', '卧室', '床铺', '衣柜')
         room_topics = ('居室', '卧室', '房间', '房型', '住', '卫浴', '浴室', '卫生间', '淋浴', '适老', '扶手', '床')
+
+        sem_by_path = {}
+        group_inputs = []
+        for path, row in selected.items():
+            sem = classify_media_semantics(
+                row.get('description', ''),
+                path,
+                scene_type=row.get('sceneType'),
+                generic_safe=row.get('genericSafe') if isinstance(row.get('genericSafe'), bool) else None,
+            )
+            sem_by_path[path] = {**sem, 'lowRes': bool(row.get('lowRes'))}
+            group_inputs.append({'path': path, 'name': Path(path).name, 'description': row.get('description', ''), 'sceneType': sem['sceneType']})
+        scene_groups = compute_scene_groups(group_inputs)
+
+        def group_of(path):
+            return scene_groups.get(path) if path else None
 
         def capacity(shot):
             row = selected[shot['path']]
@@ -592,19 +616,43 @@ class Editor:
             desc = row.get('description', '')
             return any(word in desc for word in specific_room)
 
-        def pick(candidates, used, avoid, preferred=(), *, allow_specific=True):
-            first = [p for p in preferred if p in candidates and p not in avoid]
+        def pick(candidates, used, avoid, preferred=(), *, allow_specific=True, avoid_groups=(), sentence_scenes=()):
+            avoid_g = {g for g in avoid_groups if g}
+            first = [p for p in preferred if p in candidates and p not in avoid and group_of(p) not in avoid_g]
             rest = [p for p in candidates if p not in avoid and p not in first]
             if not allow_specific:
-                neutral = [p for p in rest if not is_specific_room(candidates[p])]
+                neutral = [
+                    p for p in rest
+                    if (not is_specific_room(candidates[p]))
+                    or (sentence_scenes and sem_by_path.get(p, {}).get('sceneType') in sentence_scenes)
+                ]
                 if neutral:
                     rest = neutral
-            rest.sort(key=lambda p: (
-                0 if not is_specific_room(candidates[p]) else 1,
-                0 if candidates[p]['kind'] == 'video' else 1,
-                used.get(p, 0),
-                -float(candidates[p].get('duration', 0)),
-            ))
+
+            def _rank(p):
+                info = sem_by_path.get(p, {})
+                st = info.get('sceneType')
+                same_group = 1 if (avoid_g and group_of(p) in avoid_g) else 0
+                if sentence_scenes and st in sentence_scenes:
+                    topic_fit = 0
+                    scene_rank = sentence_scenes.index(st)
+                else:
+                    topic_fit = 1
+                    scene_rank = 10
+                safe_rank = 0 if (topic_fit == 0 or info.get('genericSafe') or not is_specific_room(candidates[p])) else 1
+                low_res = 1 if info.get('lowRes') else 0
+                return (
+                    same_group,
+                    topic_fit,
+                    scene_rank,
+                    safe_rank,
+                    low_res,
+                    0 if candidates[p]['kind'] == 'video' else 1,
+                    used.get(p, 0),
+                    -float(candidates[p].get('duration', 0)),
+                )
+
+            rest.sort(key=_rank)
             pool = first + rest
             return pool[0] if pool else None
 
@@ -626,20 +674,28 @@ class Editor:
             preferred = [p for ident in sentence.get('factIds', []) if isinstance(ident, str)
                          for p in fact_media.get(ident, []) if p in available]
             allow_specific = any(word in sentence.get('text', '') for word in room_topics)
+            sentence_scenes = infer_sentence_scene_types(sentence.get('text', ''))
             next_first = (sentences[i + 1]['shots'][0]['path']
                           if i + 1 < len(sentences) and sentences[i + 1].get('shots') else None)
 
-            # 1. Remove consecutive same-asset repeats (across boundary and within sentence).
+            # 1. Remove consecutive same-asset or same-scene-group repeats (across boundary and within sentence).
             shots = sentence['shots']
             for j, shot in enumerate(shots):
                 prev = prev_path if j == 0 else shots[j - 1]['path']
-                if shot['path'] != prev:
+                same_asset = shot['path'] == prev
+                same_group = bool(prev and group_of(shot['path']) and group_of(shot['path']) == group_of(prev))
+                if not (same_asset or same_group):
                     continue
                 after = shots[j + 1]['path'] if j + 1 < len(shots) else next_first
-                avoid = {prev} | ({after} if after else set())
-                alt = (pick(available, used, avoid, preferred, allow_specific=allow_specific)
-                       or pick(available, used, {prev}, preferred, allow_specific=allow_specific))
-                if alt:
+                avoid = {prev, shot['path']} | ({after} if after else set())
+                avoid_g = {group_of(prev), group_of(shot['path']), group_of(after)}
+                alt = (
+                    pick(available, used, avoid, preferred, allow_specific=allow_specific,
+                         avoid_groups=avoid_g, sentence_scenes=sentence_scenes)
+                    or pick(available, used, {prev}, preferred, allow_specific=allow_specific,
+                            avoid_groups={group_of(prev)}, sentence_scenes=sentence_scenes)
+                )
+                if alt and group_of(alt) != group_of(prev):
                     used[shot['path']] = max(0, used[shot['path']] - 1)
                     used[alt] += 1
                     shots[j] = make_shot(alt, available, preferred, shot.get('weight', 1))
@@ -652,14 +708,21 @@ class Editor:
             added = False
             while (sum(capacity(s) for s in shots) < est or len(shots) < min_shots) and len(shots) < max_shots:
                 current_paths = {s['path'] for s in shots}
+                current_groups = {group_of(s['path']) for s in shots}
                 last = shots[-1]['path']
                 avoid = current_paths | ({prev_path} if prev_path else set()) | ({next_first} if next_first else set())
-                alt = pick(available, used, avoid, preferred, allow_specific=allow_specific)
+                avoid_g = current_groups | {group_of(prev_path), group_of(next_first)}
+                alt = pick(available, used, avoid, preferred, allow_specific=allow_specific,
+                           avoid_groups=avoid_g, sentence_scenes=sentence_scenes)
+                if alt is None or group_of(alt) in avoid_g:
+                    cand = pick(available, used, {last} | ({next_first} if next_first else set()),
+                                preferred, allow_specific=allow_specific,
+                                avoid_groups={group_of(last), group_of(next_first)}, sentence_scenes=sentence_scenes)
+                    if cand is not None:
+                        alt = cand
                 if alt is None:
-                    alt = pick(available, used, {last} | ({next_first} if next_first else set()),
-                               preferred, allow_specific=allow_specific)
-                if alt is None:
-                    alt = pick(available, used, {last}, preferred, allow_specific=allow_specific)
+                    alt = pick(available, used, {last}, preferred, allow_specific=allow_specific,
+                               avoid_groups={group_of(last)}, sentence_scenes=sentence_scenes)
                 if alt is None:
                     break
                 used[alt] += 1
@@ -1378,14 +1441,14 @@ class Editor:
             'label 为该小节的简短章节标签（2 至 10 个常用汉字，不含换行、括号或特殊符号）；'
             '【角标防错配硬规则】只有当该小节至少有一个 match="direct" 的对应实拍镜头时，label 才允许写具体物理场所名（如“居住空间”“营养餐厅”“户外花园”）；'
             '若该小节所有镜头均为 match="context"（无直拍画面，用院区通用空镜作背景），label 禁止写具体场所名，必须改用非空间主题词（如“医养配套”“交通区位”“照护服务”“院内生活”“入住说明”）或留空字符串 ""！'
-            '选镜时优先选 lowRes 为 false 的高清素材；无直拍素材作 context 背景时优先选 genericSafe 为 true 的院区环境/大堂/走廊/公区空镜，严禁拿卫生间、特写或无关科室镜头垫背景。'
+            '选镜时优先匹配与台词主题一致的实拍画面（例如提到户外广场、花园、步道、散步时优先选 sceneType 为 garden 的户外庭院/广场/步道视频，即使 lowRes 为 true 也优于拿大门招牌墙硬撑）；无直拍素材作 context 背景时优先选 lowRes 为 false 且 genericSafe 为 true 的院区环境/大堂/走廊/公区空镜，严禁拿卫生间、特写或无关科室镜头垫背景。'
             + sub_rule +
             'factIds 根据实际台词匹配，核心事实优先用 f 编号，其他可用 e 编号。每个事实小节需有来源。'
             '首尾只选有运动的真实视频。画面直接呈现台词事实时在 match 填 direct，否则填 context 并在 description 说明仅作背景。'
             'shots 的 path 填 mediaById 里的 M 开头编号，另填原片起始秒 sourceStart、相对时长 weight 和 description。'
             '【剪辑防重与时长硬约束】对照 segmentEstimatedSeconds 和各视频的 duration：每小节所选镜头的可用时长合计必须不少于该小节的预估秒数；'
             '第 1 小节（开头）配约 2 秒一个的快切运动实拍混剪（例如 6–8 秒开头配 3–4 个不同运动视频，吸引观众停留）；正文单镜头不超过 4 秒，长句配 2–4 个不同素材，避免单段视频长时间停留、循环播放或短闪切；'
-            '相邻两个小节的首尾以及同一小节内部，禁止连续使用同一段素材（同一 M 编号），优先轮换本机构其他相关实拍。'
+            '相邻两个小节的首尾以及同一小节内部，禁止连续使用同一段素材（同一 M 编号）或同一 sceneGroup（拍同一面大门/同一机位的不同视频），优先轮换本机构其他相关实拍。'
             'plan.institution 填 name、displayName、headline，后两项最多 12 字。'
             'plan.cover 填不带分行标记（严禁使用 / 或换行符）的 main_title 字符串和恰好三个 labels，每项含 text、source 和视频提帧秒 time。'
             '每枚封面标签 text 严格控制在 2 至 5 个汉字内（如“院区环境”“居住空间”“活动空间”），超过 5 个汉字会放不下。'
