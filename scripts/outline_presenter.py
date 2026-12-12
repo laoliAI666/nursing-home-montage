@@ -4,7 +4,7 @@
 # ///
 """Build a temporally stabilized video overlay from the genuine person matte; no facial synthesis."""
 from pathlib import Path
-import subprocess, json, math, argparse
+import subprocess, json, math, argparse, os
 import numpy as np
 import cv2
 from PIL import Image, ImageDraw
