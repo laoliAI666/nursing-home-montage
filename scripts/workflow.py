@@ -875,6 +875,57 @@ _WHISPER_MODEL_CACHE = {}
 _NUMERAL_HINT_RE = re.compile(r'[0-9０-９零一二两三四五六七八九十百千万亿点]+')
 
 
+def _select_whisper_device():
+    override = os.environ.get('MONTAGE_WHISPER_DEVICE', '').strip().lower()
+    if override:
+        ct = os.environ.get('MONTAGE_WHISPER_COMPUTE_TYPE', '').strip().lower()
+        if not ct:
+            ct = 'float16' if override in ('mps', 'cuda') else 'int8'
+        return override, ct
+    if sys.platform == 'darwin':
+        try:
+            import ctranslate2
+            if 'float16' in ctranslate2.get_supported_compute_types('mps'):
+                return 'mps', 'float16'
+        except Exception:
+            pass
+    return 'cpu', 'int8'
+
+
+def _scale_alignment_timestamps(raw_alignment, scaled_audio, raw_audio, rate, text):
+    """Linearly scale raw-audio word/segment timestamps to match an atempo-adjusted audio file."""
+    import copy
+    raw_dur = decoded_duration(raw_audio)
+    scaled_dur = decoded_duration(scaled_audio)
+    scale = (scaled_dur / raw_dur) if raw_dur > 1e-6 else (1.0 / float(rate))
+    result = copy.deepcopy(raw_alignment)
+    result['sha256'] = sha(scaled_audio)
+    result['scaledFromRaw'] = {
+        'rawSha256': sha(raw_audio),
+        'rate': float(rate),
+        'scale': round(scale, 8),
+        'rawDuration': round(raw_dur, 4),
+        'scaledDuration': round(scaled_dur, 4),
+    }
+    prev_t = 0.0
+    for seg in result.get('segments') or []:
+        s_start = max(prev_t, min(scaled_dur, round(float(seg.get('start', 0.0)) * scale, 4)))
+        s_end = max(s_start, min(scaled_dur, round(float(seg.get('end', s_start)) * scale, 4)))
+        seg['start'] = s_start
+        seg['end'] = s_end
+        w_prev = s_start
+        for w in seg.get('words') or []:
+            w_start = max(w_prev, min(scaled_dur, round(float(w.get('start', w_prev)) * scale, 4)))
+            w_end = max(w_start, min(scaled_dur, round(float(w.get('end', w_start)) * scale, 4)))
+            w['start'] = w_start
+            w['end'] = w_end
+            w_prev = w_end
+        prev_t = s_start
+    from alignment import character_map
+    character_map(result, text, clean, phonemes)
+    return result
+
+
 def merge_initial_asr_hint(prompt, retry_prompt):
     """Merge non-numeric institution proper-name hint into the first ASR pass to avoid cold retries."""
     base = str(prompt or '').strip()
@@ -906,23 +957,36 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
     cache_dir=Path.home()/cfg['alignment']['local_cache']
     model_path=str(cache_dir) if cache_dir.exists() else cfg['alignment']['model']
     threads=int(cfg['alignment']['threads'])
-    model_key=(id(WhisperModel), model_path, threads)
+    use_shared_asr=isinstance(WhisperModel, type) and getattr(WhisperModel, '__module__', '').startswith('faster_whisper')
+    device, compute_type = _select_whisper_device() if use_shared_asr else ('cpu', 'int8')
+    model_key=(id(WhisperModel), model_path, device, compute_type, threads)
     model=_WHISPER_MODEL_CACHE.get(model_key)
     def _get_model():
-        nonlocal model
+        nonlocal model, device, compute_type
         if model is None:
+            def _load(dev, ct):
+                kwargs = {'device': dev, 'compute_type': ct}
+                if dev == 'cpu':
+                    kwargs['cpu_threads'] = threads
+                try:
+                    return WhisperModel(model_path, local_files_only=True, **kwargs)
+                except Exception:
+                    return WhisperModel(model_path, **kwargs)
             try:
-                model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=threads,local_files_only=True)
+                model = _load(device, compute_type)
             except Exception:
-                model=WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=threads)
-            _WHISPER_MODEL_CACHE[model_key]=model
+                if device != 'cpu':
+                    device, compute_type = 'cpu', 'int8'
+                    model = _load(device, compute_type)
+                else:
+                    raise
+            _WHISPER_MODEL_CACHE[(id(WhisperModel), model_path, device, compute_type, threads)] = model
         return model
     cc=OpenCC('t2s');expected=phonemes(text)
-    use_shared_asr=isinstance(WhisperModel, type) and getattr(WhisperModel, '__module__', '').startswith('faster_whisper')
     shared_asr=SharedCache(project_root()) if use_shared_asr else None
     model_id=str(cfg['alignment'].get('model') or model_path)
     def recognize(hint, hotwords=None):
-        asr_key=key_for({'audioSha256':audio_sha,'dialect':dialect,'model':model_id,'compute':'int8','beam':5,'prompt':hint or '','hotwords':hotwords or ''})
+        asr_key=key_for({'audioSha256':audio_sha,'dialect':dialect,'model':model_id,'device':device,'compute':compute_type,'beam':5,'prompt':hint or '','hotwords':hotwords or ''})
         def _produce():
             opts={'hotwords': hotwords} if hotwords else {}
             parts,_=_get_model().transcribe(str(audio),language='zh',beam_size=5,word_timestamps=True,vad_filter=False,initial_prompt=hint or None,**opts)
@@ -1078,8 +1142,8 @@ def fit_voice_duration(audio, out, cfg, target):
                                      'sourceSha256':sha(audio)}}
 
 
-def voice(job,reuse=None):
-    plan,_=validate_plan(job);setup(job);cfg=settings(job);
+def _voice_cache_context(job, reuse=None):
+    plan,_=validate_plan(job);setup(job);cfg=settings(job)
     from preflight import require_preflight
     from content_review import require_review
     require_preflight(job);require_review(job)
@@ -1092,6 +1156,10 @@ def voice(job,reuse=None):
         cache_inputs['durationPolicy']={'target':target,'minimum':55,'lead':cfg['voice']['start'],'fps':cfg['video']['fps']}
     key=digest(cache_inputs)
     cache=project_root()/'作品/.montage-cache/voice'/f'{key}.json'
+    return plan, cfg, text, out, target, key, cache
+
+
+def _try_restore_voice_cache(job, text, out, key, cache, reuse=None):
     if (job/'voice.json').exists():
         existing=read(job/'voice.json')
         if existing.get('cacheKey')!=key:raise RuntimeError('Voice text/settings changed; use a new job version')
@@ -1120,48 +1188,81 @@ def voice(job,reuse=None):
             if cached.get('tempoAdjustment'):result['tempoAdjustment']=cached['tempoAdjustment']
             if checked.get('reviewWarnings'):result['reviewWarnings']=checked['reviewWarnings']
             write(job/'voice.json',result);state(job,phase='voice_ready',next='build');return result
+    return None
+
+
+def voice_tts(job, reuse=None):
+    """Network-only TTS synthesis phase (safe to run outside heavy_slot)."""
+    _, _, text, out, _, key, cache = _voice_cache_context(job, reuse=reuse)
+    restored = _try_restore_voice_cache(job, text, out, key, cache, reuse=reuse)
+    if restored is not None:
+        return {'cached': True, 'voice': restored}
     if not out.exists():
-        args=['generate','--text-file',job/'narration.txt','--out',out,'--audio-only']
+        args=['generate','--text-file',job/'narration.txt','--out',out,'--audio-only','--skip-local-asr']
         if reuse:args+=['--reuse-audio',Path(reuse).resolve()]
         r=engine(job,args)
     else:
         s=read(out/'run.json')
         if s['text']!=text or s['config']['tts']!=read(job/'avatar-engine.json')['tts']:raise RuntimeError('Narration/config changed; use a new job version')
-        r=engine(job,['resume',out,'--audio-only'])
+        r=engine(job,['resume',out,'--audio-only','--skip-local-asr'])
     if r.returncode not in (0,3):raise RuntimeError(r.stdout[-2200:]+r.stderr[-1000:])
+    s=read(out/'run.json')
+    return {'cached': False, 'ttsReady': True, 'raw': str(s['tts']['file']), 'out': str(out)}
+
+
+def voice_align(job, reuse=None):
+    """Local Whisper alignment + single-pass atempo scaling + engine review (runs inside heavy_slot)."""
+    plan, cfg, text, out, target, key, cache = _voice_cache_context(job, reuse=reuse)
+    restored = _try_restore_voice_cache(job, text, out, key, cache, reuse=reuse)
+    if restored is not None:
+        return restored
+    if not (out/'run.json').is_file():
+        tts_res = voice_tts(job, reuse=reuse)
+        if tts_res.get('cached'):
+            return tts_res['voice']
+    from shared_cache import SharedCache
+    shared=SharedCache(project_root())
     s=read(out/'run.json');raw=Path(s['tts']['file'])
     audio,timing=fit_voice_duration(raw,out,cfg,target)
     if 'durationAdjustmentRequired' in timing:return timing
     inst_hint=institution_asr_hint(plan)
     initial_asr_prompt=merge_initial_asr_hint(plan.get('asrPrompt',''), inst_hint)
+
+    def _align_single_pass(cur_raw, cur_audio, cur_timing):
+        if cur_audio == cur_raw:
+            aln = align_audio(cur_raw, text, out, cfg, initial_asr_prompt, retry_prompt=inst_hint)
+            return aln, out/'alignment-check.json'
+        # Align raw audio ONCE, then linearly scale timestamps by actual atempo ratio to eliminate second Whisper pass.
+        original_check = out/'original-check'
+        original_check.mkdir(exist_ok=True)
+        raw_aln = align_audio(cur_raw, text, original_check, cfg, initial_asr_prompt, retry_prompt=inst_hint)
+        rate = (cur_timing.get('tempoAdjustment') or {}).get('rate') or 1.0
+        scaled_aln = _scale_alignment_timestamps(raw_aln, cur_audio, cur_raw, rate, text)
+        write(out/'alignment-check.json', scaled_aln)
+        return scaled_aln, original_check/'alignment-check.json'
+
     try:
-        alignment=align_audio(audio,text,out,cfg,initial_asr_prompt,retry_prompt=inst_hint)
+        alignment, evidence = _align_single_pass(raw, audio, timing)
     except SpeechAlignmentError:
         # Re-synthesize once only for a confirmed transcript mismatch. Preserve
         # the original audio and QA; keep the approved wording and all gates.
-        failed_check = read(out/'alignment-check.json')
+        failed_path = (out/'original-check'/'alignment-check.json') if (audio != raw and (out/'original-check'/'alignment-check.json').is_file()) else (out/'alignment-check.json')
+        failed_check = read(failed_path)
         if (not os.environ.get('MONTAGE_WORKBENCH_DELIVERY') or reuse or s.get('task_id')
                 or s.get('revisions', 0) or s.get('tts', {}).get('reused_audio')
-                or not failed_check['differences']):
+                or not failed_check.get('differences')):
             raise
         write(out/'alignment-check-before-retry.json', failed_check)
-        r=engine(job,['revise',out])
+        r=engine(job,['revise',out,'--skip-local-asr'])
         if r.returncode not in (0,3):raise RuntimeError(r.stdout[-2200:]+r.stderr[-1000:])
         s=read(out/'run.json');raw=Path(s['tts']['file'])
         audio,timing=fit_voice_duration(raw,out,cfg,target)
         if 'durationAdjustmentRequired' in timing:return timing
-        alignment=align_audio(audio,text,out,cfg,initial_asr_prompt,retry_prompt=inst_hint)
+        alignment, evidence = _align_single_pass(raw, audio, timing)
     if s.get('qa_status') not in ('passed','reviewed'):
-        evidence=out/'alignment-check.json'
-        if audio != raw:
-            # The speech provider's original receipt and review keep their own audio hash.
-            original_check=out/'original-check'
-            original_check.mkdir(exist_ok=True)
-            align_audio(raw,text,original_check,cfg,initial_asr_prompt,retry_prompt=inst_hint)
-            evidence=original_check/'alignment-check.json'
         r=engine(job,['review',out,'--note','Independent medium model phoneme and word check passed; no human listening claimed.','--evidence',evidence])
         if r.returncode:raise RuntimeError(r.stdout)
-        r=engine(job,['resume',out,'--audio-only'])
+        r=engine(job,['resume',out,'--audio-only','--skip-local-asr'])
         if r.returncode:raise RuntimeError(r.stdout)
     voice_record={'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,**timing}
     if alignment.get('reviewWarnings'):voice_record['reviewWarnings']=alignment['reviewWarnings']
@@ -1171,3 +1272,10 @@ def voice(job,reuse=None):
         shared.store_files('voice',key,{'audio':audio,'alignment':out/'alignment-check.json'},{'textSha256':digest(text),**timing},owner=job)
     state(job,phase='voice_ready',next='build')
     return read(job/'voice.json')
+
+
+def voice(job,reuse=None):
+    tts_res = voice_tts(job, reuse=reuse)
+    if tts_res.get('cached'):
+        return tts_res['voice']
+    return voice_align(job, reuse=reuse)

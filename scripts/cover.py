@@ -70,6 +70,89 @@ def browser_package(cfg,job):
         if read(p).get('version')==cfg['render']['cli_version']:return p
     raise RuntimeError('请先准备锁定的 HyperFrames 渲染环境')
 
+def _resolve_cover_avatar(job, cfg, *, allow_generate=True):
+    person=cfg['person'];avatar=person.get('coverPortrait')
+    if not avatar:
+        portrait=Path(cfg['avatar']['portrait']);cache=Path(__import__('project_config').directory())/'people'/person['id']/'cover-cache'/sha(portrait)
+        avatar=cache/'portrait.png'
+        if not avatar.is_file():
+            if not allow_generate:
+                return None, None
+            cache.mkdir(parents=True,exist_ok=True)
+            from workflow import hyperframes
+            hyperframes(job,['remove-background',portrait,'-o',avatar,'--device','auto','--json'])
+    avatar=Path(avatar)
+    if not avatar.is_file():
+        return None, None
+    avbox=person.get('coverBox')
+    if not avbox:
+        stream=next(s for s in probe(avatar)['streams'] if s['codec_type']=='video')
+        scale=min(710/stream['width'],986/stream['height']);w=round(stream['width']*scale);h=round(stream['height']*scale);avbox=[1054-w,1703-h,w,h]
+    return avatar, avbox
+
+
+def _build_fingerprint(plan, cfg, sources, avatar_sha, font_sha, avbox, template_id, cover_entry):
+    person=cfg['person']
+    identity={'person_id':person['id'],'person_name':person['name'],'social_media_name':person['socialMediaName']}
+    auto_fallback=plan['institution']['headline'] if (not cfg['cover'].get('image') and os.environ.get('MONTAGE_WORKBENCH_DELIVERY')) else None
+    fp_data={'plan':plan.get('cover'),'identity':identity,'automaticTitleFallback':auto_fallback,'avatarBox':avbox,'institution':plan['institution']['name'],'header':cfg['cover']['header_text'],'sources':sources,'avatar':avatar_sha,'font':font_sha,
+        'provided':sha(cfg['cover']['image']) if cfg['cover'].get('image') else None,'layout':sha(SKILL/'assets/covers/teal-adaptive/layout.mjs'),'editor':sha(SKILL/'assets/covers/teal-adaptive/cover.html'),'renderer':sha(SKILL/'scripts/cover_renderer.mjs'),'browserRuntime':sha(SKILL/'scripts/browser_runtime.mjs')}
+    if template_id!=sr.DEFAULT_COVER_ID:
+        fp_data.update({
+            'template':template_id,
+            'styleSpec':cover_entry['coverSpec'],
+            'engine':sha(SKILL/'assets/covers/engine/cover_engine.mjs'),
+            'stickers':sha(SKILL/'assets/styles/stickers.mjs'),
+            'engineEditor':sha(SKILL/'assets/covers/engine/cover.html'),
+        })
+    return digest(fp_data)
+
+
+def compute_fingerprint(job):
+    """Lightweight fingerprint validation without extracting frames or encoding full fonts."""
+    cfg=settings(job);plan=read(job/'plan.json');inv=read(job/'inventory.json');validate_content(plan,cfg,inv)
+    root=Path(inv['source']).resolve();files={r['path']:r for r in inv['files']}
+    sources=[]
+    for label in plan['cover']['labels']:
+        source=(root/label['source']).resolve()
+        if not source.is_relative_to(root):raise ValueError('封面素材不能越出机构目录')
+        source_sha=sha(source)
+        if source_sha!=files[label['source']]['sha256']:raise ValueError('封面素材已变化，请重新编排')
+        sources.append({'source':label['source'],'time':float(label.get('time',0)),'sha256':source_sha,'label':label['text'],'match':label.get('match','best-effort')})
+    avatar, avbox=_resolve_cover_avatar(job, cfg, allow_generate=False)
+    if avatar is None:
+        return None
+    font=Path(cfg.get('cover',{}).get('font') or SKILL/'assets/NotoSansSC-Black.otf')
+    template_id=cfg.get('cover',{}).get('template',sr.DEFAULT_COVER_ID)
+    cover_entry=sr.get_cover(template_id) if sr.cover_exists(template_id) else cfg.get('cover',{}).get('_frozenEntry')
+    if not cover_entry:raise ValueError('未知封面模板：'+str(template_id))
+    return _build_fingerprint(plan, cfg, sources, sha(avatar), sha(font), avbox, template_id, cover_entry)
+
+
+def _subset_cover_woff2(font_path, text_corpus, target_path):
+    """Build a tiny WOFF2 subset (< 400KB) for fast Playwright rendering of cover.png."""
+    try:
+        from fontTools.subset import Options, Subsetter, load_font, save_font
+        chars = ''.join(sorted(set(str(text_corpus or '') + '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz·—…，。！？：；（）()《》【】「」+-/%\n ')))
+        options = Options()
+        options.flavor = 'woff2'
+        options.font_number = 0
+        options.layout_features = ['*']
+        options.desubroutinize = False
+        options.recalc_timestamp = False
+        font = load_font(str(font_path), options)
+        subsetter = Subsetter(options=options)
+        subsetter.populate(text=chars)
+        subsetter.subset(font)
+        tmp = target_path.with_name(target_path.name + f'.{os.getpid()}.tmp')
+        save_font(font, str(tmp), options)
+        font.close()
+        tmp.replace(target_path)
+        return target_path if target_path.is_file() and target_path.stat().st_size > 0 else None
+    except Exception:
+        return None
+
+
 def prepare(job):
     cfg=settings(job);plan=read(job/'plan.json');inv=read(job/'inventory.json');validate_content(plan,cfg,inv)
     folder=job/'assets/cover';folder.mkdir(parents=True,exist_ok=True)
@@ -77,31 +160,23 @@ def prepare(job):
     for i,label in enumerate(plan['cover']['labels']):
         source=(root/label['source']).resolve()
         if not source.is_relative_to(root):raise ValueError('封面素材不能越出机构目录')
-        if sha(source)!=files[label['source']]['sha256']:raise ValueError('封面素材已变化，请重新编排')
+        source_sha=sha(source)
+        if source_sha!=files[label['source']]['sha256']:raise ValueError('封面素材已变化，请重新编排')
         target=folder/f'photo-{i}.png';time=float(label.get('time',0))
         args=['ffmpeg','-y','-v','error']
         if files[label['source']]['kind']=='video':args+=['-ss',str(time)]
         run([*args,'-i',source,'-frames:v','1','-vf','scale=min(1920\\,iw):-1',target])
         if not target.is_file():raise ValueError('提帧失败，请检查素材时间点')
         photos.append({'data':data_uri(target),'crop':label.get('crop',[0,0,1,1]),'focus':label.get('focus',[.5,.5])})
-        sources.append({'source':label['source'],'time':time,'sha256':sha(source),'label':label['text'],'match':label.get('match','best-effort')})
-    person=cfg['person'];avatar=person.get('coverPortrait')
-    if not avatar:
-        portrait=Path(cfg['avatar']['portrait']);cache=Path(__import__('project_config').directory())/'people'/person['id']/'cover-cache'/sha(portrait)
-        cache.mkdir(parents=True,exist_ok=True);avatar=cache/'portrait.png'
-        if not avatar.is_file():
-            from workflow import hyperframes
-            hyperframes(job,['remove-background',portrait,'-o',avatar,'--device','auto','--json'])
-    avatar=Path(avatar);stream=next(s for s in probe(avatar)['streams'] if s['codec_type']=='video')
-    # Normalize framing for newly derived people; explicit assets may preserve an approved box.
-    avbox=person.get('coverBox')
-    if not avbox:
-        scale=min(710/stream['width'],986/stream['height']);w=round(stream['width']*scale);h=round(stream['height']*scale);avbox=[1054-w,1703-h,w,h]
+        sources.append({'source':label['source'],'time':time,'sha256':source_sha,'label':label['text'],'match':label.get('match','best-effort')})
+    avatar, avbox=_resolve_cover_avatar(job, cfg, allow_generate=True)
+    person=cfg['person']
     # Cover typography is independent of the body's handwritten caption font.
     font=Path(cfg.get('cover',{}).get('font') or SKILL/'assets/NotoSansSC-Black.otf')
     # WOFF2 retains every glyph so offline future edits are not limited to today's text.
     webfont=folder/'cover-font.woff2';font_record=folder/'font.json'
-    font_key=digest({'font':sha(font)})
+    font_sha=sha(font)
+    font_key=digest({'font':font_sha})
     if not webfont.is_file() or not font_record.is_file() or read(font_record).get('key')!=font_key:
         import project_config as pc
         cached=pc.directory()/'cache/cover-fonts'/(font_key+'.woff2');cached.parent.mkdir(parents=True,exist_ok=True)
@@ -129,18 +204,9 @@ def prepare(job):
         # Keep the entire main title by reflowing first; if it is too long,
         # use the short, fact-checked video headline already in the plan.
         payload['automaticTitleFallback'] = plan['institution']['headline']
-    record={'template':template_id,'content':{k:v for k,v in payload.items() if k not in ('avatar','font','photos','provided_cover','styleSpec')},'sources':sources,'avatarSha256':sha(avatar),'fontSha256':sha(font),'imageGenerationUsed':False}
-    fp_data={'plan':plan.get('cover'),'identity':payload['identity'],'automaticTitleFallback':payload.get('automaticTitleFallback'),'avatarBox':avbox,'institution':plan['institution']['name'],'header':payload['header_text'],'sources':sources,'avatar':record['avatarSha256'],'font':record['fontSha256'],
-        'provided':sha(cfg['cover']['image']) if cfg['cover'].get('image') else None,'layout':sha(SKILL/'assets/covers/teal-adaptive/layout.mjs'),'editor':sha(SKILL/'assets/covers/teal-adaptive/cover.html'),'renderer':sha(SKILL/'scripts/cover_renderer.mjs'),'browserRuntime':sha(SKILL/'scripts/browser_runtime.mjs')}
-    if template_id!=sr.DEFAULT_COVER_ID:
-        fp_data.update({
-            'template':template_id,
-            'styleSpec':cover_entry['coverSpec'],
-            'engine':sha(SKILL/'assets/covers/engine/cover_engine.mjs'),
-            'stickers':sha(SKILL/'assets/styles/stickers.mjs'),
-            'engineEditor':sha(SKILL/'assets/covers/engine/cover.html'),
-        })
-    record['inputFingerprint']=digest(fp_data)
+    avatar_sha=sha(avatar)
+    record={'template':template_id,'content':{k:v for k,v in payload.items() if k not in ('avatar','font','photos','provided_cover','styleSpec')},'sources':sources,'avatarSha256':avatar_sha,'fontSha256':font_sha,'imageGenerationUsed':False}
+    record['inputFingerprint']=_build_fingerprint(plan, cfg, sources, avatar_sha, font_sha, avbox, template_id, cover_entry)
     return cfg,payload,record
 
 def editor_html(payload, template_id=None):
@@ -161,13 +227,40 @@ def editor_html(payload, template_id=None):
 def generate(job):
     cfg=settings(job)
     if not cfg.get('cover',{}).get('enabled'):return {'skipped':'cover disabled'}
-    cfg,payload,record=prepare(job);out=job/'cover.png';previous=read(job/'cover.json') if (job/'cover.json').exists() else {}
+    out=job/'cover.png';previous=read(job/'cover.json') if (job/'cover.json').exists() else {}
+    if previous and out.is_file() and (job/'cover-editor.html').is_file():
+        fast_fp=compute_fingerprint(job)
+        if (fast_fp is not None and previous.get('inputFingerprint')==fast_fp
+                and sha(out)==previous.get('pngSha256')
+                and sha(job/'cover-editor.html')==previous.get('editorSha256')):
+            return {'cover':str(out),'reused':True}
+    cfg,payload,record=prepare(job)
     if previous.get('inputFingerprint')==record['inputFingerprint'] and out.is_file() and sha(out)==previous.get('pngSha256') and (job/'cover-editor.html').is_file() and sha(job/'cover-editor.html')==previous.get('editorSha256'):
         return {'cover':str(out),'reused':True}
     (job/'cover-editor.html').write_text(editor_html(payload, record['template']),encoding='utf-8')
+    render_html=job/'cover-editor.html'
+    font=Path(cfg.get('cover',{}).get('font') or SKILL/'assets/NotoSansSC-Black.otf')
+    corpus=''.join([
+        str(payload.get('header_text','')),
+        str(payload.get('title','')),
+        ''.join(str(x) for x in payload.get('labels',[])),
+        str(payload.get('institution_name','')),
+        str(payload.get('identity',{}).get('social_media_name','')),
+        str(payload.get('automaticTitleFallback','') or ''),
+    ])
+    subset_woff2=_subset_cover_woff2(font, corpus, job/'assets/cover/cover-render-font.woff2')
+    if subset_woff2 is not None:
+        render_payload={**payload,'font':data_uri(subset_woff2)}
+        render_html=job/'assets/cover/cover-render.html'
+        render_html.write_text(editor_html(render_payload, record['template']),encoding='utf-8')
     temp=job/'assets/cover/layout.json'
     import project_config as pc
-    run(['node',SKILL/'scripts/cover_renderer.mjs',job/'cover-editor.html',out,temp,browser_package(cfg,job)],env=pc.render_env(job))
+    try:
+        run(['node',SKILL/'scripts/cover_renderer.mjs',render_html,out,temp,browser_package(cfg,job)],env=pc.render_env(job))
+    finally:
+        if render_html != job/'cover-editor.html':
+            render_html.unlink(missing_ok=True)
+            (job/'assets/cover/cover-render-font.woff2').unlink(missing_ok=True)
     record['layout']=read(temp)
     title_adjustment = record['layout'].get('titleAdjustment')
     if title_adjustment:
@@ -209,6 +302,7 @@ def attach(job):
 def require_current(job):
     if not settings(job).get('cover',{}).get('enabled'):return
     if not (job/'cover.json').is_file() or not (job/'cover.png').is_file():raise ValueError('缺少封面，请先执行 cover 阶段')
-    record=read(job/'cover.json');cfg,payload,current=prepare(job)
-    if record.get('inputFingerprint')!=current['inputFingerprint'] or record.get('pngSha256')!=sha(job/'cover.png') or record.get('editorSha256')!=sha(job/'cover-editor.html'):raise ValueError('封面输入或文件已变化，请重新生成并检查')
+    record=read(job/'cover.json')
+    current_fp=compute_fingerprint(job)
+    if current_fp is None or record.get('inputFingerprint')!=current_fp or record.get('pngSha256')!=sha(job/'cover.png') or record.get('editorSha256')!=sha(job/'cover-editor.html'):raise ValueError('封面输入或文件已变化，请重新生成并检查')
     if record.get('layout',{}).get('errors'):raise ValueError('封面布局仍有错误')

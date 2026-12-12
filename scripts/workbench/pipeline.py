@@ -45,10 +45,13 @@ STEP_TIMEOUTS = {
     'setup': 300,
     'preflight': 300,
     'voice': 720,
+    'voice-tts': 420,
+    'voice-align': 420,
     'build': 300,
     'avatars': 300,
     'cutouts': 900,
     'cover': 300,
+    'cover-generate': 300,
     'carve': 300,
     'check': 300,
     'snapshot': 300,
@@ -61,11 +64,14 @@ STEP_TIMEOUTS = {
 # Stages with long CPU/network work use a stall watchdog in addition to the overall cap.
 STEP_STALL_TIMEOUTS = {
     'voice': 180,
+    'voice-tts': 180,
+    'voice-align': 180,
 }
 
-# Local CPU/memory-heavy steps share 1 slot to prevent OOM when 2 videos run in parallel.
+# Local CPU/memory-heavy steps share controlled slots to prevent OOM when videos run in parallel.
+# Note: 'voice-tts' is pure network I/O and intentionally excluded so cloud TTS never blocks local rendering.
 HEAVY_LOCAL_STEPS = frozenset({
-    'voice', 'cutouts', 'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
+    'voice', 'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
 })
 AVATAR_WAIT_SECONDS = 180
 
@@ -94,7 +100,7 @@ def _activity_signature(job, action, stdout, stderr):
             sig.append((st.st_size, int(st.st_mtime_ns)))
         except OSError:
             sig.append((0, 0))
-    if action == 'voice':
+    if action in ('voice', 'voice-tts', 'voice-align'):
         voice_dir = Path(job) / 'runs' / 'voice'
         if voice_dir.is_dir():
             latest_mtime = 0
@@ -224,7 +230,14 @@ class Pipeline:
             pass
         return 45
 
-    def invoke(self, row, lease, action, extra=None, job=None, cli_args=None):
+    def _engine_supports(self, entry, subcommand):
+        try:
+            text = Path(entry).read_text(encoding='utf-8', errors='ignore')
+            return f"'{subcommand}'" in text or f'"{subcommand}"' in text
+        except OSError:
+            return False
+
+    def invoke(self, row, lease, action, extra=None, job=None, cli_args=None, *, lock_suffix=None):
         if self.invoke_override: return self.invoke_override(row, lease, action, extra or [], job)
         job = Path(job or row['job'])
         if action == 'repair-audio-peak':
@@ -244,7 +257,7 @@ class Pipeline:
         target = task.get('targetDurationSeconds')
         env.pop('MONTAGE_TARGET_DURATION_SECONDS', None)
         env.pop('MONTAGE_ALLOW_DURATION_OVERRUN', None)
-        if action == 'voice' and target is not None:
+        if action in ('voice', 'voice-tts', 'voice-align') and target is not None:
             if self.read(job / 'duration-revision.json', {}).get('acceptedOutsideTarget'):
                 # Drop target duration env so both current and legacy frozen engines accept the current audio.
                 env['MONTAGE_ALLOW_DURATION_OVERRUN'] = '1'
@@ -261,8 +274,8 @@ class Pipeline:
         stdout, stderr = log_dir / (action+'.out'), log_dir / (action+'.err')
         _rotate_log(stdout, keep=3)
         _rotate_log(stderr, keep=3)
-        receipt=owner/'pipeline-process.json'
-        lock_path=owner/'pipeline.lock'
+        receipt=owner/(f'pipeline-process-{lock_suffix}.json' if lock_suffix else 'pipeline-process.json')
+        lock_path=owner/(f'pipeline-{lock_suffix}.lock' if lock_suffix else 'pipeline.lock')
         slot, wait_label = self._slot_for(action)
         from proc_lock import hold_lock
         with self._hold_slot(row, lease, slot, wait_label, phase=PHASE.get(action, 0)):
@@ -373,49 +386,103 @@ class Pipeline:
                     return {'state':'needs_review','gate':step,'job':str(job),'phase':PHASE[step]}
             else:
                 avatar_slot = getattr(self.app, 'avatar_slot', None) if step == 'avatars' else None
-                with self._hold_slot(row, lease, avatar_slot, '等待数字人并发槽位（另一条视频正在生成）', phase=PHASE[step]):
-                    self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)
+                pre_threads = []
+                pre_done = {}
+                if step == 'avatars' and not self.invoke_override and os.environ.get('MONTAGE_DISABLE_PARALLEL_PREP') != '1':
                     try:
-                        code,result=self.invoke(row,lease,step)
-                    except StepTimeout as exc:
-                        return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                    if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
-                        return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
-                    if not code and step == 'voice':
-                        if tempo := result.get('tempoAdjustment'):
-                            self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
-                                           f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
-                        voice_warnings = (
-                            result.get('reviewWarnings')
-                            or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
-                            or []
-                        )
-                        if isinstance(voice_warnings, list) and voice_warnings:
-                            self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
-                            for note in voice_warnings:
-                                if str(note).strip():
-                                    self.app.event(row['taskId'], str(note), 'warning')
-                        elif 'voice' in self.read(job / 'review-notices.json', {}):
-                            self.save_notices(job, 'voice', [])
-                        self.calibrate_person_pace(job)
-                    poll_deadline = (
-                        time.monotonic() + min(2400.0, max(60.0, float(current.get('deadline', float('inf')) - time.time())))
-                        if step == 'avatars'
-                        else deadline
-                    )
-                    is_pending = lambda c, res: bool(isinstance(res, dict) and res.get('pending'))
-                    while is_pending(code, result) and time.monotonic()+10<poll_deadline:
-                        # Poll the same registered provider task; no model round trip.
-                        time.sleep(max(0, min(5, current.get('deadline', float('inf')) - time.time())))
-                        current=self.row(ident,lease)
-                        if current['status']=='stopping':self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
+                        entry_path = self.engine(job)
+                    except Exception:
+                        entry_path = None
+                    if entry_path and self._engine_supports(entry_path, 'cover-generate'):
+                        if 'cover' not in journal['steps'] and (job / 'orange-font-match.json').is_file():
+                            def _run_cover_prep():
+                                try:
+                                    c_code, _ = self.invoke(row, lease, 'cover-generate', job=job, lock_suffix='cover')
+                                    if c_code == 0:
+                                        pre_done['cover'] = True
+                                except Exception:
+                                    pass
+                            t_cov = threading.Thread(target=_run_cover_prep, name=f"prep-cover-{row['id'][:8]}", daemon=True)
+                            t_cov.start()
+                            pre_threads.append(t_cov)
+                        if 'carve' not in journal['steps'] and (job / 'index.html').is_file() and (job / 'bgm-timeline.json').is_file():
+                            def _run_carve_prep():
+                                try:
+                                    k_code, _ = self.invoke(row, lease, 'carve', job=job, lock_suffix='carve')
+                                    if k_code == 0:
+                                        pre_done['carve'] = True
+                                except Exception:
+                                    pass
+                            t_carve = threading.Thread(target=_run_carve_prep, name=f"prep-carve-{row['id'][:8]}", daemon=True)
+                            t_carve.start()
+                            pre_threads.append(t_carve)
+                try:
+                    with self._hold_slot(row, lease, avatar_slot, '等待数字人并发槽位（另一条视频正在生成）', phase=PHASE[step]):
+                        self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)
                         try:
-                            code,result=self.invoke(row,lease,step)
+                            if step == 'voice' and not self.invoke_override:
+                                entry_path = self.engine(job)
+                                if self._engine_supports(entry_path, 'voice-tts') and self._engine_supports(entry_path, 'voice-align'):
+                                    t_code, t_result = self.invoke(row, lease, 'voice-tts')
+                                    if t_code:
+                                        code, result = t_code, t_result
+                                    elif isinstance(t_result, dict) and t_result.get('cached') and isinstance(t_result.get('voice'), dict):
+                                        code, result = 0, t_result['voice']
+                                    else:
+                                        code, result = self.invoke(row, lease, 'voice-align')
+                                else:
+                                    code, result = self.invoke(row, lease, step)
+                            else:
+                                code,result=self.invoke(row,lease,step)
                         except StepTimeout as exc:
                             return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                    if is_pending(code, result):
-                        self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
-                        return {'state':'pending','step':step,'result':result}
+                        if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
+                            return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
+                        if not code and step == 'voice':
+                            if tempo := result.get('tempoAdjustment'):
+                                self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
+                                               f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
+                            voice_warnings = (
+                                result.get('reviewWarnings')
+                                or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
+                                or []
+                            )
+                            if isinstance(voice_warnings, list) and voice_warnings:
+                                self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
+                                for note in voice_warnings:
+                                    if str(note).strip():
+                                        self.app.event(row['taskId'], str(note), 'warning')
+                            elif 'voice' in self.read(job / 'review-notices.json', {}):
+                                self.save_notices(job, 'voice', [])
+                            self.calibrate_person_pace(job)
+                        poll_deadline = (
+                            time.monotonic() + min(2400.0, max(60.0, float(current.get('deadline', float('inf')) - time.time())))
+                            if step == 'avatars'
+                            else deadline
+                        )
+                        is_pending = lambda c, res: bool(isinstance(res, dict) and res.get('pending'))
+                        while is_pending(code, result) and time.monotonic()+10<poll_deadline:
+                            # Poll the same registered provider task; no model round trip.
+                            time.sleep(max(0, min(5, current.get('deadline', float('inf')) - time.time())))
+                            current=self.row(ident,lease)
+                            if current['status']=='stopping':self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
+                            try:
+                                code,result=self.invoke(row,lease,step)
+                            except StepTimeout as exc:
+                                return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
+                        if is_pending(code, result):
+                            self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
+                            return {'state':'pending','step':step,'result':result}
+                finally:
+                    for t_pre in pre_threads:
+                        t_pre.join(timeout=60)
+                    for pre_step in ('cover', 'carve'):
+                        if pre_done.get(pre_step) and pre_step not in journal['steps']:
+                            journal['steps'].append(pre_step)
+                            if pre_step == 'cover':
+                                self._record_cover_notices(row, job)
+                            journal['plan'] = fingerprint(job / 'plan.json')
+                            self.write(journal_path, journal)
                 if code and step == 'check':
                     if self.fit_overflowing_headers(job):
                         self.app.event(row['taskId'], '片中标题或机构名超出画布，已适配宽度并重新检查。')
@@ -452,16 +519,7 @@ class Pipeline:
                             self.save_notices(job, 'shots', shot_notes)
                             self.app.event(row['taskId'], ' '.join(shot_notes), 'warning')
                 if step == 'cover':
-                    layout = self.read(job/'cover.json', {}).get('layout', {})
-                    cover_notes = []
-                    if layout.get('titleAdjustment'):
-                        cover_notes.append('原封面标题超出两行空间，已自动排入两行：' + layout['title_text'].replace('\n', ' '))
-                    if layout.get('tagAdjustment'):
-                        cover_notes.append('原封面标签过长，已自动精简以适配 48px 卡片：' + ' / '.join(layout['label_texts']))
-                    if cover_notes:
-                        self.save_notices(job, 'cover', cover_notes)
-                        for note in cover_notes:
-                            self.app.event(row['taskId'], note)
+                    self._record_cover_notices(row, job)
                 if step == 'package':
                     verified, _ = self.verified_render(job)
                     final = job / 'final.mp4'
@@ -476,6 +534,18 @@ class Pipeline:
         self.app.verify_job(job)
         self.app.queue.report(ident,lease,5,'completed','视频已核验完成，成品已自动入库')
         return {'state':'completed','job':str(job)}
+
+    def _record_cover_notices(self, row, job):
+        layout = self.read(job/'cover.json', {}).get('layout', {})
+        cover_notes = []
+        if layout.get('titleAdjustment'):
+            cover_notes.append('原封面标题超出两行空间，已自动排入两行：' + layout['title_text'].replace('\n', ' '))
+        if layout.get('tagAdjustment'):
+            cover_notes.append('原封面标签过长，已自动精简以适配 48px 卡片：' + ' / '.join(layout['label_texts']))
+        if cover_notes:
+            self.save_notices(job, 'cover', cover_notes)
+            for note in cover_notes:
+                self.app.event(row['taskId'], note)
 
     def calibrate_person_pace(self, job):
         """Record measured characters-per-second for people without a matching pace reference."""

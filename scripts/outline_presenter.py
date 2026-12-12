@@ -489,10 +489,12 @@ def process_presenter(project_dir, asset_dir='assets/avatar-opening', min_second
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
 
+    vp9_threads = max(1, min(8, os.cpu_count() or 4))
     encoder = subprocess.Popen(
         ['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba',
          '-s', f'{OUT_W}x{OUT_H}', '-r', '30', '-i', '-', '-an',
          '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-lossless', '1',
+         '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1', '-threads', str(vp9_threads),
          '-auto-alt-ref', '0', '-metadata:s:v:0', 'alpha_mode=1',
          str(out / 'avatar-outlined.webm')],
         stdin=subprocess.PIPE, stderr=subprocess.PIPE,

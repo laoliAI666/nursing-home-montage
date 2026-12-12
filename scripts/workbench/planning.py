@@ -182,11 +182,55 @@ class BatchPlanning:
                 if match:
                     raise ValueError(f'第 {index+1} 条正文与本批已有稿相似度达到 {match[0]:.1f}%，请局部重写。')
 
+    def ready_path(self, folder, index):
+        return Path(folder) / 'ready' / f'{int(index) + 1:04d}.json'
+
+    def release_item(self, task, folder, index, plan_path, input_fingerprint):
+        """Issue an immutable streaming-release receipt for a single validated item while batch planning continues."""
+        from workspace import video_job
+        folder = Path(folder)
+        plan_path = Path(plan_path)
+        job = video_job(task, index)
+        if not plan_path.is_file() or not (job / 'plan.json').is_file():
+            return None
+        plan_data = self.read(plan_path)
+        job_plan = self.read(job / 'plan.json')
+        if digest(plan_data) != digest(job_plan):
+            return None
+        receipt = {
+            'inputFingerprint': input_fingerprint,
+            'index': int(index),
+            'path': str(plan_path),
+            'sha256': file_digest(plan_path),
+            'planFingerprint': digest(plan_data),
+            'releasedAt': time.time(),
+        }
+        target = self.ready_path(folder, index)
+        self.app.ensure_dir(target.parent)
+        self.write(target, receipt)
+        return receipt
+
+    def is_item_released(self, task, index):
+        folder = self.folder(task)
+        target = self.ready_path(folder, index)
+        if not target.is_file():
+            return False
+        receipt = self.read(target, {}) or {}
+        if receipt.get('index') != int(index) or not receipt.get('inputFingerprint'):
+            return False
+        from workspace import video_job
+        job = video_job(task, index)
+        return (job / 'plan.json').is_file() and (job / 'inventory.json').is_file()
+
     def validate_item(self, task, folder, index, plan, validate):
         from workspace import video_job
         job = video_job(task,index)
         self.app.ensure_dir(job)
-        if (job / 'runtime.json').is_file(): raise ValueError('已有视频已进入执行，不允许重写整批策划')
+        if (job / 'runtime.json').is_file():
+            existing = self.read(job / 'plan.json', {})
+            if isinstance(existing, dict) and digest(existing) == digest(plan):
+                return existing
+            raise ValueError('已有视频已进入执行，不允许重写整批策划')
         self.write(job / 'plan.json', plan)
         for name in ('inventory.json', 'source-text.txt'):
             shutil.copy2(folder / name, job / name)
@@ -200,6 +244,20 @@ class BatchPlanning:
         if not (folder / 'inventory.json').is_file(): raise ValueError('请先完成共享素材索引')
         receipts = []
         for item in parsed:
+            from workspace import video_job
+            job = video_job(task, item['index'])
+            ready_file = self.ready_path(folder, item['index'])
+            if (job / 'runtime.json').is_file() and ready_file.is_file():
+                ready_doc = self.read(ready_file, {}) or {}
+                if (ready_doc.get('inputFingerprint') == fingerprint
+                        and ready_doc.get('sha256') == file_digest(item['path'])):
+                    receipts.append({
+                        'index': item['index'],
+                        'path': item['path'],
+                        'sha256': ready_doc['sha256'],
+                        'planFingerprint': ready_doc['planFingerprint'],
+                    })
+                    continue
             normalized = self.validate_item(task, folder, item['index'], item['plan'], validate)
             self.write(Path(item['path']), normalized)
             receipts.append({'index':item['index'], 'path':item['path'], 'sha256':file_digest(item['path']),'planFingerprint':digest(normalized)})
@@ -233,6 +291,25 @@ class BatchPlanning:
         if inputs_doc and inputs_doc.get('fingerprint') != expected_fp:
             raise ValueError('整批策划尚未通过或固定输入已变化')
         value = self.read(folder / 'approved.json', {}) or {}
+        if not value and target_index is not None:
+            # Streaming release verification: allow a single already-validated item to start while batch planning finishes remaining items.
+            ready_doc = self.read(self.ready_path(folder, target_index), {}) or {}
+            if not ready_doc or ready_doc.get('inputFingerprint') != expected_fp:
+                raise ValueError('整批策划尚未通过或固定输入已变化')
+            expected = folder / 'plans' / Path(ready_doc.get('path', '')).name
+            if not expected.is_file() or Path(ready_doc['path']).resolve() != expected.resolve() or ready_doc.get('sha256') != file_digest(expected):
+                raise ValueError('逐条计划在复核后发生变化')
+            from workspace import video_job
+            job = video_job(task, int(target_index))
+            original = ready_doc.get('planFingerprint', digest(self.read(expected)))
+            plan_data = self.read(job / 'plan.json')
+            if not isinstance(plan_data, dict):
+                raise ValueError('视频工程与批准计划不一致')
+            current = digest(plan_data)
+            revision = self.read(job / 'duration-revision.json', {})
+            if current != original and not (revision.get('originalPlanFingerprint') == original and revision.get('revisedPlanFingerprint') == current):
+                raise ValueError('视频工程与批准计划不一致')
+            return {'approved': True, 'streaming': True, 'index': int(target_index)}
         if value.get('inputFingerprint') != expected_fp:
             raise ValueError('整批策划尚未通过或固定输入已变化')
         draft_path = folder / 'draft.json'

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
-# dependencies = ["faster-whisper==1.2.1", "pypinyin==0.55.0", "opencc-python-reimplemented==0.1.7", "fonttools>=4.50,<5", "brotli>=1,<2", "numpy>=1.26,<3", "jieba==0.42.1"]
+# dependencies = ["faster-whisper==1.2.1", "pypinyin==0.55.0", "opencc-python-reimplemented==0.1.7", "fonttools>=4.50,<5", "brotli>=1,<2", "numpy>=1.26,<3", "jieba==0.42.1", "pillow>=10,<14"]
 # ///
 """Institution materials -> one fullscreen montage -> verified publish package."""
 import argparse,json,sys
@@ -14,10 +14,10 @@ def main():
     q=sub.add_parser('inventory');q.add_argument('input',type=Path);q.add_argument('--out',type=Path,required=True)
     for name in ('revise','variant'):
         q=sub.add_parser(name);q.add_argument('job',type=Path);q.add_argument('--out',type=Path,required=True);q.add_argument('--plan',type=Path);q.add_argument('--platform')
-    for name in ('validate-plan','review-content','setup','preflight','voice','build','avatars','review-provider','cutouts','cover','package','compose','carve','check','snapshot','preview','render','verify','review','review-contrast','status'):
+    for name in ('validate-plan','review-content','setup','preflight','voice','voice-tts','voice-align','build','avatars','review-provider','cutouts','cover','cover-generate','package','compose','carve','check','snapshot','preview','render','verify','review','review-contrast','status'):
         q=sub.add_parser(name);q.add_argument('job',type=Path)
         if name=='setup':q.add_argument('--install',action='store_true')
-        if name=='voice':q.add_argument('--reuse-audio',type=Path)
+        if name in ('voice','voice-tts','voice-align'):q.add_argument('--reuse-audio',type=Path)
         if name=='avatars':q.add_argument('--wait-seconds',type=int,default=180,choices=range(0,301),metavar='0..300')
         if name=='snapshot':q.add_argument('--at')
         if name=='preview':q.add_argument('--port',type=int,default=3043)
@@ -49,6 +49,8 @@ def main():
         from preflight import preflight
         return preflight(job)
     if action=='voice':return voice(job,args.reuse_audio)
+    if action=='voice-tts':return voice_tts(job,args.reuse_audio)
+    if action=='voice-align':return voice_align(job,args.reuse_audio)
     if action=='build':return build(job)
     if action=='avatars':return production.avatars(job,args.wait_seconds)
     if action=='review-provider':return production.review_provider(job,args.frames,args.note)
@@ -58,6 +60,10 @@ def main():
         if not (job/'orange-font-match.json').is_file():raise ValueError('先执行 voice/build 建立时间线和字体，再生成封面；当前尚未完成 build。')
         from cover import generate
         result=generate(job);compose(job);return result
+    if action=='cover-generate':
+        if not (job/'orange-font-match.json').is_file():raise ValueError('先执行 voice/build 建立时间线和字体，再生成封面；当前尚未完成 build。')
+        from cover import generate
+        return generate(job)
     if action=='package':
         from delivery import package
         return package(job)

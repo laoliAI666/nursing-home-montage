@@ -151,9 +151,15 @@ class AdaptiveConcurrencyGate:
                 self._cond.notify_all()
 
 
+import os
+
 _MODEL_GATES_LOCK = threading.Lock()
 _MODEL_GATES: dict[tuple[str, str], AdaptiveConcurrencyGate] = {}
-DEFAULT_MODEL_CONCURRENCY = 2
+try:
+    _env_model_conc = int(os.environ.get("MONTAGE_MODEL_CONCURRENCY") or "8")
+except ValueError:
+    _env_model_conc = 8
+DEFAULT_MODEL_CONCURRENCY = max(1, min(16, _env_model_conc))
 
 
 def get_model_gate(name: str, endpoint: str, max_concurrency: int = DEFAULT_MODEL_CONCURRENCY) -> AdaptiveConcurrencyGate:

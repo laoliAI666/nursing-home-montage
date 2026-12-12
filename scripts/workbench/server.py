@@ -344,8 +344,9 @@ class App:
         ensure_dir(self.data)
         self.lock = threading.RLock()
         self.lifecycle = threading.Lock()
-        self.heavy_slot = threading.Semaphore(1)
-        self.avatar_slot = threading.Semaphore(1)
+        from job_queue import avatar_concurrency_limit, heavy_concurrency_limit
+        self.heavy_slot = threading.Semaphore(heavy_concurrency_limit())
+        self.avatar_slot = threading.Semaphore(avatar_concurrency_limit())
         self.active_requests = 0
         self.exiting = False
         self.lock_state = threading.local()

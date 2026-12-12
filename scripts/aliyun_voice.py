@@ -537,9 +537,56 @@ def _save_cached_chunk(cache_dir, key, blob, request_id, guard_entry=None):
     tmp_meta.replace(meta_path)
 
 
+import threading as _threading
+
+
+class _TokenBucket:
+    """Thread-safe rate limiter to keep DashScope chunk bursts safely below 180 RPM (3 QPS)."""
+
+    def __init__(self, rate=2.5, capacity=3.0):
+        self.rate = max(0.2, float(rate))
+        self.capacity = max(1.0, float(capacity))
+        self._tokens = self.capacity
+        self._updated = time.monotonic()
+        self._lock = _threading.Lock()
+
+    def acquire(self):
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._updated)
+                self._updated = now
+                self._tokens = min(self.capacity, self._tokens + elapsed * self.rate)
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return
+                wait_s = (1.0 - self._tokens) / self.rate
+            time.sleep(min(0.5, max(0.02, wait_s)))
+
+
+_ALIYUN_TTS_BUCKET = None
+_ALIYUN_TTS_BUCKET_LOCK = _threading.Lock()
+
+
+def _tts_bucket():
+    global _ALIYUN_TTS_BUCKET
+    with _ALIYUN_TTS_BUCKET_LOCK:
+        if _ALIYUN_TTS_BUCKET is None:
+            import os
+            try:
+                qps = float(os.environ.get('MONTAGE_ALIYUN_TTS_QPS') or '2.5')
+            except ValueError:
+                qps = 2.5
+            qps = max(0.5, min(10.0, qps))
+            _ALIYUN_TTS_BUCKET = _TokenBucket(rate=qps, capacity=max(2.0, min(4.0, qps + 0.5)))
+        return _ALIYUN_TTS_BUCKET
+
+
 def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None, cache_dir=None):
     import os
     import sys
+    from concurrent.futures import ThreadPoolExecutor
+
     target_model = model_id(model)
     normalized = normalize_tts_text(text)
     if not normalized:
@@ -560,15 +607,12 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
             and _net_len(normalized) >= 60
             and os.environ.get('MONTAGE_DISABLE_CHUNK_GUARD') != '1'
         )
-    qc_model = None
-    max_chunk_retries = 0
     rate_val = max(0.5, min(2.0, 1 + speech_rate / 100))
 
-    blobs = []
-    req_ids = []
+    results_by_idx = {}
     first_payload = None
-    chunk_guard_log = []
     cache_hits = 0
+    pending_jobs = []
     for idx, chunk_text in enumerate(chunks):
         payload_input = {
             'text': chunk_text, 'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
@@ -584,23 +628,30 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
         if cached is not None:
             best_blob, best_rid, cached_guard = cached
             cache_hits += 1
-            blobs.append(best_blob)
-            if best_rid:
-                req_ids.append(best_rid)
-            if isinstance(cached_guard, dict):
-                chunk_guard_log.append({**cached_guard, 'index': idx, 'fromCache': True})
+            guard_out = ({**cached_guard, 'index': idx, 'fromCache': True} if isinstance(cached_guard, dict) else None)
+            results_by_idx[idx] = (best_blob, best_rid, guard_out)
             print(f'[voice-chunk] {idx + 1}/{len(chunks)} cache-hit ({ckey})', file=sys.stderr, flush=True)
             continue
+        pending_jobs.append((idx, chunk_text, payload, ckey))
 
-        if verify_chunks and qc_model is None:
-            qc_model = _load_chunk_whisper_model()
-            max_chunk_retries = 2 if qc_model is not None else 0
+    qc_model = None
+    max_chunk_retries = 0
+    qc_lock = _threading.Lock()
+    if pending_jobs and verify_chunks:
+        qc_model = _load_chunk_whisper_model()
+        max_chunk_retries = 2 if qc_model is not None else 0
 
+    bucket = _tts_bucket()
+
+    def _run_chunk(item):
+        idx, chunk_text, payload, ckey = item
         best_blob = None
         best_rid = None
         best_qc = None
         attempts_log = []
         for attempt in range(max_chunk_retries + 1):
+            if len(pending_jobs) > 1:
+                bucket.acquire()
             result = request('SpeechSynthesizer', workspace, key, payload)
             url = result['output'].get('audio', {}).get('url')
             if not isinstance(url, str) or not url:
@@ -611,7 +662,8 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
                 best_blob, best_rid = blob, rid
                 break
             try:
-                qc = _inspect_chunk_audio(qc_model, blob, chunk_text, dialect)
+                with qc_lock:
+                    qc = _inspect_chunk_audio(qc_model, blob, chunk_text, dialect)
             except Exception:
                 best_blob, best_rid = blob, rid
                 break
@@ -629,12 +681,30 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
                 'selected': best_qc,
                 'history': attempts_log,
             }
-            chunk_guard_log.append(guard_entry)
         _save_cached_chunk(cache_dir, ckey, best_blob, best_rid, guard_entry)
         print(f'[voice-chunk] {idx + 1}/{len(chunks)} synthesized ({ckey})', file=sys.stderr, flush=True)
+        return idx, best_blob, best_rid, guard_entry
+
+    if len(pending_jobs) > 1:
+        max_workers = min(3, len(pending_jobs))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for idx, best_blob, best_rid, guard_entry in pool.map(_run_chunk, pending_jobs):
+                results_by_idx[idx] = (best_blob, best_rid, guard_entry)
+    else:
+        for item in pending_jobs:
+            idx, best_blob, best_rid, guard_entry = _run_chunk(item)
+            results_by_idx[idx] = (best_blob, best_rid, guard_entry)
+
+    blobs = []
+    req_ids = []
+    chunk_guard_log = []
+    for idx in range(len(chunks)):
+        best_blob, best_rid, guard_entry = results_by_idx[idx]
         blobs.append(best_blob)
         if best_rid:
             req_ids.append(best_rid)
+        if guard_entry is not None:
+            chunk_guard_log.append(guard_entry)
 
     if len(chunks) == 1:
         if chunk_guard_log:

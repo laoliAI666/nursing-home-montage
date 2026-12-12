@@ -39,7 +39,7 @@ def _min_provider_audio_seconds(cfg, audio_only=False):
     return MIN_OMNI20_AUDIO_SECONDS if "omni20" in req_key else 0.0
 
 
-def ensure_audio(directory, state, imported=None, *, audio_only=False):
+def ensure_audio(directory, state, imported=None, *, audio_only=False, skip_local_asr=False):
     cfg = state["config"]
     if not state.get("tts"):
         if imported:
@@ -57,6 +57,22 @@ def ensure_audio(directory, state, imported=None, *, audio_only=False):
         for key in ("submitted_audio", "submitted_duration", "submitted_audio_sha256", "qa_review"):
             state.pop(key, None)
     if state.get("qa_status") not in ("passed", "reviewed"):
+        if skip_local_asr:
+            placeholder = {
+                "audio": str(state["tts"]["file"]),
+                "sha256": current_hash,
+                "passed": False,
+                "skipped_for_external_review": True,
+                "reason": "Delegated to independent medium Whisper alignment in workflow.py",
+            }
+            write_json(directory / "audio-check.json", placeholder)
+            state["qa_status"] = "needs_review"
+            state["qa_audio_sha256"] = current_hash
+            state["phase"] = "audio_checked"
+            save_state(directory, state)
+            emit({"status": "audio_needs_review", "run_dir": str(directory), "check": placeholder,
+                  "next": "外层独立 medium 模型核验完成后通过 review 记录依据。"})
+            return False
         result = check_audio(state["tts"]["file"], state["text"], cfg["verification"], directory)
         state["qa_status"] = "passed" if result["passed"] else "needs_review"
         state["qa_audio_sha256"] = result["sha256"]
@@ -100,7 +116,7 @@ def ensure_audio(directory, state, imported=None, *, audio_only=False):
     return True
 
 
-def continue_run(directory, state, wait_seconds, audio_only=False, imported=None):
+def continue_run(directory, state, wait_seconds, audio_only=False, imported=None, *, skip_local_asr=False):
     if state["phase"] == "complete":
         if Path(state["verification"]["output"]).is_file():
             emit({"status": "complete", "output": state["verification"]["output"], "run_dir": str(directory)})
@@ -112,7 +128,7 @@ def continue_run(directory, state, wait_seconds, audio_only=False, imported=None
     if state["phase"] in ("submitting", "submission_unknown", "failed", "submit_rejected"):
         raise RuntimeError("此记录需要先核查失败/提交状态；不会自动重复提交。")
     if not state.get("task_id"):
-        if not ensure_audio(directory, state, imported, audio_only=audio_only):
+        if not ensure_audio(directory, state, imported, audio_only=audio_only, skip_local_asr=skip_local_asr):
             return 3
         if audio_only:
             emit({"status": "audio_ready", "audio": state["submitted_audio"], "run_dir": str(directory)})
@@ -162,7 +178,8 @@ def create(args):
              "config": cfg, "target_seconds": args.target_seconds, "revisions": 0}
     save_state(directory, state)
     emit({"status": "prepared", "run_dir": str(directory)})
-    return continue_run(directory, state, args.wait_seconds, args.audio_only, args.reuse_audio)
+    return continue_run(directory, state, args.wait_seconds, args.audio_only, args.reuse_audio,
+                        skip_local_asr=bool(getattr(args, "skip_local_asr", False)))
 
 
 def main():
@@ -180,16 +197,19 @@ def main():
     generate.add_argument("--rules-file", help='JSON object: {"tone":["生活/(sheng1)(huo2)"]}')
     generate.add_argument("--reuse-audio", help="仅复用已存在且对应同一文本的音频，仍执行内容核对")
     generate.add_argument("--audio-only", action="store_true")
+    generate.add_argument("--skip-local-asr", action="store_true", help="跳过内置 base Whisper，交由外层独立 medium 模型核验后 review")
     generate.add_argument("--wait-seconds", type=int, default=180)
     resume = commands.add_parser("resume")
     resume.add_argument("run_dir")
     resume.add_argument("--wait-seconds", type=int, default=180)
     resume.add_argument("--audio-only", action="store_true")
+    resume.add_argument("--skip-local-asr", action="store_true")
     revise = commands.add_parser("revise", help="提交视频前修正配音；默认最多两轮")
     revise.add_argument("run_dir")
     revise.add_argument("--rules-file")
     revise.add_argument("--speech-rate", type=int, choices=range(-50, 101), metavar="[-50,100]")
     revise.add_argument("--text-file", help="仅在用户允许修改文案时提供")
+    revise.add_argument("--skip-local-asr", action="store_true")
     review = commands.add_parser("review", help="记录实际完成的听审或独立核验；不提交视频")
     review.add_argument("run_dir")
     review.add_argument("--note", required=True)
@@ -256,8 +276,10 @@ def main():
             state.pop(key, None)
         state.update(phase="prepared", qa_status="pending")
         save_state(directory, state)
-        return continue_run(directory, state, 0, audio_only=True)
-    return continue_run(directory, state, args.wait_seconds, args.audio_only)
+        return continue_run(directory, state, 0, audio_only=True,
+                            skip_local_asr=bool(getattr(args, "skip_local_asr", False)))
+    return continue_run(directory, state, args.wait_seconds, args.audio_only,
+                        skip_local_asr=bool(getattr(args, "skip_local_asr", False)))
 
 
 if __name__ == "__main__":

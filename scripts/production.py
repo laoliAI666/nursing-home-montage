@@ -67,9 +67,9 @@ def avatars(job,wait_seconds=180):
         if run_dir.exists():
             s=read(run_dir/'run.json')
             if s['text']!=a['text']:raise RuntimeError('Avatar text changed; use a new version')
-            r=engine(job,['resume',run_dir,'--wait-seconds',str(wait_seconds)],service='avatar')
+            r=engine(job,['resume',run_dir,'--wait-seconds',str(wait_seconds),'--skip-local-asr'],service='avatar')
         else:
-            r=engine(job,['generate','--text',a['text'],'--reuse-audio',audio,'--out',run_dir,'--wait-seconds',str(wait_seconds)],service='avatar')
+            r=engine(job,['generate','--text',a['text'],'--reuse-audio',audio,'--out',run_dir,'--wait-seconds',str(wait_seconds),'--skip-local-asr'],service='avatar')
         if r.returncode==3:
             s=read(run_dir/'run.json')
             plan_doc=read(job/'plan.json')
@@ -204,10 +204,26 @@ def _compress_qc_pngs_to_jpeg(folder):
         return
     for sheet in folder.glob('contact-sheet-*.jpg'):
         sheet.unlink(missing_ok=True)
-    for png in sorted(folder.glob('*.png')):
+    pngs = sorted(folder.glob('*.png'))
+    if not pngs:
+        return
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _convert_one(png):
         jpg = png.with_suffix('.jpg')
         tmp = png.with_name('.' + jpg.name + '.tmp.jpg')
         try:
+            if Image is not None:
+                with Image.open(png) as img:
+                    img.convert('RGB').save(tmp, format='JPEG', quality=85, optimize=False)
+                if tmp.is_file() and tmp.stat().st_size > 0:
+                    tmp.replace(jpg)
+                    png.unlink(missing_ok=True)
+                    return
             r = run(['ffmpeg', '-y', '-v', 'error', '-i', png, '-frames:v', '1', '-q:v', '5', tmp], check=False)
             if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
                 tmp.replace(jpg)
@@ -216,6 +232,14 @@ def _compress_qc_pngs_to_jpeg(folder):
                 tmp.unlink(missing_ok=True)
         except Exception:
             tmp.unlink(missing_ok=True)
+
+    workers = max(1, min(8, os.cpu_count() or 4, len(pngs)))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_convert_one, pngs))
+    else:
+        for png in pngs:
+            _convert_one(png)
 
 
 def snapshot(job,times=None):
@@ -352,9 +376,41 @@ def verify(job):
     if bg_events:
         raise RuntimeError('Black frames in background footage (avatar-clear region): ' + str(bg_events))
     qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
+    sample_times=sorted(set(max(0,min(total-1/30,x)) for x in times))
+    for stale in qc.glob('frame-*.jpg'):
+        stale.unlink(missing_ok=True)
+    for stale in qc.glob('.select-*.jpg'):
+        stale.unlink(missing_ok=True)
     frames=[]
-    for i,t in enumerate(sorted(set(max(0,min(total-1/30,x)) for x in times))):
-        out=qc/f'frame-{i:02}-{t:.3f}s.jpg';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1','-q:v','5',out]);frames.append(str(out))
+    total_frames=max(1,int(v.get('nb_frames',round(total*30))))
+    target_indices=[max(0,min(total_frames-1,int(round(t*30)))) for t in sample_times]
+    unique_indices=sorted(set(target_indices))
+    batch_ok=False
+    if unique_indices:
+        select_expr='+'.join(f'eq(n\\,{idx})' for idx in unique_indices)
+        pattern=qc/'.select-%04d.jpg'
+        res=run(['ffmpeg','-y','-v','error','-i',video,'-vf',f'select={select_expr}','-vsync','0','-q:v','5',pattern],check=False)
+        extracted=sorted(qc.glob('.select-*.jpg'))
+        if res.returncode==0 and len(extracted)==len(unique_indices):
+            by_idx=dict(zip(unique_indices,extracted))
+            used_temp=set()
+            for i,(t,idx) in enumerate(zip(sample_times,target_indices)):
+                out=qc/f'frame-{i:02}-{t:.3f}s.jpg'
+                src_tmp=by_idx[idx]
+                if idx in used_temp:
+                    copy_asset(src_tmp,out)
+                else:
+                    src_tmp.replace(out)
+                    used_temp.add(idx)
+                frames.append(str(out))
+            batch_ok=True
+        else:
+            for tmp in extracted:
+                tmp.unlink(missing_ok=True)
+    if not batch_ok:
+        frames=[]
+        for i,t in enumerate(sample_times):
+            out=qc/f'frame-{i:02}-{t:.3f}s.jpg';run(['ffmpeg','-y','-v','error','-ss',t,'-i',video,'-frames:v','1','-q:v','5',out]);frames.append(str(out))
     report={'video':str(video),'sha256':sha(video),'duration':float(m['format']['duration']),'frames':round(total*30),'width':1080,'height':1920,'fps':30,'audio':lev,'tailAfterAudio':tail,'fullDecode':True,'centralFootageBlackEvents':events,'backgroundFootageBlackEvents':bg_events,'renderedReviewFrames':frames,'visualReviewPending':True,'humanListeningPerformed':False}
     report['footageBlackCheckCrop']=crop
     if bg_crop:
@@ -366,6 +422,8 @@ def verify(job):
     report['avatarWindows']=[{'id':a['id'],'start':a['start'],'end':a['start']+a['duration']} for a in read(job/'avatars.json')]
     cutout_stability=[]
     for a in read(job/'avatars.json'):
+        if not a.get('video'):
+            continue
         ov=(job/a['video']).parent/'outline-verification.json'
         if ov.is_file():
             ov_data=read(ov)

@@ -16,16 +16,37 @@ RETRYABLE={'timed_out','failed','billing_hold','interrupted','needs_input'}
 BLOCKED={'failed','needs_input','interrupted'}
 BILLING_MESSAGE='MiniMax 配音余额不足。充值后点「充值后继续」，工作台会从配音继续。'
 MAX_LOCAL_CONCURRENT_VIDEOS = 2
+MAX_CONFIGURABLE_LOCAL_VIDEOS = 12
+
+
+def avatar_concurrency_limit() -> int:
+    raw = str(os.environ.get('MONTAGE_AVATAR_CONCURRENCY') or '').strip()
+    if raw:
+        try:
+            return max(1, min(12, int(raw)))
+        except ValueError:
+            pass
+    return 1
+
+
+def heavy_concurrency_limit() -> int:
+    raw = str(os.environ.get('MONTAGE_HEAVY_CONCURRENCY') or '').strip()
+    if raw:
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            pass
+    return 1
 
 
 def local_concurrency_limit() -> int:
     raw = str(os.environ.get('MONTAGE_MAX_CONCURRENT_VIDEOS') or '').strip()
     if raw:
         try:
-            return max(1, min(3, int(raw)))
+            return max(1, min(MAX_CONFIGURABLE_LOCAL_VIDEOS, int(raw)))
         except ValueError:
             pass
-    return MAX_LOCAL_CONCURRENT_VIDEOS
+    return max(MAX_LOCAL_CONCURRENT_VIDEOS, min(MAX_CONFIGURABLE_LOCAL_VIDEOS, avatar_concurrency_limit() + 1))
 
 
 def is_minimax_balance_error(detail):
@@ -38,6 +59,7 @@ class JobQueue:
         self.app,self.read,self.write=app,read,write
         self.path=app.data/'queue.json'
         self.inbox=app.data/'agent-inbox'
+        self._last_heartbeat_write = {}
         if not self.inbox.is_dir():
             app.ensure_dir(self.inbox)
             os.chmod(self.inbox,0o700)
@@ -54,6 +76,13 @@ class JobQueue:
         if row['kind'] == 'video':
             planner = next((x for x in data['items'] if x['taskId'] == row['taskId'] and x['kind'] == 'planning'), None)
             if planner and not (planner['status'] == 'completed' and planner.get('settled')):
+                if self.app.workbench_host == 'local' and planner['status'] in ('assigned', 'running', 'completed'):
+                    try:
+                        task = self.app.task(row['taskId'])
+                        if self.app.planning.is_item_released(task, row['index']):
+                            return True
+                    except (OSError, ValueError):
+                        pass
                 return False
         return True
 
@@ -63,6 +92,12 @@ class JobQueue:
 
     def active_production_rows(self, data=None):
         return [row for row in self.active_rows(data) if row.get('kind') in ('video', 'planning')]
+
+    def active_video_rows(self, data=None):
+        return [row for row in self.active_rows(data) if row.get('kind') == 'video']
+
+    def active_planning_rows(self, data=None):
+        return [row for row in self.active_rows(data) if row.get('kind') == 'planning']
 
     def head(self,data=None):
         data = data or self.data()
@@ -226,7 +261,12 @@ class JobQueue:
         planner=next((x for x in all_items if x['taskId']==ident and x['kind']=='planning'),None)
         if planner and not(planner['status'] in TERMINAL and planner.get('settled')):
             status='running' if planner['status'] in ('assigned','completed') else planner['status']
-            self.app.update(ident,status=status,phase=min(1,planner.get('phase',0)),message=planner['message'],completedCount=0,activeItemId=planner['id'],question=planner.get('question'))
+            completed=sum(x['status']=='completed' for x in rows)
+            active_videos=[x for x in rows if not x.get('settled')]
+            msg=planner['message']
+            if active_videos or completed:
+                msg=f"{msg} · 已完成 {completed}/{len(rows)} 条 · {len(active_videos)} 条已流式并行制作中"
+            self.app.update(ident,status=status,phase=min(1,planner.get('phase',0)),message=msg,completedCount=completed,activeItemId=planner['id'],question=planner.get('question'))
             return
         completed=sum(x['status']=='completed' for x in rows)
         if all(x['status'] in TERMINAL and x.get('settled') for x in rows):
@@ -258,14 +298,21 @@ class JobQueue:
                 pass
 
     def _next_local_runnable(self, data, *, kind=None, target_id=None):
-        if len(self.active_production_rows(data)) >= local_concurrency_limit():
-            return None
+        active_videos = len(self.active_video_rows(data))
+        active_planners = len(self.active_planning_rows(data))
+        video_limit = local_concurrency_limit()
         for row in data['items']:
             if target_id is not None and row['id'] != target_id:
                 continue
             if kind is not None and row['kind'] != kind:
                 continue
-            if row['kind'] not in ('video', 'planning'):
+            if row['kind'] == 'planning':
+                if active_planners >= 1:
+                    continue
+            elif row['kind'] == 'video':
+                if active_videos >= video_limit:
+                    continue
+            else:
                 continue
             if self._runnable(row, data):
                 return row
@@ -457,10 +504,23 @@ class JobQueue:
                 self.reject_stopped_report(data,row)
                 phase=6
             now = time.time()
+            redacted_msg = self.app.redact(message)[:1000]
+            unchanged_heartbeat = (
+                status == 'running'
+                and row.get('status') == 'running'
+                and row.get('phase') == phase
+                and row.get('message') == redacted_msg
+                and row.get('question') == question
+                and not row.get('recoveryRequested')
+                and (now - float(self._last_heartbeat_write.get(ident, 0.0))) < 1.5
+            )
             self._accumulate_elapsed(row, now)
-            row.update(status=status,phase=phase,message=self.app.redact(message)[:1000],question=question,seen=now,updated=now)
+            row.update(status=status,phase=phase,message=redacted_msg,question=question,seen=now,updated=now)
             if row.get('recoveryRequested'):
                 row.update(recoveryRequested=False,recoveryDispatched=False,recoveryState='responded',recoveryCompletedAt=time.time(),recoveryResult='已收到本执行者的新进度回传；当前执行锁保持不变')
+            if unchanged_heartbeat:
+                return row
+            self._last_heartbeat_write[ident] = now
             self.save(data);self.sync_task(row['taskId'])
             self.app.event(row['taskId'],('整批策划：' if row['kind']=='planning' else f"第 {row['index']+1} 条 · {row['personName']}：")+row['message'])
             return row

@@ -114,10 +114,12 @@ class LocalCoordinator:
             return
         from job_queue import local_concurrency_limit
         limit = local_concurrency_limit()
-        for _ in range(limit):
+        # Allow 1 planning thread concurrently with up to `limit` video threads for streaming release.
+        max_threads = limit + 1
+        for _ in range(max_threads):
             with self._lock:
                 alive_count = sum(1 for t in self.threads.values() if t.is_alive())
-            if alive_count >= limit:
+            if alive_count >= max_threads:
                 break
             owner = {'id': uuid.uuid4().hex, 'pid': os.getpid()}
             row = self.app.queue.claim_next(local=owner)
@@ -328,11 +330,27 @@ class Production:
             cache = {'input': identity, 'facts': outline(context, evidence), 'plans': []}
             self.write(cache_path, cache)
         facts = cache['facts']
-        if complete:
+        if complete and task['count'] > 1:
+            self.progress(f'整批策划：正在并行起草 {task["count"]} 条口播初稿')
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _draft_one(idx):
+                self.checkpoint()
+                self.draft_spoken_plan(task, idx, context, facts, evidence, None, (), folder, draft_only=True)
+
+            with ThreadPoolExecutor(max_workers=min(6, task['count'])) as pool:
+                futures = [pool.submit(_draft_one, idx) for idx in range(task['count'])]
+                for fut in futures:
+                    fut.result()
+        elif complete:
             for index in range(task['count']):
                 self.checkpoint()
                 self.draft_spoken_plan(task, index, context, facts, evidence, None, (), folder, draft_only=True)
         items = []
+        streaming_enabled = (
+            getattr(self.app, 'workbench_host', '') == 'local'
+            and os.environ.get('MONTAGE_DISABLE_STREAMING_PLAN') != '1'
+        )
         for index in range(task['count']):
             self.checkpoint()
             path = folder / 'plans' / f'{index + 1:04d}.json'
@@ -340,6 +358,14 @@ class Production:
                 item = cache['plans'][index]
                 if path.is_file() and item['sha256'] == fingerprint(path):
                     items.append(item['item'])
+                    if streaming_enabled:
+                        try:
+                            self.app.planning.release_item(task, folder, index, path, input_fingerprint)
+                            coord = getattr(self.app, 'coordinator', None)
+                            if coord is not None:
+                                coord.tick()
+                        except Exception:
+                            pass
                     continue
                 cache['plans'] = cache['plans'][:index]
             self.progress(f'整批策划：正在编排第 {index + 1}/{task["count"]} 条')
@@ -354,6 +380,14 @@ class Production:
             cache['plans'].append({'sha256': fingerprint(path), 'item': item})
             self.write(cache_path, cache)
             items.append(item)
+            if streaming_enabled:
+                try:
+                    self.app.planning.release_item(task, folder, index, path, input_fingerprint)
+                    coord = getattr(self.app, 'coordinator', None)
+                    if coord is not None:
+                        coord.tick()
+                except Exception:
+                    pass
         core_facts, optional_facts = partition_facts(facts)
         omission_limit = outline_omission_limit(task.get('narrationPolicy'), len(core_facts), task.get('narrationRules'))
         coverage_rule = (f'综合稿允许每条漏讲最多 {omission_limit} 个普通核心必讲要点，其余可选要点池自由选用。'

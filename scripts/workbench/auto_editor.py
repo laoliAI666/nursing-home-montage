@@ -1814,7 +1814,7 @@ class Editor:
         groups = list(chunks(list(enumerate(known, 1)), 6))
         if len(groups) > 1:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
                 ordered_results = list(pool.map(inspect_group, groups))
         else:
             ordered_results = [inspect_group(g) for g in groups]
