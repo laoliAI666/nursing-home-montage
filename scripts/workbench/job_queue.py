@@ -15,7 +15,7 @@ NON_RETRYABLE_TERMINAL={'completed','cancelled'}
 RETRYABLE={'timed_out','failed','billing_hold','interrupted','needs_input'}
 BLOCKED={'failed','needs_input','interrupted'}
 BILLING_MESSAGE='MiniMax 配音余额不足。充值后点「充值后继续」，工作台会从配音继续。'
-MAX_LOCAL_CONCURRENT_VIDEOS = 2
+MAX_LOCAL_CONCURRENT_VIDEOS = 3
 MAX_CONFIGURABLE_LOCAL_VIDEOS = 12
 
 
@@ -46,7 +46,7 @@ def local_concurrency_limit() -> int:
             return max(1, min(MAX_CONFIGURABLE_LOCAL_VIDEOS, int(raw)))
         except ValueError:
             pass
-    return max(MAX_LOCAL_CONCURRENT_VIDEOS, min(MAX_CONFIGURABLE_LOCAL_VIDEOS, avatar_concurrency_limit() + 1))
+    return max(MAX_LOCAL_CONCURRENT_VIDEOS, min(MAX_CONFIGURABLE_LOCAL_VIDEOS, avatar_concurrency_limit() + 2))
 
 
 def is_minimax_balance_error(detail):
