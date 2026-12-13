@@ -384,16 +384,172 @@ function batchCoverOperations(t) {
   const pending=rows.filter(x=>x.position).length;
   return `<div class="batch-cover-operations"><div class="section-heading"><h3>成品修改</h3><span>${pending?pending+' 项待处理':'修改记录'}</span></div><p class="form-help">封面首帧更新也按提交顺序执行，不计入上方的视频条数。</p>${rows.map(x=>`<div class="batch-item batch-cover-item" data-cover-operation="${x.id}"><span class="queue-number">${icon('image')}</span><strong class="queue-item-title">第 ${x.index+1} 条视频 · 更新封面首帧</strong><div class="batch-item-tools">${badge(queueStatusLabel(x),statusClass(x.status))}<div class="queue-actions"><a class="text-button" href="${queueItemLink(x)}">查看封面修改</a>${queueButton(x,{inspect:false})}</div></div><p class="queue-item-description">${x.position?'当前队列第 '+x.position+' 位 · ':''}${E(queueDisplayMessage(x))}</p></div>`).join('')}</div>`;
 }
+function formatElapsedDuration(sec) {
+  const n = Math.max(0, Math.round(Number(sec) || 0));
+  if (n < 60) return n + ' 秒';
+  const h = Math.floor(n / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = n % 60;
+  if (h > 0) return m > 0 ? `${h} 小时 ${String(m).padStart(2, '0')} 分` : `${h} 小时`;
+  return s > 0 ? `${m} 分 ${String(s).padStart(2, '0')} 秒` : `${m} 分`;
+}
+function formatBatchTimestamp(ts) {
+  const v = Number(ts);
+  if (!Number.isFinite(v) || v <= 0) return { text: '—', full: '' };
+  const d = new Date(v * 1000);
+  if (Number.isNaN(d.getTime())) return { text: '—', full: '' };
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const full = `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${hm}:${pad(d.getSeconds())}`;
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return { text: hm, full };
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return { text: sameYear ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}` : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`, full };
+}
+function dialectDisplayLabel(code) {
+  const c = String(code || '').trim();
+  if (!c || c === 'mandarin') return '';
+  const catalog = state?.config?.dialects || [];
+  const found = catalog.find(d => d.id === c);
+  if (found?.label) return found.label;
+  const fallback = { cantonese: '粤语', cantonese_hk: '粤语（港剧模式）', changsha: '长沙话', chongqing: '重庆话', shaanxi: '陕西话' };
+  return fallback[c] || c;
+}
+function batchItemTiming(x, r) {
+  const isRunning = ['assigned', 'running', 'stopping'].includes(x.status) || (!x.settled && !['completed', 'cancelled'].includes(x.status));
+  const nowSec = Date.now() / 1000;
+  let elapsed = Number(x.elapsedSeconds);
+  if (!Number.isFinite(elapsed) || elapsed <= 0) elapsed = 0;
+  let liveSince = 0;
+  if (isRunning) {
+    const anchor = Number(x.lastActiveAt || x.started || 0);
+    if (anchor > 0) {
+      liveSince = anchor;
+      if (elapsed <= 0 && x.started) {
+        elapsed = 0;
+        liveSince = Number(x.started);
+      }
+    }
+  } else if (elapsed <= 0 && x.started) {
+    const endTs = Number(x.finished || r?.finalizedAt || (x.status === 'completed' ? x.updated : 0) || 0);
+    if (endTs >= Number(x.started)) elapsed = endTs - Number(x.started);
+  }
+  const currentElapsed = isRunning && liveSince > 0 ? elapsed + Math.max(0, nowSec - liveSince) : elapsed;
+  const finishedAt = x.status === 'completed'
+    ? (Number(x.finished || r?.finalizedAt || x.updated || 0) || null)
+    : (['failed', 'cancelled', 'timed_out'].includes(x.status) && x.settled ? (Number(x.finished || x.updated || 0) || null) : null);
+  return { isRunning, baseElapsed: elapsed, liveSince, currentElapsed, finishedAt };
+}
 function batchPlanningHtml(t){
-  const p=t.planning;if(!p)return '';
-  return `<div class="batch-planning-summary"><div class="batch-item"><span class="queue-number">${icon('folder')}</span><strong class="queue-item-title">批次策划</strong><div class="batch-item-tools">${badge(queueStatusLabel(p),statusClass(p.status))}<div class="queue-actions">${queueButton(p,{inspect:false})}</div></div><p class="queue-item-description">${E(queueDisplayMessage(p))}</p></div><p class="form-help">确认整批的事实、文案与分镜后，依次制作下方视频。</p></div>`;
+  const p=t.planning;
+  if(!p||!['failed','interrupted','needs_input','timed_out','billing_hold'].includes(p.status))return '';
+  return `<div class="batch-planning-alert" role="alert"><div class="batch-planning-alert-main"><strong>整批准备中断</strong><span>${E(queueDisplayMessage(p))}</span></div><div class="queue-actions">${queueButton(p,{inspect:false})}</div></div>`;
 }
 function batchItems(t) {
-  return `<section class="batch-items panel" aria-label="本批视频">${batchPlanningHtml(t)}${t.targetDurationSeconds ? `<p class="form-help">每条目标 ${E(t.targetDurationSeconds)} 秒。 ${durationHelp(t.targetDurationSeconds)}</p>` : ''}<div class="section-heading"><h2>本批视频</h2><span>${t.completedCount||0}/${t.count} 条已完成</span></div>${t.queueItems.map(x=>{
-    const r=t.results.find(r=>r.index===x.index&&r.video);
-    const playBtn=r?`<button type="button" class="secondary" ${workPlayerTriggerAttrs({taskId:t.id,index:x.index,version:r.currentVersion||'original',title:r.title,institutionName:t.institutionName||'',personName:r.personName||x.personName||t.personName||'',video:r.video,cover:r.cover,package:r.package})}>${icon('play')} 播放成品</button>`:'';
-    return `<div class="batch-item ${x.status==='running'?'is-active':''}"><span class="queue-number" aria-label="本批第 ${x.index+1} 条">${x.index+1}</span><strong class="queue-item-title">${queueItemTitle(x)}</strong><div class="batch-item-tools">${badge(queueStatusLabel(x),statusClass(x.status))}<div class="queue-actions">${r?`${playBtn}${!x.settled?queueButton(x,{inspect:false}):''}`:queueButton(x,{inspect:false})}</div></div><p class="queue-item-description">${E(queueDisplayMessage(x))}</p></div>`;
-  }).join('')}</section>`;
+  const rows = t.queueItems || [];
+  const completedCount = rows.filter(x => x.status === 'completed').length;
+  const phases = state?.config?.phases || ['素材整理', '文案与分镜', '配音与数字人', '画面与封面', '渲染与检查', '打包交付'];
+  const completedDurations = rows
+    .filter(x => x.status === 'completed')
+    .map(x => batchItemTiming(x, (t.results || []).find(item => item.index === x.index)).currentElapsed)
+    .filter(sec => Number.isFinite(sec) && sec > 0);
+  const avgBuildSec = completedDurations.length
+    ? completedDurations.reduce((a, b) => a + b, 0) / completedDurations.length
+    : 0;
+  const headingSummary = `${completedCount}/${t.count || rows.length} 条已完成${avgBuildSec > 0 ? ' · 均条耗时 ' + formatElapsedDuration(avgBuildSec) : ''}`;
+  const itemsHtml = rows.map(x => {
+    const r = (t.results || []).find(item => item.index === x.index);
+    const hasVideo = Boolean(r?.video);
+    const spec = (t.videoSpecs || [])[x.index] || {};
+    const personId = r?.personId || x.person || spec.person || t.person || '';
+    const personName = r?.personName || x.personName || spec.personName || t.personName || '数字人';
+    const visualStyle = r?.videoStyleName
+      || t.personVisualStyles?.[personId]?.videoStyleName
+      || t.personVisualStyles?.[personId]?.coverName
+      || '';
+    const dialectLabel = dialectDisplayLabel(r?.dialect || t.personVoiceDialects?.[personId] || '');
+    const titleText = (r?.title && (hasVideo || r.title !== t.title))
+      ? r.title
+      : `${personName} · 第 ${x.index + 1} 条视频`;
+    const timing = batchItemTiming(x, r);
+    const stageIdx = Math.max(0, Math.min(phases.length - 1, Number(x.phase || 0)));
+    const stageLabel = timing.isRunning ? phases[stageIdx] : '';
+    const videoDurText = r?.duration ? formatVideoDuration(r.duration) : '';
+    const elapsedAttr = timing.isRunning && timing.liveSince > 0
+      ? ` data-live-elapsed-base="${timing.baseElapsed.toFixed(2)}" data-live-elapsed-since="${timing.liveSince.toFixed(2)}"`
+      : '';
+    const elapsedText = timing.currentElapsed > 0
+      ? formatElapsedDuration(timing.currentElapsed)
+      : (timing.isRunning ? '0 秒' : '—');
+    const finishFmt = timing.finishedAt ? formatBatchTimestamp(timing.finishedAt) : null;
+    const finishText = finishFmt ? finishFmt.text : (timing.isRunning ? '制作中' : '—');
+    const finishTitle = finishFmt?.full ? ` title="${E(finishFmt.full)}"` : '';
+    const playerMeta = hasVideo ? {
+      taskId: t.id,
+      index: x.index,
+      version: r.currentVersion || 'original',
+      title: r.title || titleText,
+      institutionName: t.institutionName || '',
+      personName,
+      video: r.video,
+      cover: r.cover,
+      package: r.package,
+    } : null;
+    const thumbHtml = hasVideo && r.cover
+      ? `<button type="button" class="batch-video-thumb" ${workPlayerTriggerAttrs(playerMeta)} aria-label="播放 ${E(titleText)}"><img src="${E(r.cover)}" alt="" loading="lazy"><span class="batch-thumb-play">${icon('play')}</span></button>`
+      : `<div class="batch-video-thumb is-placeholder" aria-hidden="true">${icon('clapper')}</div>`;
+    const titleEl = hasVideo
+      ? `<button type="button" class="batch-video-title-btn" ${workPlayerTriggerAttrs(playerMeta)}>${E(titleText)}</button>`
+      : `<strong class="batch-video-title-text">${E(titleText)}</strong>`;
+    const metaParts = [personName, visualStyle, dialectLabel].filter(Boolean);
+    const reviewCount = Array.isArray(r?.reviewNotices) ? r.reviewNotices.length : 0;
+    const showNote = x.status !== 'completed' && x.status !== 'queued';
+    const noteText = showNote ? queueDisplayMessage(x) : '';
+    const noteClass = ['failed', 'interrupted', 'timed_out', 'billing_hold'].includes(x.status) ? ' is-error' : '';
+    const playBtn = hasVideo
+      ? `<button type="button" class="secondary batch-action-btn" ${workPlayerTriggerAttrs(playerMeta)}>${icon('play')} 播放</button>`
+      : '';
+    const downloadBtn = hasVideo && r.package
+      ? `<a class="secondary batch-action-btn" href="${E(r.package)}" download>${icon('download')} 发布包</a>`
+      : '';
+    const extraAction = hasVideo ? (!x.settled ? queueButton(x, { inspect: false }) : '') : queueButton(x, { inspect: false });
+    return `<div class="batch-video-row${timing.isRunning ? ' is-active' : ''}${['failed', 'interrupted', 'timed_out', 'billing_hold'].includes(x.status) ? ' is-issue' : ''}">
+      <div class="batch-col-index" aria-label="本批第 ${x.index + 1} 条">${x.index + 1}</div>
+      <div class="batch-col-video">
+        ${thumbHtml}
+        <div class="batch-video-info">
+          <div class="batch-video-title-line">${titleEl}${reviewCount ? `<span class="batch-review-chip" title="含 ${reviewCount} 条视觉/口播复核提醒">复核提醒 ${reviewCount}</span>` : ''}</div>
+          <div class="batch-video-attrs">${metaParts.map(p => `<span>${E(p)}</span>`).join('')}</div>
+          ${noteText ? `<p class="batch-video-note${noteClass}">${E(noteText)}</p>` : ''}
+        </div>
+      </div>
+      <div class="batch-col-status" data-col-label="状态">
+        ${badge(queueStatusLabel(x), statusClass(x.status))}
+        ${stageLabel ? `<small class="batch-stage-hint">${E(stageLabel)}</small>` : ''}
+      </div>
+      <div class="batch-col-duration" data-col-label="成片时长">${E(videoDurText || '—')}</div>
+      <div class="batch-col-elapsed" data-col-label="制作耗时"><span${elapsedAttr}>${E(elapsedText)}</span></div>
+      <div class="batch-col-finished" data-col-label="完成时间"${finishTitle}>${E(finishText)}</div>
+      <div class="batch-col-actions">${playBtn}${downloadBtn}${extraAction}</div>
+    </div>`;
+  }).join('');
+  return `<section class="batch-items panel" aria-label="本批视频">
+    ${batchPlanningHtml(t)}
+    <div class="section-heading"><h2>本批视频</h2><span>${E(headingSummary)}</span></div>
+    <div class="batch-video-table" role="region" aria-label="本批视频明细">
+      <div class="batch-video-head" aria-hidden="true">
+        <span>#</span>
+        <span>视频与属性</span>
+        <span>状态</span>
+        <span>成片时长</span>
+        <span>制作耗时</span>
+        <span>完成时间</span>
+        <span class="batch-col-actions-head">操作</span>
+      </div>
+      <div class="batch-video-body">${itemsHtml}</div>
+    </div>
+  </section>`;
 }
 // Display batch order rather than historical global job IDs; retain the stored audit event.
 const eventLogBeforeQueue = eventLog;
@@ -403,7 +559,7 @@ eventLog = function(t) {
 const taskCurrentBeforeQueue=taskCurrent;
 taskCurrent=function(t){if(t.queueItems?.length&&['queued','partial','cancelled','timed_out'].includes(t.status)){const label=t.status==='queued'?'已排队，等待按顺序开始':t.status==='partial'?'本批已结束，完成的作品已保留':'本次制作已停止';return `<div class="current-step"><span>${icon(t.status==='partial'?'check':'clapper')}</span><div><h2>${label}</h2><p>${E(t.message)}</p></div></div>`;}return taskCurrentBeforeQueue(t);};
 const taskBeforeQueue=renderTask;
-renderTask=function(){taskBeforeQueue();const t=state.tasks.find(x=>x.id===selectedTask);if(!t?.queueItems?.length)return;const stageArea=$('#task-stages');if(['partial','cancelled','timed_out'].includes(t.status))stageArea.hidden=true;else if(t.status==='queued'&&t.queueItems.every(x=>!x.phase))stageArea.innerHTML=stages(-1,false);stageArea.insertAdjacentHTML('afterend',batchItems(t));};
+renderTask=function(){taskBeforeQueue();const t=state.tasks.find(x=>x.id===selectedTask);if(!t?.queueItems?.length)return;const stageArea=$('#task-stages');if(stageArea){if(t.status==='queued'&&t.queueItems.every(x=>!x.phase))stageArea.innerHTML=stages(-1,false);stageArea.insertAdjacentHTML('afterend',batchItems(t));}};
 const refreshBeforeQueue=refresh;
 refresh=async function(paint=true,force=false){
   const oldQueue=state?.queue, oldAgent=state?.config.agent;

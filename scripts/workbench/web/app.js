@@ -37,7 +37,8 @@ const paths = {
   stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
   mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>',
   search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
-  'arrow-up':'<path d="M12 19V5m-6 6 6-6 6 6"/>'
+  'arrow-up':'<path d="M12 19V5m-6 6 6-6 6 6"/>',
+  alert:'<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5h.01"/>'
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.clapper}</svg>`;
 window.icon = icon;
@@ -2016,9 +2017,8 @@ function renderWorks() {
 function renderTask() {
   const t = state.tasks.find(t => t.id === selectedTask);
   if (!t) {main.innerHTML = '<div class="work-empty"><h2>没有找到这条制作记录</h2><a href="#works" class="secondary">返回作品</a></div>';return;}
-  const media = t.results.filter(r=>r.video);
   const running = ['queued','running','stopping'].includes(t.status);
-  main.innerHTML = `<a href="#works" class="back-link">${icon('arrow-right')} 返回我的作品</a><div class="detail-top"><div><h1>${E(t.title)}</h1><p>${E(t.personName)} · ${t.count} 条视频 · ${new Date(t.created * 1000).toLocaleString('zh-CN')}</p></div><div>${badge(statusLabels[t.status],statusClass(t.status))} <button class="secondary" data-action="open-folder" data-id="${t.id}">${icon('folder')} 打开文件夹</button></div></div><div id="task-stages">${stages(t.phase,running)}</div><div class="detail-layout"><div><section class="panel"><div id="task-current">${taskCurrent(t)}</div><div id="task-controls">${taskControls(t)}</div><div class="section-heading" style="margin-top:25px"><h2 style="font-size:13px">制作动态</h2><span class="subtle" style="font-size:11px">只显示实际制作记录</span></div><div class="event-log" id="event-log">${eventLog(t)}</div><details class="task-brief"><summary>查看本次制作要求</summary><p>${E(t.requirements || '按机构素材完整介绍，使用默认制作规范。')}</p>${t.facts ? `<p>${E(t.facts)}</p>` : ''}<div class="path">素材：${E(t.source)}<br>工程：${E(t.job)}</div></details></section></div><div id="task-preview">${media.length||!Object.keys(t.productDeletions||{}).length?previewPanel(media[0]||t.results[0],t):''}${media.length&&['completed','partial'].includes(t.status) ? `<div class="panel" style="margin-top:20px"><h2 style="font-size:15px">带上作品，去发布吧。</h2><p class="subtle">发布包包含视频、封面和发布文案，成品已自动入库。</p>${media.map(r => `<a class="primary wide" href="${E(r.package)}" download>${icon('download')} 下载${t.count > 1 ? '第 ' + (r.index + 1) + ' 条' : ''}发布包</a>`).join('')}</div>` : ''}</div></div>`;
+  main.innerHTML = `<a href="#works" class="back-link">${icon('arrow-right')} 返回我的作品</a><div class="detail-top"><div><h1>${E(t.title)}</h1><p>${E(t.personName)} · ${t.count} 条视频 · ${new Date(t.created * 1000).toLocaleString('zh-CN')}</p></div><div>${badge(statusLabels[t.status],statusClass(t.status))} <button class="secondary" data-action="open-folder" data-id="${t.id}">${icon('folder')} 打开文件夹</button></div></div><div id="task-stages">${stages(t.phase,running)}</div><div id="task-controls" class="task-controls-bar">${taskControls(t)}</div>`;
 }
 function taskCurrent(t) {return `<div class="current-step"><span>${icon(['completed','awaiting_acceptance','accepted'].includes(t.status) ? 'check' : 'clapper')}</span><div><h2>${['completed','awaiting_acceptance','accepted'].includes(t.status) ? '制作完成，故事准备好了。' : t.status === 'draft' ? '要求已保存，准备开始。' : E(state.config.phases[Math.min(t.phase,5)])}</h2><p>${E(t.message)}</p></div></div>`;}
 function taskControls(t) {
@@ -2145,7 +2145,7 @@ async function refresh(paint=true) {
     const t=state.tasks.find(t=>t.id===selectedTask),prev=old.tasks.find(t=>t.id===selectedTask);
     if(!t)return;
     if(t.status!==prev?.status || JSON.stringify(t.results)!==JSON.stringify(prev?.results)){renderTask();return;}
-    if(t.updated!==prev?.updated){$('#task-current').innerHTML=taskCurrent(t);$('#task-stages').innerHTML=stages(t.phase,['running','queued'].includes(t.status));refreshEventLog($('#event-log'),t);}
+    if(t.updated!==prev?.updated){const cur=$('#task-current');if(cur)cur.innerHTML=taskCurrent(t);const st=$('#task-stages');if(st)st.innerHTML=stages(t.phase,['running','queued'].includes(t.status));const log=$('#event-log');if(log)refreshEventLog(log,t);}
   }
 }
 async function init() {

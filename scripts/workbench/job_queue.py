@@ -203,8 +203,38 @@ class JobQueue:
                     cleaned_tasks[tid] = bool(self.app.task(tid).get('intermediatesCleaned'))
                 except (OSError, ValueError):
                     cleaned_tasks[tid] = False
-        fields=('id','taskId','index','kind','sequence','personName','number','title','status','phase','message','created','updated','deadline','elapsedSeconds','archiveState','archiveError','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
-        return {'items':[{k:x.get(k) for k in fields}|{'position':positions.get(x['id']),'answerSaved':bool(x.get('answer')),'intermediatesCleaned':cleaned_tasks.get(x.get('taskId'),False)} for x in data['items']],
+        fields=('id','taskId','index','kind','sequence','person','personName','number','title','status','phase','message','created','updated','lastActiveAt','deadline','elapsedSeconds','archiveState','archiveError','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
+        def _public_item(x):
+            started = x.get('started')
+            if started is None and x.get('attempts'):
+                for att in x['attempts']:
+                    cand = att.get('started') or att.get('assigned')
+                    if cand is not None:
+                        started = cand
+                        break
+            finished = x.get('finished')
+            if finished is None and x.get('status') in TERMINAL and x.get('settled'):
+                if x.get('attempts'):
+                    for att in reversed(x['attempts']):
+                        if att.get('ended') is not None:
+                            finished = att['ended']
+                            break
+                if finished is None:
+                    finished = x.get('updated')
+            elapsed = x.get('elapsedSeconds')
+            if (elapsed is None or elapsed <= 0) and started is not None and finished is not None and float(finished) >= float(started):
+                elapsed = round(float(finished) - float(started), 2)
+            out_row = {k: x.get(k) for k in fields}
+            out_row.update({
+                'started': started,
+                'finished': finished,
+                'elapsedSeconds': elapsed,
+                'position': positions.get(x['id']),
+                'answerSaved': bool(x.get('answer')),
+                'intermediatesCleaned': cleaned_tasks.get(x.get('taskId'), False),
+            })
+            return out_row
+        return {'items':[_public_item(x) for x in data['items']],
                 'headId':head['id'] if head else None,
                 'activeIds':active_ids,
                 'waiting':sum(x['status']=='queued' and x['id'] in positions for x in pending),
@@ -516,6 +546,8 @@ class JobQueue:
             )
             self._accumulate_elapsed(row, now)
             row.update(status=status,phase=phase,message=redacted_msg,question=question,seen=now,updated=now)
+            if status=='completed':
+                row['finished']=now
             if row.get('recoveryRequested'):
                 row.update(recoveryRequested=False,recoveryDispatched=False,recoveryState='responded',recoveryCompletedAt=time.time(),recoveryResult='已收到本执行者的新进度回传；当前执行锁保持不变')
             if unchanged_heartbeat:
@@ -553,6 +585,8 @@ class JobQueue:
                     else:self.app.verify_job(Path(row['job']))
                 except (OSError,ValueError):row.update(status='failed',message='交付文件在结束确认前发生变化，请重新核验；队列已暂停')
             row.update(settled=True,updated=now)
+            if row['status'] in TERMINAL and not row.get('finished'):
+                row['finished']=now
             row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':agent_id,'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':row['status'],'assigned':row.get('assigned'),'started':row.get('started'),'ended':now})
             if row.get('answerPending') and row['status']=='needs_input':
                 row.setdefault('answerQuestion',row.get('question'))
@@ -588,7 +622,7 @@ class JobQueue:
                     for held in data['items']:
                         if held['taskId'] == row['taskId'] and held['status'] == 'billing_hold' and held.get('settled'):
                             held.update(status='queued', billingRetry=True, message='已请求继续 MiniMax 配音，等待制作', updated=time.time())
-                            for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt'):
+                            for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt','finished'):
                                 held.pop(field,None)
                     self.save(data)
                     self.sync_task(row['taskId'])
@@ -605,7 +639,7 @@ class JobQueue:
                 elif not row.get('settled'):raise ValueError('子 Agent 尚未结束，请先等待或请求检查旧执行者')
                 if row.get('settled'):
                     row.update(status='queued',message='按原序号继续当前作业',question=None)
-                    for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt'):
+                    for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt','finished'):
                         row.pop(field,None)
                     if row['kind']=='cover':self.cover_state(row,'queued',row['message'])
                 row['updated']=time.time()
@@ -671,6 +705,8 @@ class JobQueue:
                 # Clear stale wall-clock deadline so next accept() computes deadline from remaining active budget.
                 row.pop('deadline', None)
             row.update(status=status,settled=True,recoveryRequested=False,recoveryState='responded',message=message,recoveryEvidence=str(evidence)[:1000],updated=now)
+            if status in TERMINAL and not row.get('finished'):
+                row['finished']=now
             row.setdefault('attempts',[]).append({'generation':row['generation'],'agentId':local['id'] if local else row.get('platformAgentId'),'executor':'local' if local else 'native','leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'status':status,'ended':now,'recovered':True})
             should_finalize = row.get('kind') == 'video' and row['status'] == 'completed' and row.get('settled')
             if should_finalize:

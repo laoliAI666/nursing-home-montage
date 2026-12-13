@@ -1450,7 +1450,24 @@ class App:
             spec=(t.get('videoSpecs') or [{}]*t['count'])[i]
             arch_p = archived_by_index.get(i)
             title = (arch_p.get('title') if arch_p else None) or read(job / "plan.json", {}).get("publication", {}).get("title", t["title"])
-            result = {"index": i, "title": title, 'personName': (arch_p.get('personName') if arch_p else None) or spec.get('personName', t['personName'])}
+            p_id = (arch_p.get('personId') if arch_p else None) or spec.get('person') or t.get('person') or ''
+            p_style = (t.get('personVisualStyles') or {}).get(p_id) if isinstance(t.get('personVisualStyles'), dict) else None
+            p_dialect = (t.get('personVoiceDialects') or {}).get(p_id) if isinstance(t.get('personVoiceDialects'), dict) else ''
+            text_style_name = (t.get('narrationRules') or {}).get('styleName') if isinstance(t.get('narrationRules'), dict) else ''
+            result = {
+                "index": i,
+                "title": title,
+                "personId": p_id,
+                "personName": (arch_p.get('personName') if arch_p else None) or spec.get('personName', t['personName']),
+            }
+            if isinstance(p_style, dict):
+                v_style = p_style.get('videoStyleName') or p_style.get('coverName') or ''
+                if v_style:
+                    result['videoStyleName'] = v_style
+            if p_dialect:
+                result['dialect'] = p_dialect
+            if text_style_name:
+                result['textStyleName'] = text_style_name
             if deletion == 'pending':
                 results.append({**result, 'deletionPending': True})
                 continue
@@ -1461,6 +1478,8 @@ class App:
                 result['source'] = 'archive'
                 if arch_p.get('duration') is not None:
                     result['duration'] = arch_p['duration']
+                if arch_p.get('finalizedAt') is not None:
+                    result['finalizedAt'] = arch_p['finalizedAt']
                 if arch_p.get('reviewNotices'):
                     result['reviewNotices'] = arch_p['reviewNotices']
                 results.append(result)
@@ -1474,6 +1493,9 @@ class App:
                     result.update({kind: f"/media/video/{t['id']}/{i}/{kind}?version={edition}" for kind in ('video','cover','package')})
                     result['currentVersion'] = edition
                     result['source'] = 'task'
+                    verify_info = read(job / 'verification.json', {})
+                    if isinstance(verify_info, dict) and verify_info.get('duration') is not None:
+                        result['duration'] = verify_info['duration']
                     if edition == 'original':
                         from pipeline import review_notices
                         result['reviewNotices'] = review_notices(job, read)
@@ -1503,6 +1525,21 @@ class App:
         out['status'] = norm_status
         out['workspaceMissing'] = not Path(t['job']).is_dir() and not t.get('intermediatesCleaned') and not archived_by_index
         out['intermediatesCleaned'] = bool(t.get('intermediatesCleaned') or (norm_status == 'completed' and len(archived_by_index) >= t['count']))
+        timing_rows = ([out['planning']] if out.get('planning') else []) + list(out.get('queueItems') or [])
+        started_vals = [float(r['started']) for r in timing_rows if r.get('started') is not None]
+        if started_vals:
+            out['batchStartedAt'] = min(started_vals)
+        elif t.get('submitted') is not None:
+            out['batchStartedAt'] = float(t['submitted'])
+        elif norm_status != 'draft' and t.get('created') is not None:
+            out['batchStartedAt'] = float(t['created'])
+        if norm_status in ('completed', 'partial', 'cancelled', 'timed_out'):
+            finished_vals = [float(r['finished']) for r in timing_rows if r.get('finished') is not None]
+            finished_vals += [float(r['finalizedAt']) for r in results if r.get('finalizedAt') is not None]
+            if finished_vals:
+                out['batchFinishedAt'] = max(finished_vals)
+            elif t.get('updated') is not None:
+                out['batchFinishedAt'] = float(t['updated'])
         return out
 
     def avatar_recovery_items(self, job: Path) -> list[dict]:

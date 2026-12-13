@@ -36,11 +36,6 @@ taskCurrent = function (t) {
 const taskBeforeAcceptance = renderTask;
 renderTask = function () {
   taskBeforeAcceptance();
-  const t = state.tasks.find(x => x.id === selectedTask);
-  if (t && ['completed', 'partial'].includes(t.status)) {
-    const stagesEl = $('#task-stages');
-    if (stagesEl) stagesEl.hidden = true;
-  }
 };
 
 // Shared catalog management and honest production feedback.
@@ -292,6 +287,109 @@ function productionDiagnosticHtml(current) {
   const d = managementState.diagnostics?.[current?.id] || {}, pending = ['awaiting_coordinator', 'awaiting_agent'].includes(d.recoveryState) || current?.recoveryRequested;
   return `<details class="production-diagnostics" ${diagnosticOpen ? 'open' : ''}><summary>状态诊断与进度说明</summary><dl><div><dt>Agent 最近回传</dt><dd data-age-at="${d.reportedAt || ''}">${timeSince(d.reportedAt)}</dd></div><div><dt>本地工程最近更新</dt><dd data-age-at="${d.lastArtifactAt || current?.activityUpdated || ''}">${timeSince(d.lastArtifactAt || current?.activityUpdated)}</dd></div><div><dt>进度依据</dt><dd>${E(current?.source || 'Agent 阶段回传')}</dd></div><div><dt>执行状态</dt><dd>${current && !current.settled ? '当前执行锁仍被持有，尚未收到制作结束确认' : '当前没有未回收的执行者'}</dd></div></dl>${pending ? `<p class="production-recovery-note">${E(d.recoveryMessage || '上次核查请求仍待 Agent 处理，不代表当前制作已暂停。')}</p>` : d.recoveryResult ? '<p class="subtle">' + E(d.recoveryResult) + '</p>' : ''}<p class="production-help">进度按已确认阶段估算，不代表剩余时间。页面可连接、Agent 已回传和本地产物有更新是不同信号；仅凭旧心跳不能判定断连。</p>${current && !current.settled ? `<details class="production-advanced"><summary>异常执行处理</summary><p>请求主 Agent 核查执行者。主对话等待子任务期间，核查可能暂未领取；不会自行终止、重做或释放当前执行锁。</p><button class="secondary" data-action="queue-recover" data-id="${current.id}" ${pending ? 'disabled' : ''}>${pending ? '核查请求待处理' : '请求 Agent 核查执行者'}</button></details>` : ''}</details>`;
 }
+function computeBatchDashboard(t) {
+  const rows = t.queueItems || [];
+  const total = rows.length || Number(t.count) || 0;
+  const completedRows = rows.filter(x => x.status === 'completed');
+  const completed = rows.length ? completedRows.length : Number(t.completedCount || 0);
+  const runningRows = rows.filter(x => ['assigned', 'running', 'stopping'].includes(x.status) || (!x.settled && !['completed', 'cancelled'].includes(x.status)));
+  const queuedCount = rows.filter(x => x.status === 'queued').length;
+  const failedCount = rows.filter(x => ['failed', 'interrupted', 'needs_input', 'timed_out', 'billing_hold'].includes(x.status)).length;
+  const cancelledCount = rows.filter(x => x.status === 'cancelled' && x.settled).length;
+  const pending = Math.max(0, total - completed - cancelledCount);
+  const isTerminal = ['completed', 'partial', 'cancelled', 'timed_out'].includes(t.status) || (rows.length > 0 && pending === 0);
+  const isActive = ['running', 'stopping'].includes(t.status) || runningRows.length > 0 || (t.planning && ['assigned', 'running', 'stopping'].includes(t.planning.status));
+  const isPaused = !isActive && !isTerminal && failedCount > 0;
+  const nowSec = Date.now() / 1000;
+
+  // Batch start & elapsed time (wall-clock from start)
+  const startedAt = Number(t.batchStartedAt || 0) || null;
+  const finishedAt = Number(t.batchFinishedAt || 0) || null;
+  let batchElapsed = 0;
+  let batchLiveStart = 0;
+  if (startedAt) {
+    if (isTerminal && finishedAt && finishedAt >= startedAt) {
+      batchElapsed = finishedAt - startedAt;
+    } else if (isActive) {
+      batchElapsed = Math.max(0, nowSec - startedAt);
+      batchLiveStart = startedAt;
+    } else if (t.updated && Number(t.updated) >= startedAt) {
+      batchElapsed = Number(t.updated) - startedAt;
+    }
+  }
+
+  // Average build duration across completed videos
+  const completedDurs = completedRows
+    .map(x => batchItemTiming(x, (t.results || []).find(item => item.index === x.index)).currentElapsed)
+    .filter(sec => Number.isFinite(sec) && sec > 0);
+  let avgPerVideo = completedDurs.length
+    ? completedDurs.reduce((a, b) => a + b, 0) / completedDurs.length
+    : 0;
+  if (avgPerVideo <= 0 && completed > 0 && batchElapsed > 0) {
+    avgPerVideo = batchElapsed / completed;
+  }
+
+  // Remaining ETA estimation
+  let etaText = '—';
+  let etaSub = '';
+  let etaLiveBase = 0;
+  let etaLiveAt = 0;
+  if (isTerminal || pending === 0) {
+    etaText = completed === total && total > 0 ? '已完成' : '已结束';
+    etaSub = avgPerVideo > 0 ? `均条 ${formatElapsedDuration(avgPerVideo)}` : (total > 0 ? '全部处理完毕' : '');
+  } else if (isPaused) {
+    etaText = '已暂停';
+    etaSub = `${failedCount} 条需处理`;
+  } else if (!startedAt && !isActive) {
+    etaText = '待开始';
+    etaSub = '排队中';
+  } else if (avgPerVideo > 0 && isActive) {
+    const runningRem = runningRows.reduce((sum, x) => {
+      const tm = batchItemTiming(x, (t.results || []).find(item => item.index === x.index));
+      return sum + Math.max(15, avgPerVideo - tm.currentElapsed);
+    }, 0);
+    const waitingCount = Math.max(0, pending - runningRows.length);
+    const effParallel = Math.max(1, runningRows.length || 1);
+    const totalWorkLeft = runningRem + waitingCount * avgPerVideo;
+    const etaSec = Math.max(15, Math.round(totalWorkLeft / effParallel));
+    etaText = '约 ' + formatElapsedDuration(etaSec);
+    etaSub = `均条 ${formatElapsedDuration(avgPerVideo)}`;
+    etaLiveBase = etaSec;
+    etaLiveAt = nowSec;
+  } else {
+    etaText = '估算中';
+    etaSub = '首条完成后计算';
+  }
+
+  const uniquePeople = new Set(rows.map(x => x.personName).filter(Boolean));
+  const totalSub = uniquePeople.size > 1
+    ? `${uniquePeople.size} 位数字人`
+    : (t.personName || (total ? '单人出镜' : ''));
+  const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const completedSub = total > 0 ? `完成率 ${completionRate}%` : '';
+  const pendingParts = [];
+  if (runningRows.length) pendingParts.push(`${runningRows.length} 制作中`);
+  if (queuedCount) pendingParts.push(`${queuedCount} 排队`);
+  if (failedCount) pendingParts.push(`${failedCount} 异常`);
+  if (cancelledCount) pendingParts.push(`${cancelledCount} 已取消`);
+  const pendingSub = pendingParts.length ? pendingParts.join(' · ') : (pending === 0 ? '无剩余任务' : '等待执行');
+
+  const elapsedText = startedAt
+    ? formatElapsedDuration(batchElapsed)
+    : (t.status === 'draft' ? '未开始' : '等待开始');
+  const startFmt = startedAt ? formatBatchTimestamp(startedAt) : null;
+  const elapsedSub = isTerminal && startFmt
+    ? `始于 ${startFmt.text}`
+    : (startFmt ? `始于 ${startFmt.text}` : '尚未开始');
+
+  return {
+    total, completed, pending, runningCount: runningRows.length, queuedCount, failedCount, cancelledCount,
+    isTerminal, isActive, isPaused,
+    totalSub, completedSub, pendingSub,
+    elapsedText, elapsedSub, batchLiveStart,
+    etaText, etaSub, etaLiveBase, etaLiveAt,
+  };
+}
 function renderLiveProgress() {
   if (route !== 'task') {
     liveSignature = '';
@@ -302,39 +400,128 @@ function renderLiveProgress() {
   if (!t) return;
   const rows = t.queueItems || [], planning = t.planning, current = (planning?.id === t.activeItemId ? planning : null) || rows.find(x => x.id === t.activeItemId) || rows.find(x => !x.settled || ['assigned', 'running', 'stopping'].includes(x.status)) || rows.find(x => x.position === 1) || rows.find(x => x.status === 'queued') || rows.find(x => x.position) || rows.find(x => !['completed', 'cancelled'].includes(x.status));
   const running = t.status === 'running' || ['assigned', 'running', 'stopping'].includes(current?.status), queued = t.status === 'queued' || current?.status === 'queued', percent = Math.max(0, Math.min(100, Number(t.progress) || 0)), d = managementState.diagnostics?.[current?.id];
-  const key = JSON.stringify([t.id, t.status, percent, t.message, rows, planning, t.results, d, diagnosticOpen, state.config.agent, state.queue?.headId]);
+  const key = JSON.stringify([t.id, t.status, percent, t.phase, t.message, t.batchStartedAt, t.batchFinishedAt, rows, planning, t.results, d, diagnosticOpen, state.config.agent, state.queue?.headId]);
   let panel = main.querySelector('#live-production');
   if (panel && liveSignature === key) return;
   liveSignature = key;
   main.dataset.productionUnified = 'true';
-  const stageArea = $('#task-stages'), batch = main.querySelector('.batch-items');
+  const stageArea = $('#task-stages');
+  const controlsEl = $('#task-controls');
+  const existingBatch = main.querySelector('.batch-items');
   stageArea?.remove();
-  batch?.remove();
+  controlsEl?.remove();
+  existingBatch?.remove();
   if (!panel) {
     panel = document.createElement('section');
     panel.id = 'live-production';
     panel.className = 'production-live panel';
     panel.setAttribute('aria-label', '本批制作');
-    main.querySelector('.detail-top')?.after(panel);
+    const anchor = main.querySelector('.task-institution-context') || main.querySelector('.detail-top');
+    anchor?.after(panel);
     liveVisibilityObserver.disconnect();
     liveVisibilityObserver.observe(panel);
   }
-  const message = current ? queueDisplayMessage(current) : t.message;
-  const lastUpdate = Math.max(current?.activityUpdated || current?.updated || 0, t.updated || 0, planning?.updated || 0);
-  panel.innerHTML = `<div class="production-live-heading"><div><h2>本批制作</h2><p class="production-batch-summary">本批 ${t.count} 条视频${current ? (current.kind === 'planning' ? ' · 整批准备' : ' · 当前 ' + E(current.personName || '视频') + ' · 本批第 ' + (current.index + 1) + ' 条') : ''}</p></div><div class="production-live-tools"><div class="production-percent"><strong>${percent}<small>%</small></strong><span>阶段进度</span></div><button class="text-button" data-action="inspect-progress">刷新状态</button></div></div><div class="production-progress" role="progressbar" aria-label="已确认的阶段进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="transform:scaleX(${percent / 100})"></span></div><div class="production-state">${running ? '<svg class="live-spinner" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 1-9 9"/></svg>' : icon(queued ? 'clapper' : 'check')}<p class="production-message" role="status">${E(message)}</p></div><div class="production-freshness"><span class="live-age" data-updated="${lastUpdate}"></span><span class="live-sync"></span></div>${connectionHelp(current)}<div class="production-stage-slot"></div><div class="production-video-slot"></div>${productionDiagnosticHtml(current)}`;
+  const dash = computeBatchDashboard(t);
+  let statusLine = '';
+  if (dash.isTerminal && dash.completed === dash.total && dash.total > 0) {
+    statusLine = `全部 ${dash.total} 条视频已完成，成品已自动入库`;
+  } else if (dash.runningCount > 1) {
+    statusLine = `${dash.runningCount} 条视频并行制作中 · 已完成 ${dash.completed}/${dash.total} 条`;
+  } else if (current && current.kind === 'planning' && running) {
+    statusLine = '正在整理本批素材与策划分镜';
+  } else if (current && running) {
+    statusLine = `正在制作第 ${current.index + 1} 条（${current.personName || '数字人'}）· ${queueDisplayMessage(current)}`;
+  } else if (dash.failedCount > 0) {
+    statusLine = `${dash.failedCount} 条制作异常，可在下方列表重试`;
+  } else if (queued) {
+    statusLine = '已加入队列，等待按顺序开始制作';
+  } else {
+    statusLine = current ? queueDisplayMessage(current) : (t.message || '');
+  }
+  const showDiagnostics = Boolean(
+    diagnosticOpen
+    || current?.recoveryRequested
+    || (current && !current.settled && !running)
+  );
+  const elapsedAttr = dash.batchLiveStart > 0 ? ` data-batch-elapsed-start="${dash.batchLiveStart.toFixed(2)}"` : '';
+  const etaAttr = dash.etaLiveBase > 0 ? ` data-batch-eta-base="${dash.etaLiveBase}" data-batch-eta-at="${dash.etaLiveAt.toFixed(2)}"` : '';
+  const kpiHtml = `<div class="task-kpi-grid" role="region" aria-label="本批制作大盘">
+    <div class="task-kpi-card">
+      <span class="task-kpi-label">视频总数</span>
+      <div class="task-kpi-value"><strong>${dash.total}</strong><small>条</small></div>
+      <span class="task-kpi-sub">${E(dash.totalSub)}</span>
+    </div>
+    <div class="task-kpi-card is-done">
+      <span class="task-kpi-label">已完成</span>
+      <div class="task-kpi-value"><strong>${dash.completed}</strong><small>条</small></div>
+      <span class="task-kpi-sub">${E(dash.completedSub)}</span>
+    </div>
+    <div class="task-kpi-card${dash.failedCount > 0 ? ' is-warn' : dash.runningCount > 0 ? ' is-active' : ''}">
+      <span class="task-kpi-label">待完成</span>
+      <div class="task-kpi-value"><strong>${dash.pending}</strong><small>条</small></div>
+      <span class="task-kpi-sub">${E(dash.pendingSub)}</span>
+    </div>
+    <div class="task-kpi-card">
+      <span class="task-kpi-label">${dash.isTerminal ? '总耗时' : '已执行时长'}</span>
+      <div class="task-kpi-value"><strong class="is-time"${elapsedAttr}>${E(dash.elapsedText)}</strong></div>
+      <span class="task-kpi-sub">${E(dash.elapsedSub)}</span>
+    </div>
+    <div class="task-kpi-card">
+      <span class="task-kpi-label">预计剩余</span>
+      <div class="task-kpi-value"><strong class="is-time"${etaAttr}>${E(dash.etaText)}</strong></div>
+      <span class="task-kpi-sub">${E(dash.etaSub)}</span>
+    </div>
+  </div>`;
+
+  panel.innerHTML = `<div class="production-live-heading">
+      <div>
+        <h2>本批制作</h2>
+        <div class="production-state">${running ? '<svg class="live-spinner" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 1-9 9"/></svg>' : icon(dash.failedCount > 0 ? 'alert' : queued ? 'clapper' : 'check')}<p class="production-message" role="status">${E(statusLine)}</p></div>
+      </div>
+      <div class="production-live-tools">
+        <div class="production-percent"><strong>${percent}<small>%</small></strong><span>总进度</span></div>
+        <button class="text-button" data-action="inspect-progress">刷新状态</button>
+      </div>
+    </div>
+    <div class="production-progress" role="progressbar" aria-label="本批制作进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="transform:scaleX(${percent / 100})"></span></div>
+    ${kpiHtml}
+    <div class="production-controls-slot"></div>
+    ${connectionHelp(current)}
+    <div class="production-stage-slot"></div>
+    <div class="production-video-slot"></div>
+    ${showDiagnostics ? productionDiagnosticHtml(current) : ''}`;
+
+  const controlsSlot = panel.querySelector('.production-controls-slot');
+  if (controlsEl) {
+    controlsEl.innerHTML = taskControls(t);
+    if (controlsEl.innerHTML.trim()) {
+      controlsSlot.append(controlsEl);
+    }
+  }
   if (stageArea) {
+    stageArea.hidden = false;
     panel.querySelector('.production-stage-slot').append(stageArea);
     stageArea.dataset.livePhase = t.phase + ':' + t.status;
     stageArea.innerHTML = stages(t.phase, running || queued);
   }
-  if (batch) {
-    panel.querySelector('.production-video-slot').append(batch);
-    batch.classList.remove('panel');
+  if (t.queueItems?.length) {
+    const scratch = document.createElement('div');
+    scratch.innerHTML = batchItems(t);
+    const freshBatch = scratch.firstElementChild;
+    if (freshBatch) {
+      freshBatch.classList.remove('panel');
+      panel.querySelector('.production-video-slot').append(freshBatch);
+    }
+  } else if (existingBatch) {
+    panel.querySelector('.production-video-slot').append(existingBatch);
+    existingBatch.classList.remove('panel');
   }
   const details = panel.querySelector('.production-diagnostics');
-  details.addEventListener('toggle', () => {
-    diagnosticOpen = details.open;
-  });
+  if (details) {
+    details.addEventListener('toggle', () => {
+      diagnosticOpen = details.open;
+    });
+  }
   updateLiveClock();
 }
 document.addEventListener('click', async e => {
@@ -344,8 +531,9 @@ document.addEventListener('click', async e => {
     try {
       await refresh(false);
       if (route === 'task') {
-        diagnosticOpen = true;
+        liveSignature = '';
         renderLiveProgress();
+        notify('状态已刷新');
       } else if (route === 'tasks') {
         diagnosticOpen = true;
         renderTasks();
@@ -357,13 +545,35 @@ document.addEventListener('click', async e => {
   });
 });
 function updateLiveClock() {
+  const nowSec = Date.now() / 1000;
   main.querySelectorAll('[data-age-at]').forEach(el => {
     const value = timeSince(Number(el.dataset.ageAt));
     if (el.textContent !== value) el.textContent = value;
   });
+  main.querySelectorAll('[data-batch-elapsed-start]').forEach(el => {
+    const start = Number(el.dataset.batchElapsedStart);
+    if (!Number.isFinite(start) || start <= 0) return;
+    const value = formatElapsedDuration(Math.max(0, nowSec - start));
+    if (el.textContent !== value) el.textContent = value;
+  });
+  main.querySelectorAll('[data-batch-eta-base]').forEach(el => {
+    const base = Number(el.dataset.batchEtaBase);
+    const at = Number(el.dataset.batchEtaAt);
+    if (!Number.isFinite(base) || !Number.isFinite(at)) return;
+    const rem = Math.max(15, Math.round(base - Math.max(0, nowSec - at)));
+    const value = '约 ' + formatElapsedDuration(rem);
+    if (el.textContent !== value) el.textContent = value;
+  });
+  main.querySelectorAll('[data-live-elapsed-since]').forEach(el => {
+    const base = Number(el.dataset.liveElapsedBase) || 0;
+    const since = Number(el.dataset.liveElapsedSince);
+    if (!Number.isFinite(since) || since <= 0) return;
+    const value = formatElapsedDuration(base + Math.max(0, nowSec - since));
+    if (el.textContent !== value) el.textContent = value;
+  });
   const age = main.querySelector('.live-age'), sync = main.querySelector('.live-sync');
   if (age) {
-    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(age.dataset.updated)));
+    const seconds = Math.max(0, Math.floor(nowSec - Number(age.dataset.updated)));
     const value = '状态更新于 ' + (seconds < 60 ? seconds + ' 秒前' : Math.floor(seconds / 60) + ' 分钟前') + (seconds > 180 && main.querySelector('.live-spinner') ? ' · 等待新的阶段回传' : '');
     if (age.textContent !== value) age.textContent = value;
   }
