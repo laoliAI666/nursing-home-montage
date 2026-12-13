@@ -527,6 +527,12 @@ class MaterialPreparation:
                     self._save(ident, data)
                     stored, details = self._extract_local_asset(ident, asset)
                     probed[asset["id"]] = (stored, details)
+                    if asset["kind"] == "video":
+                        try:
+                            from native_render import ensure_mezzanine
+                            ensure_mezzanine(stored, project_dir=self.app.project, asset_sha=asset.get("sha256"))
+                        except Exception:
+                            pass
 
                 state_lock = threading.Lock()
 

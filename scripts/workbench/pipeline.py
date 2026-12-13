@@ -73,7 +73,110 @@ STEP_STALL_TIMEOUTS = {
 HEAVY_LOCAL_STEPS = frozenset({
     'voice', 'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
 })
+WORKER_HEAVY_ACTIONS = frozenset({'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify'})
+WORKER_LIGHT_ACTIONS = frozenset({
+    'validate-plan', 'setup', 'preflight', 'build', 'cover', 'cover-generate',
+    'carve', 'package', 'review-content', 'review-provider', 'review-contrast', 'review',
+})
 AVATAR_WAIT_SECONDS = 180
+
+
+class _ResidentWorker:
+    """One persistent engine_worker.py process bound to a specific frozen engine."""
+
+    def __init__(self, cmd, cwd, env):
+        self.cmd = list(cmd)
+        self.cwd = str(cwd)
+        self.proc = subprocess.Popen(
+            self.cmd,
+            cwd=self.cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding='utf-8',
+            bufsize=1,
+            start_new_session=sys.platform != 'win32',
+        )
+        self.pid = self.proc.pid
+        ready_line = self.proc.stdout.readline() if self.proc.stdout else ''
+        if not ready_line:
+            stop_process(self.proc, grace_seconds=2)
+            raise RuntimeError('engine_worker failed to emit ready handshake')
+        data = json.loads(ready_line)
+        if not data.get('ready'):
+            stop_process(self.proc, grace_seconds=2)
+            raise RuntimeError('engine_worker unexpected handshake')
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.write('{"cmd":"quit"}\n')
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=3)
+            except Exception:
+                pass
+        if self.proc.poll() is None:
+            stop_process(self.proc, grace_seconds=3)
+        for fh in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+
+class _EngineWorkerPool:
+    """Thread-safe pool of resident engine_worker.py processes keyed by (engine_dir, role)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._idle = {}
+        self._active = set()
+
+    def borrow(self, engine_dir, role, cmd, cwd, env):
+        key = (str(Path(engine_dir).resolve()), str(role))
+        with self._lock:
+            bucket = self._idle.get(key) or []
+            while bucket:
+                w = bucket.pop()
+                if w.alive():
+                    self._active.add(w)
+                    return w
+        w = _ResidentWorker(cmd, cwd, env)
+        with self._lock:
+            self._active.add(w)
+        return w
+
+    def release(self, engine_dir, role, worker, *, healthy=True):
+        key = (str(Path(engine_dir).resolve()), str(role))
+        with self._lock:
+            self._active.discard(worker)
+            if healthy and worker.alive():
+                max_idle = 1 if role == 'heavy' else 3
+                bucket = self._idle.setdefault(key, [])
+                if len(bucket) < max_idle:
+                    bucket.append(worker)
+                    return
+        worker.close()
+
+    def shutdown_all(self):
+        with self._lock:
+            workers = list(self._active)
+            for bucket in self._idle.values():
+                workers.extend(bucket)
+            self._active.clear()
+            self._idle.clear()
+        for w in workers:
+            try:
+                w.close()
+            except Exception:
+                pass
 
 
 def _rotate_log(path, keep=3):
@@ -160,6 +263,12 @@ class Pipeline:
     def __init__(self, app, read, write, invoke=None):
         self.app, self.read, self.write = app, read, write
         self.invoke_override = invoke
+        self._workers = _EngineWorkerPool()
+        import atexit
+        atexit.register(self._workers.shutdown_all)
+
+    def shutdown_workers(self):
+        self._workers.shutdown_all()
 
     def row(self, ident, lease):
         self.app.queue.expire_head()
@@ -237,17 +346,145 @@ class Pipeline:
         except OSError:
             return False
 
+    def _worker_command(self, entry):
+        worker_script = Path(entry).with_name('engine_worker.py')
+        if not worker_script.is_file():
+            return None
+        if getattr(self.app, 'service_mode', 'standalone') == 'host':
+            return [sys.executable, str(Path(__file__).with_name('runtime_compat.py')), str(worker_script)]
+        from runtime_env import ensure_shared_venv
+        py_exe = ensure_shared_venv(
+            Path(entry),
+            project_root=self.app.project,
+            uv_cache_dir=self.app.data / 'uv-cache',
+        )
+        if py_exe is not None and py_exe.is_file():
+            return [str(py_exe), str(worker_script)]
+        return None
+
+    def _run_via_resident_worker(self, row, lease, action, entry, cli_tail, env, stdout, stderr, receipt, job):
+        role = 'heavy' if action in WORKER_HEAVY_ACTIONS else 'light'
+        worker_cmd = self._worker_command(entry)
+        if not worker_cmd:
+            return None
+        try:
+            worker = self._workers.borrow(Path(entry).parents[1], role, worker_cmd, self.app.project, env)
+        except Exception:
+            return None
+        engine_dir = Path(entry).parents[1]
+        env_patch = {
+            k: env.get(k)
+            for k in (
+                'MONTAGE_PROJECT_ROOT', 'MONTAGE_WORKBENCH_MODE', 'UV_CACHE_DIR',
+                'MONTAGE_QUEUE_ITEM', 'MONTAGE_QUEUE_LEASE',
+                'MONTAGE_TARGET_DURATION_SECONDS', 'MONTAGE_ALLOW_DURATION_OVERRUN',
+                'MONTAGE_WORKBENCH_DELIVERY', 'MONTAGE_RENDER_ENGINE',
+                'MONTAGE_VLM_REVIEW_MODE', 'MONTAGE_ASR_BACKEND',
+            )
+            if k in env
+        }
+        payload = {
+            'args': [str(x) for x in cli_tail],
+            'env': env_patch,
+            'cwd': str(self.app.project),
+            'stdoutPath': str(stdout),
+            'stderrPath': str(stderr),
+        }
+        self.write(receipt, {
+            'pid': worker.pid, 'state': 'running', 'action': action, 'residentWorker': role,
+            'leaseHash': hashlib.sha256(lease.encode()).hexdigest(), 'started': time.time(),
+        })
+        done_ev = threading.Event()
+        holder = {}
+
+        def _reader():
+            try:
+                worker.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+                worker.proc.stdin.flush()
+                line = worker.proc.stdout.readline()
+                if not line:
+                    holder['broken'] = True
+                else:
+                    holder['resp'] = json.loads(line)
+            except Exception as exc:
+                holder['broken'] = True
+                holder['exc'] = exc
+            finally:
+                done_ev.set()
+
+        t_read = threading.Thread(target=_reader, name=f'worker-rpc-{action}', daemon=True)
+        t_read.start()
+
+        last_report = time.monotonic()
+        step_timeout = STEP_TIMEOUTS.get(action, 600)
+        stall_timeout = STEP_STALL_TIMEOUTS.get(action)
+        deadline = last_report + step_timeout
+        last_progress = last_report
+        last_sig = _activity_signature(job, action, stdout, stderr) if stall_timeout else None
+
+        while not done_ev.wait(timeout=0.5):
+            self.app.queue.expire_head()
+            current = self.app.queue.item(row['id'])
+            now_mono = time.monotonic()
+            if stall_timeout:
+                sig = _activity_signature(job, action, stdout, stderr)
+                if sig != last_sig:
+                    last_sig = sig
+                    last_progress = now_mono
+            timed_out = deadline is not None and now_mono >= deadline
+            stalled = bool(stall_timeout and (now_mono - last_progress) >= stall_timeout)
+            exiting = bool(getattr(self.app, 'exiting', False))
+            if current.get('lease') != lease or current['status'] != 'running' or timed_out or stalled or exiting:
+                self._workers.release(engine_dir, role, worker, healthy=False)
+                self.write(receipt, {
+                    'pid': worker.pid, 'state': 'exited', 'action': action, 'residentWorker': role,
+                    'cancelled': True, 'timedOut': bool(timed_out or stalled), 'stalled': bool(stalled), 'ended': time.time(),
+                })
+                if (timed_out or stalled) and current['status'] == 'running':
+                    if stalled:
+                        raise StepTimeout(f'{action} 阶段连续 {stall_timeout} 秒无新进展，已终止进程（已有分块缓存将自动续传）。')
+                    raise StepTimeout(f'{action} 阶段超过 {step_timeout} 秒未返回，已终止进程。')
+                raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
+            if now_mono - last_report >= 60:
+                try:
+                    self.app.queue.report(row['id'], lease, PHASE.get(action, 0), 'running', '仍在执行本地步骤：' + action)
+                except ValueError:
+                    self._workers.release(engine_dir, role, worker, healthy=False)
+                    self.write(receipt, {'pid': worker.pid, 'state': 'exited', 'action': action, 'cancelled': True, 'ended': time.time()})
+                    raise
+                last_report = now_mono
+
+        t_read.join(timeout=2)
+        if holder.get('broken') or 'resp' not in holder:
+            self._workers.release(engine_dir, role, worker, healthy=False)
+            self.write(receipt, {'pid': worker.pid, 'state': 'exited', 'action': action, 'returnCode': 1, 'ended': time.time()})
+            return None
+
+        resp = holder['resp']
+        rc = int(resp.get('returncode', 0))
+        self._workers.release(engine_dir, role, worker, healthy=worker.alive())
+        self.write(receipt, {'pid': worker.pid, 'state': 'exited', 'action': action, 'residentWorker': role, 'returnCode': rc, 'ended': time.time()})
+        result = resp.get('result')
+        if not isinstance(result, dict):
+            try:
+                result = json.loads(stdout.read_text(encoding='utf-8'))
+            except ValueError:
+                result = {'error': self.app.redact(stderr.read_text()[-1500:] or stdout.read_text()[-1500:])}
+        return rc, result
+
     def invoke(self, row, lease, action, extra=None, job=None, cli_args=None, *, lock_suffix=None):
         if self.invoke_override: return self.invoke_override(row, lease, action, extra or [], job)
         job = Path(job or row['job'])
         if action == 'repair-audio-peak':
             entry = None
+            cli_tail = None
             args = [sys.executable, str(Path(__file__).with_name('audio_peak.py')), str(job)]
         else:
             entry = self.engine(job)
-            args = self.command(entry, *(cli_args or [action, job, *(extra or [])]))
-        if action == 'setup': args.append('--install')
-        if action == 'avatars': args += ['--wait-seconds', str(self._avatar_wait_seconds(entry))]
+            cli_tail = list(cli_args or [action, job, *(extra or [])])
+            if action == 'setup': cli_tail.append('--install')
+            if action == 'avatars': cli_tail += ['--wait-seconds', str(self._avatar_wait_seconds(entry))]
+            args = self.command(entry, *cli_tail)
         env = {**os.environ, 'MONTAGE_PROJECT_ROOT':str(self.app.project),
                'MONTAGE_WORKBENCH_MODE':getattr(self.app, 'deploy_mode', 'local'),
                'UV_CACHE_DIR':str(self.app.data / 'uv-cache'),
@@ -282,6 +519,16 @@ class Pipeline:
             with hold_lock(lock_path, nonblocking=True) as acquired:
                 if not acquired:
                     raise ValueError('上次本地执行进程尚未确认退出，不能重复启动阶段')
+                use_worker = (
+                    entry is not None
+                    and cli_tail is not None
+                    and os.environ.get('MONTAGE_DISABLE_ENGINE_WORKER') != '1'
+                    and action in (WORKER_HEAVY_ACTIONS | WORKER_LIGHT_ACTIONS)
+                )
+                if use_worker:
+                    w_res = self._run_via_resident_worker(row, lease, action, entry, cli_tail, env, stdout, stderr, receipt, job)
+                    if w_res is not None:
+                        return w_res
                 with stdout.open('w') as out, stderr.open('w') as err:
                     process = subprocess.Popen(args, cwd=self.app.project, env=env, stdout=out, stderr=err,start_new_session=sys.platform!='win32')
                     self.write(receipt,{'pid':process.pid,'state':'running','action':action,'leaseHash':hashlib.sha256(lease.encode()).hexdigest(),'started':time.time()})

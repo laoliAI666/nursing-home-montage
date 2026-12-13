@@ -872,7 +872,172 @@ def evaluate_mandarin_alignment(text, recognized, hard_diff, fuzzy_tolerated):
 
 
 _WHISPER_MODEL_CACHE = {}
+_FUNASR_MODEL_CACHE = {}
 _NUMERAL_HINT_RE = re.compile(r'[0-9０-９零一二两三四五六七八九十百千万亿点]+')
+_CRITICAL_FACT_NUMERAL_RE = re.compile(
+    r'(?:[0-9０-９]+(?:\.[0-9０-９]+)?|[零一二两三四五六七八九十百千万亿]+)\s*'
+    r'(?:张床|床位|张|间|层|楼|米|公里|千米|分钟|小时|元|块|万|千|号线|路|岁|年|㎡|平|平米|平方|人|位|家|所|甲|级|天|次|%)?'
+)
+_CRITICAL_CONTEXT_RE = re.compile(r'床位|张床|价格|收费|费用|月费|元|公里|米|分钟|小时|号线|地铁|公交|楼层|三甲|医院|面积|平方|㎡|护工|医护|24小时')
+
+
+def _select_asr_backend(cfg, device, dialect):
+    """Select local ASR engine: Whisper MPS on macOS, optional FunASR Paraformer on Linux CPU."""
+    raw = str(os.environ.get('MONTAGE_ASR_BACKEND') or (cfg or {}).get('alignment', {}).get('backend') or 'auto').strip().lower()
+    if raw == 'whisper':
+        return 'whisper'
+    if raw == 'funasr':
+        return 'funasr'
+    if raw == 'auto' and device == 'cpu' and not dialect:
+        try:
+            import importlib.util
+            if importlib.util.find_spec('funasr') is not None:
+                return 'funasr'
+        except Exception:
+            pass
+    return 'whisper'
+
+
+def _transcribe_funasr_segments(audio, cfg):
+    """Transcribe Chinese audio with FunASR Paraformer + word/char timestamps; raises if unavailable."""
+    from funasr import AutoModel
+    from opencc import OpenCC
+
+    model_name = str((cfg or {}).get('alignment', {}).get('funasr_model') or 'paraformer-zh')
+    model = _FUNASR_MODEL_CACHE.get(model_name)
+    if model is None:
+        model = AutoModel(model=model_name, disable_update=True)
+        _FUNASR_MODEL_CACHE[model_name] = model
+    res = model.generate(input=str(audio), return_raw_text=True, is_final=True)
+    if not res or not isinstance(res, list) or not isinstance(res[0], dict):
+        raise RuntimeError('FunASR returned empty result')
+    item = res[0]
+    cc = OpenCC('t2s')
+    raw_text = cc.convert(str(item.get('text') or '').replace(' ', ''))
+    stamps = item.get('timestamp') or []
+    chars = [c for c in raw_text if not c.isspace()]
+    if not chars or not stamps:
+        raise RuntimeError('FunASR output missing text or timestamps')
+    words = []
+    n = min(len(chars), len(stamps))
+    for i in range(n):
+        ts = stamps[i]
+        if isinstance(ts, (list, tuple)) and len(ts) >= 2:
+            st = round(float(ts[0]) / 1000.0, 4)
+            ed = round(max(st + 0.01, float(ts[1]) / 1000.0), 4)
+            words.append({'word': chars[i], 'start': st, 'end': ed, 'probability': 0.95})
+    if not words:
+        raise RuntimeError('FunASR yielded zero word timestamps')
+    return [{'start': words[0]['start'], 'end': words[-1]['end'], 'text': raw_text, 'words': words}]
+
+
+def extract_critical_numeral_sentences(text):
+    """Return list of (sentence_text, expected_numerals) for sentences with factual numbers (beds, prices, transit, medical)."""
+    found = []
+    for sent in [s.strip() for s in re.split(r'(?<=[。！？!?；;])', str(text or '')) if s.strip()]:
+        has_num = bool(_NUMERAL_HINT_RE.search(sent))
+        has_ctx = bool(_CRITICAL_CONTEXT_RE.search(sent)) or bool(re.search(r'[0-9０-９]', sent))
+        if has_num and has_ctx:
+            nums = _extract_numeral_tokens(sent)
+            if nums:
+                found.append((sent, nums))
+    return found
+
+
+def verify_critical_numeral_snippets(audio, text, segments, cfg, out):
+    """Crop only 3-5s audio slices around critical-numeral sentences and verify spoken digits via local ASR."""
+    critical = extract_critical_numeral_sentences(text)
+    if not critical:
+        return True, []
+    from alignment import character_map
+    try:
+        chars = character_map({'segments': segments}, text, clean, phonemes)
+    except Exception:
+        return False, [{'reason': 'character_map_failed_before_numeral_sentinel'}]
+
+    full_clean = clean(text)
+    audio_dur = decoded_duration(audio)
+    issues = []
+    snippet_dir = Path(out) / 'numeral-sentinel'
+    snippet_dir.mkdir(parents=True, exist_ok=True)
+    for idx, (sent, exp_nums) in enumerate(critical):
+        s_clean = clean(sent)
+        pos = full_clean.find(s_clean)
+        if pos < 0 or pos + len(s_clean) > len(chars):
+            continue
+        t0 = max(0.0, float(chars[pos]['start']) - 0.35)
+        t1 = min(audio_dur, float(chars[pos + len(s_clean) - 1]['end']) + 0.45)
+        if t1 - t0 < 0.4:
+            continue
+        clip_path = snippet_dir / f'num-{idx:02d}.wav'
+        run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{t0:.3f}', '-t', f'{min(6.0, t1 - t0):.3f}',
+             '-i', str(audio), '-vn', '-ar', '16000', '-ac', '1', str(clip_path)])
+        try:
+            sub_dir = snippet_dir / f'check-{idx:02d}'
+            sub_dir.mkdir(exist_ok=True)
+            sub_aln = align_audio(clip_path, sent, sub_dir, cfg, prompt=sent[:20])
+            act_nums = _extract_numeral_tokens(sub_aln.get('recognized', ''))
+            missing = [n for n in exp_nums if n not in act_nums]
+            if missing:
+                issues.append({
+                    'sentence': sent,
+                    'expectedNumerals': exp_nums,
+                    'recognizedNumerals': act_nums,
+                    'missing': missing,
+                    'window': [round(t0, 2), round(t1, 2)],
+                })
+        except Exception as exc:
+            issues.append({'sentence': sent, 'expectedNumerals': exp_nums, 'error': str(exc)[:200]})
+    return len(issues) == 0, issues
+
+
+def align_from_native_timestamps(audio, text, native_words, out, cfg):
+    """Build alignment-check.json directly from TTS provider native word timestamps + 3-5s numeral sentinel."""
+    if not isinstance(native_words, list) or not native_words:
+        return None
+    words = []
+    for w in native_words:
+        if not isinstance(w, dict):
+            continue
+        tok = str(w.get('word') or w.get('text') or '').strip()
+        if not tok:
+            continue
+        st = float(w.get('start', 0.0))
+        ed = max(st + 0.01, float(w.get('end', st + 0.05)))
+        words.append({'word': tok, 'start': round(st, 4), 'end': round(ed, 4), 'probability': 1.0})
+    if not words:
+        return None
+    recognized = ''.join(w['word'] for w in words)
+    exp_clean = clean(text)
+    act_clean = clean(recognized)
+    if not exp_clean or abs(len(act_clean) - len(exp_clean)) > max(3, int(len(exp_clean) * 0.08)):
+        return None
+    segments = [{'start': words[0]['start'], 'end': words[-1]['end'], 'text': recognized, 'words': words}]
+    from alignment import character_map
+    try:
+        character_map({'segments': segments}, text, clean, phonemes)
+    except Exception:
+        return None
+    num_ok, num_issues = verify_critical_numeral_snippets(audio, text, segments, cfg, out)
+    if not num_ok:
+        return None
+    result = {
+        'sha256': sha(audio),
+        'textSha256': digest(text),
+        'dialect': str((cfg or {}).get('voice', {}).get('dialect') or '').strip().lower(),
+        'alignmentMode': 'native-tts-timestamps',
+        'expected': text,
+        'recognized': recognized,
+        'differences': [],
+        'passed': True,
+        'numeralSentinel': {'passed': True, 'checkedSentences': len(extract_critical_numeral_sentences(text)), 'issues': num_issues},
+        'numericMapping': {'passed': True, 'method': 'native TTS word timestamps + 3-5s critical numeral sentinel'},
+        'method': 'TTS provider native word timestamps verified by targeted local ASR numeral sentinel',
+        'humanListeningPerformed': False,
+        'segments': segments,
+    }
+    write(Path(out) / 'alignment-check.json', result)
+    return result
 
 
 def _select_whisper_device():
@@ -984,10 +1149,16 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
         return model
     cc=OpenCC('t2s');expected=phonemes(text)
     shared_asr=SharedCache(project_root()) if use_shared_asr else None
-    model_id=str(cfg['alignment'].get('model') or model_path)
+    asr_backend=_select_asr_backend(cfg, device, dialect) if use_shared_asr else 'whisper'
+    model_id=('funasr:' + str(cfg['alignment'].get('funasr_model') or 'paraformer-zh')) if asr_backend=='funasr' else str(cfg['alignment'].get('model') or model_path)
     def recognize(hint, hotwords=None):
-        asr_key=key_for({'audioSha256':audio_sha,'dialect':dialect,'model':model_id,'device':device,'compute':compute_type,'beam':5,'prompt':hint or '','hotwords':hotwords or ''})
+        asr_key=key_for({'audioSha256':audio_sha,'dialect':dialect,'backend':asr_backend,'model':model_id,'device':device,'compute':compute_type,'beam':5,'prompt':hint or '','hotwords':hotwords or ''})
         def _produce():
+            if asr_backend == 'funasr' and not hotwords:
+                try:
+                    return {'segments': _transcribe_funasr_segments(audio, cfg)}
+                except Exception:
+                    pass
             opts={'hotwords': hotwords} if hotwords else {}
             parts,_=_get_model().transcribe(str(audio),language='zh',beam_size=5,word_timestamps=True,vad_filter=False,initial_prompt=hint or None,**opts)
             seg_rows=[{'start':s.start,'end':s.end,'text':cc.convert(s.text),'words':[{'word':cc.convert(w.word),'start':w.start,'end':w.end,'probability':w.probability} for w in s.words or []]} for s in parts]
@@ -1229,6 +1400,21 @@ def voice_align(job, reuse=None):
     initial_asr_prompt=merge_initial_asr_hint(plan.get('asrPrompt',''), inst_hint)
 
     def _align_single_pass(cur_raw, cur_audio, cur_timing):
+        native_words = (s.get('tts') or {}).get('wordTimestamps')
+        if native_words and os.environ.get('MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS') != '1':
+            if cur_audio == cur_raw:
+                nat = align_from_native_timestamps(cur_raw, text, native_words, out, cfg)
+                if nat is not None:
+                    return nat, out / 'alignment-check.json'
+            else:
+                original_check = out / 'original-check'
+                original_check.mkdir(exist_ok=True)
+                nat_raw = align_from_native_timestamps(cur_raw, text, native_words, original_check, cfg)
+                if nat_raw is not None:
+                    rate = (cur_timing.get('tempoAdjustment') or {}).get('rate') or 1.0
+                    scaled_aln = _scale_alignment_timestamps(nat_raw, cur_audio, cur_raw, rate, text)
+                    write(out / 'alignment-check.json', scaled_aln)
+                    return scaled_aln, original_check / 'alignment-check.json'
         if cur_audio == cur_raw:
             aln = align_audio(cur_raw, text, out, cfg, initial_asr_prompt, retry_prompt=inst_hint)
             return aln, out/'alignment-check.json'

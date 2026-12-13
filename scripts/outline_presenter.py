@@ -1,16 +1,132 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
-# dependencies = ["numpy>=1.26,<3", "opencv-python-headless>=4.10,<5", "pillow>=10,<13"]
+# dependencies = ["numpy>=1.26,<3", "opencv-python-headless>=4.10,<5", "pillow>=10,<13", "onnxruntime>=1.17,<2"]
 # ///
 """Build a temporally stabilized video overlay from the genuine person matte; no facial synthesis."""
 from pathlib import Path
-import subprocess, json, math, argparse, os
+import subprocess, json, math, argparse, os, threading
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import cv2
 from PIL import Image, ImageDraw
 
 OUT_W, OUT_H, PAD = 320, 440, 10
 FG_W, FG_H = OUT_W - 2 * PAD, OUT_H - 2 * PAD
+_U2NET_INPUT_SIZE = 320
+_U2NET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+_U2NET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+_ORT_SESSION_LOCK = threading.Lock()
+_ORT_SESSION_POOL = {}
+
+
+def find_u2net_human_seg_model():
+    """Locate cached u2net_human_seg.onnx model (reusing HyperFrames cache when present)."""
+    env_path = os.environ.get('MONTAGE_U2NET_MODEL', '').strip()
+    candidates = []
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.extend([
+        Path.home() / '.cache/hyperframes/background-removal/models/u2net_human_seg.onnx',
+        Path.home() / '.cache/montage/models/u2net_human_seg.onnx',
+    ])
+    for p in candidates:
+        if p.is_file() and p.stat().st_size > 10_000_000:
+            return p
+    return None
+
+
+def _get_u2net_sessions(model_path):
+    """Return cached list of onnxruntime InferenceSessions + provider label (warm across videos)."""
+    import onnxruntime as ort
+
+    key = str(Path(model_path).resolve())
+    with _ORT_SESSION_LOCK:
+        cached = _ORT_SESSION_POOL.get(key)
+        if cached is not None:
+            return cached
+        avail = set(ort.get_available_providers())
+        sessions = []
+        provider_label = 'CPU'
+        if 'CUDAExecutionProvider' in avail:
+            try:
+                so = ort.SessionOptions()
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                sessions = [ort.InferenceSession(key, sess_options=so, providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])]
+                provider_label = 'CUDA'
+            except Exception:
+                sessions = []
+        if not sessions and 'CoreMLExecutionProvider' in avail and os.environ.get('MONTAGE_DISABLE_COREML_MATTING') != '1':
+            try:
+                cache_dir = Path.home() / '.cache/montage/coreml-u2net'
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                prov = [('CoreMLExecutionProvider', {'ModelCacheDirectory': str(cache_dir), 'MLComputeUnits': 'ALL'}), 'CPUExecutionProvider']
+                n_sess = 2
+                for _ in range(n_sess):
+                    so = ort.SessionOptions()
+                    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    sessions.append(ort.InferenceSession(key, sess_options=so, providers=prov))
+                provider_label = 'CoreML'
+            except Exception:
+                sessions = []
+        if not sessions:
+            cpus = max(2, os.cpu_count() or 4)
+            n_sess = 4 if cpus >= 8 else (2 if cpus >= 4 else 1)
+            intra = max(1, cpus // n_sess)
+            for _ in range(n_sess):
+                so = ort.SessionOptions()
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                so.intra_op_num_threads = intra
+                so.inter_op_num_threads = 1
+                sessions.append(ort.InferenceSession(key, sess_options=so, providers=['CPUExecutionProvider']))
+            provider_label = f'CPUx{n_sess}'
+        entry = (sessions, provider_label)
+        _ORT_SESSION_POOL[key] = entry
+        return entry
+
+
+def _infer_u2net_alpha(rgb_frames, model_path):
+    """Run u2net_human_seg ONNX inference on a list/array of (H, W, 3) uint8 RGB frames.
+
+    Exact preprocessing/postprocessing parity with HyperFrames' remove-background:
+    Lanczos resize -> 320x320, normalize by per-frame max pixel, ImageNet mean/std, min-max alpha resize.
+    """
+    sessions, provider_label = _get_u2net_sessions(model_path)
+    n_frames = len(rgb_frames)
+    if n_frames == 0:
+        return np.empty((0, 1, 1), dtype=np.uint8), provider_label
+    th, tw = rgb_frames[0].shape[:2]
+    inp_names = [s.get_inputs()[0].name for s in sessions]
+    out_names = [s.get_outputs()[0].name for s in sessions]
+    n_sess = len(sessions)
+
+    def _run_one(idx):
+        rgb = rgb_frames[idx]
+        resized = cv2.resize(rgb, (_U2NET_INPUT_SIZE, _U2NET_INPUT_SIZE), interpolation=cv2.INTER_LANCZOS4)
+        max_px = float(resized.max())
+        if max_px <= 0.0:
+            max_px = 1.0
+        arr = resized.astype(np.float32) / max_px
+        arr = np.transpose(arr, (2, 0, 1))[None, ...]
+        arr = (arr - _U2NET_MEAN) / _U2NET_STD
+        slot = idx % n_sess
+        out = sessions[slot].run([out_names[slot]], {inp_names[slot]: arr})[0]
+        raw = np.squeeze(out).astype(np.float32)
+        if raw.ndim == 3:
+            raw = raw[0]
+        lo = float(raw.min())
+        hi = float(raw.max())
+        rng = (hi - lo) if (hi - lo) > 1e-8 else 1.0
+        mask_320 = np.clip(np.rint(((raw - lo) / rng) * 255.0), 0, 255).astype(np.uint8)
+        if th == _U2NET_INPUT_SIZE and tw == _U2NET_INPUT_SIZE:
+            return mask_320
+        return cv2.resize(mask_320, (tw, th), interpolation=cv2.INTER_LANCZOS4)
+
+    if n_sess > 1 and n_frames > 1:
+        with ThreadPoolExecutor(max_workers=n_sess) as pool:
+            alphas = list(pool.map(_run_one, range(n_frames)))
+    else:
+        alphas = [_run_one(i) for i in range(n_frames)]
+    return np.stack(alphas, axis=0), provider_label
 
 
 def _run(args):
@@ -594,13 +710,187 @@ def process_presenter(project_dir, asset_dir='assets/avatar-opening', min_second
     return report
 
 
+def _encode_outlined_webm(out, rgb_frames, stable_alphas, outline_masks):
+    """Compose edge-suppressed RGB + offset white dashed contour + bottom fade and encode lossless VP9 WebM."""
+    n_frames = len(stable_alphas)
+    vp9_threads = max(1, min(8, os.cpu_count() or 4))
+    encoder = subprocess.Popen(
+        ['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba',
+         '-s', f'{OUT_W}x{OUT_H}', '-r', '30', '-i', '-', '-an',
+         '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-lossless', '1',
+         '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1', '-threads', str(vp9_threads),
+         '-auto-alt-ref', '0', '-metadata:s:v:0', 'alpha_mode=1',
+         str(out / 'avatar-outlined.webm')],
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    fade = np.clip((OUT_H - 10 - np.arange(OUT_H)) / 80.0, 0.0, 1.0)
+    fade = fade * fade * (3.0 - 2.0 * fade)
+    alpha_stats = []
+    try:
+        for t in range(n_frames):
+            rgba = np.empty((FG_H, FG_W, 4), dtype=np.uint8)
+            rgba[:, :, :3] = rgb_frames[t]
+            alpha = stable_alphas[t].copy()
+            rgba[:, :, 3] = alpha
+
+            edge = alpha < 220
+            purple = edge & (rgba[:, :, 2].astype(int) > rgba[:, :, 1].astype(int) + 14) & (
+                rgba[:, :, 0].astype(int) > rgba[:, :, 1].astype(int) + 6
+            )
+            if np.any(purple):
+                luminance = (rgba[:, :, :3].astype(float) * [0.2126, 0.7152, 0.0722]).sum(axis=2)
+                for channel in range(3):
+                    rgba[:, :, channel] = np.where(
+                        purple, rgba[:, :, channel] * 0.25 + luminance * 0.75, rgba[:, :, channel]
+                    ).astype(np.uint8)
+
+            wide = cv2.dilate(np.pad(outline_masks[t], ((PAD, PAD), (PAD, PAD))), dilate_kernel)
+            contours, _ = cv2.findContours(wide, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            line = Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(line)
+            if contours:
+                points = max(contours, key=cv2.contourArea)[:, 0, :].astype(float)
+                points = np.concatenate([points, points[:1]], axis=0)
+                lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+                dist = np.r_[0, np.cumsum(lengths)]
+                for at in np.arange(0, dist[-1], 17):
+                    ends = np.arange(at, min(at + 9, dist[-1]) + 0.01, 1.2)
+                    xx = np.interp(ends, dist, points[:, 0])
+                    yy = np.interp(ends, dist, points[:, 1])
+                    xy = [(float(x), float(y)) for x, y in zip(xx, yy) if y < OUT_H - 46]
+                    if len(xy) > 1:
+                        draw.line(xy, fill=(255, 255, 255, 245), width=2)
+
+            actor = Image.new('RGBA', (OUT_W, OUT_H))
+            actor.paste(Image.fromarray(rgba), (PAD, PAD))
+            composed = Image.alpha_composite(line, actor)
+            arr = np.array(composed)
+            arr[:, :, 3] = (arr[:, :, 3] * fade[:, None]).astype(np.uint8)
+            encoder.stdin.write(arr.tobytes())
+            if t in (0, 45, 90, 150):
+                Image.fromarray(arr).save(out / f'outlined-frame-{t:03}.png')
+            alpha_stats.append(float((arr[:, :, 3] > 128).mean()))
+    finally:
+        encoder.stdin.close()
+        eerr = encoder.stderr.read().decode()
+        ec = encoder.wait()
+    assert ec == 0, eerr
+    return alpha_stats
+
+
+def process_presenter_direct(project_dir, source_video, duration, asset_dir='assets/avatar-opening', min_seconds=6.0, strict_stability=True):
+    """Fast direct Python ONNX cutout pipeline:
+      1. Sample 9 full-frame RGBs -> infer 9 alphas -> compute_smart_crop safe upper-body box;
+      2. Single FFmpeg decode+crop+scale to FG_W x FG_H (300x420) for all frames (skip ffv1 & ProRes);
+      3. Parallel Python onnxruntime u2net_human_seg inference -> temporal stabilize -> dashed outline -> VP9 WebM.
+    """
+    model_path = find_u2net_human_seg_model()
+    if model_path is None:
+        raise FileNotFoundError('u2net_human_seg.onnx model not found in local cache')
+    root = Path(project_dir).resolve()
+    out = root / asset_dir
+    out.mkdir(parents=True, exist_ok=True)
+    src = Path(source_video).resolve()
+
+    probe_json = json.loads(_run([
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,duration:format=duration',
+        '-of', 'json', src,
+    ]).stdout)
+    stream = probe_json['streams'][0]
+    iw, ih = int(stream['width']), int(stream['height'])
+    dur = float(duration or stream.get('duration') or probe_json.get('format', {}).get('duration') or max(min_seconds, 6.0))
+
+    # Step 1: Sample 9 evenly spaced frames from source video to compute smart head/shoulder crop safely.
+    n_target = 9
+    sample_fps = max(0.5, min(3.0, n_target / max(1.0, dur)))
+    sample_raw = subprocess.run(
+        ['ffmpeg', '-v', 'error', '-i', str(src), '-t', f'{dur:.6f}',
+         '-vf', f'fps={sample_fps:.4f}', '-frames:v', str(n_target),
+         '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+        check=True, capture_output=True,
+    ).stdout
+    s_bytes = iw * ih * 3
+    n_s = len(sample_raw) // s_bytes
+    rgb_samples = [
+        np.frombuffer(sample_raw[i * s_bytes:(i + 1) * s_bytes], np.uint8).reshape(ih, iw, 3).copy()
+        for i in range(n_s)
+    ]
+    alpha_sample_stack, _ = _infer_u2net_alpha(rgb_samples, model_path) if rgb_samples else (np.empty((0, ih, iw), dtype=np.uint8), 'none')
+    alpha_samples = [alpha_sample_stack[i] for i in range(len(alpha_sample_stack))]
+
+    cx, cy, cw, ch, crop_mode, detected_face = compute_smart_crop(iw, ih, rgb_samples, alpha_samples, FG_W, FG_H)
+    assert cy + ch <= ih and cx + cw <= iw
+
+    face_in_crop = None
+    if detected_face is not None:
+        sx, sy = FG_W / float(cw), FG_H / float(ch)
+        face_in_crop = (
+            int(round((detected_face['x'] - cx) * sx)),
+            int(round((detected_face['y'] - cy) * sy)),
+            max(1, int(round(detected_face['w'] * sx))),
+            max(1, int(round(detected_face['h'] * sy))),
+        )
+
+    # Step 2: Single-pass FFmpeg decode + crop + scale to FG_W x FG_H RGB (zero ffv1 / ProRes intermediates).
+    vf = f'fps=30,crop={cw}:{ch}:{cx}:{cy},scale={FG_W}:{FG_H}:flags=lanczos'
+    p1 = subprocess.run(
+        ['ffmpeg', '-v', 'error', '-i', str(src), '-t', f'{dur:.6f}',
+         '-vf', vf, '-an', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+        check=True, capture_output=True,
+    )
+    frame_bytes = FG_W * FG_H * 3
+    n_frames = len(p1.stdout) // frame_bytes
+    assert n_frames >= math.floor(min_seconds * 30), n_frames
+    rgb_stack = np.frombuffer(p1.stdout[:n_frames * frame_bytes], np.uint8).reshape(n_frames, FG_H, FG_W, 3)
+    rgb_frames = [rgb_stack[i] for i in range(n_frames)]
+
+    # Step 3: Parallel Python ONNX inference on cropped frames + exact temporal stabilization + dashed outline.
+    raw_alphas, provider_label = _infer_u2net_alpha(rgb_frames, model_path)
+    stable_alphas, repair_stats = stabilize_alpha_sequence(raw_alphas, face_in_crop=face_in_crop)
+    outline_masks = build_stable_outline_masks(stable_alphas)
+    stability = evaluate_cutout_stability(raw_alphas, stable_alphas, repair_stats=repair_stats)
+    alpha_stats = _encode_outlined_webm(out, rgb_frames, stable_alphas, outline_masks)
+
+    report = {
+        'source': str(src),
+        'rgbSource': str(src),
+        'output': str(out / 'avatar-outlined.webm'),
+        'frames': n_frames,
+        'fps': 30,
+        'size': [OUT_W, OUT_H],
+        'cropSource': [cx, cy, cw, ch],
+        'cropMode': crop_mode,
+        'detectedFace': detected_face,
+        'alphaCoverageRange': [min(alpha_stats), max(alpha_stats)],
+        'stability': stability,
+        'onnxProvider': provider_label,
+        'pipeline': 'direct-python-onnx',
+        'method': (
+            'direct Python onnxruntime u2net_human_seg (9-frame smart-crop -> cropped batch matte -> '
+            'temporally stabilized alpha with global-envelope + center-spine anti-dropout repair, '
+            'edge-only purple spill suppression, stabilized offset dashed white contour and smooth bottom fade)'
+        ),
+    }
+    (out / 'outline-verification.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    if strict_stability and not stability['passed']:
+        raise RuntimeError('数字人抠像稳定性质检未通过：' + (stability['failureReason'] or '帧间闪烁异常'))
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--project', type=Path, default=Path.cwd())
     parser.add_argument('--asset-dir', default='assets/avatar-opening')
     parser.add_argument('--min-seconds', type=float, default=6)
+    parser.add_argument('--source-video', type=Path, default=None)
+    parser.add_argument('--duration', type=float, default=None)
     opts = parser.parse_args()
-    report = process_presenter(opts.project, opts.asset_dir, opts.min_seconds)
+    if opts.source_video is not None:
+        report = process_presenter_direct(opts.project, opts.source_video, opts.duration or opts.min_seconds, opts.asset_dir, opts.min_seconds)
+    else:
+        report = process_presenter(opts.project, opts.asset_dir, opts.min_seconds)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

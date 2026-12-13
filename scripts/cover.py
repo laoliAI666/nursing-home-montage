@@ -256,7 +256,14 @@ def generate(job):
     temp=job/'assets/cover/layout.json'
     import project_config as pc
     try:
-        run(['node',SKILL/'scripts/cover_renderer.mjs',render_html,out,temp,browser_package(cfg,job)],env=pc.render_env(job))
+        rendered_by_daemon = False
+        try:
+            from native_render import daemon_render_cover
+            rendered_by_daemon = daemon_render_cover(job, cfg, render_html, out, temp)
+        except Exception:
+            rendered_by_daemon = False
+        if not rendered_by_daemon:
+            run(['node',SKILL/'scripts/cover_renderer.mjs',render_html,out,temp,browser_package(cfg,job)],env=pc.render_env(job))
     finally:
         if render_html != job/'cover-editor.html':
             render_html.unlink(missing_ok=True)

@@ -1341,9 +1341,21 @@ class Production:
         elif name == 'layout':
             layout_dir = self.job / 'qc-layout'
             frames = sorted([*layout_dir.glob('frame-*.jpg'), *layout_dir.glob('frame-*.png')])
+            try:
+                from production import resolve_vlm_review_mode, select_smart_review_frames
+                cfg_settings = self.read(self.job / 'runtime.json', {}).get('settings', {})
+                if resolve_vlm_review_mode(cfg_settings) == 'smart' and len(frames) > 14:
+                    frames = [Path(p) for p in select_smart_review_frames(self.job, frames, limit=14)]
+            except Exception:
+                pass
             instructions = '查看实际封面、正文、字幕与分镜。检查文字是否裁切、遮挡、可读，画面与角标是否协调无明显错配。' + dialect_vision_note
         else:
-            frames = self.read(self.job / 'verification.json')['renderedReviewFrames']
+            vdoc = self.read(self.job / 'verification.json')
+            cov = vdoc.get('reviewCoverage') or {}
+            if cov.get('mode') == 'smart' and cov.get('smartReviewFrames'):
+                frames = list(cov['smartReviewFrames'])
+            else:
+                frames = list(vdoc['renderedReviewFrames'])
             instructions = '核查所有实际成片帧，包括封面首帧、正文次帧、切镜、角标与字幕。发现黑屏、破图、错人、错挂具体场所角标或严重裁切遮挡应记为 blocking。' + dialect_vision_note
         review_ctx = {**answer, 'voiceDialect': runtime_dialect} if (runtime_dialect and isinstance(answer, dict)) else answer
         findings = []

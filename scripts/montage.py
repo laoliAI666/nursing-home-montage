@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
-# dependencies = ["faster-whisper==1.2.1", "pypinyin==0.55.0", "opencc-python-reimplemented==0.1.7", "fonttools>=4.50,<5", "brotli>=1,<2", "numpy>=1.26,<3", "jieba==0.42.1", "pillow>=10,<14"]
+# dependencies = ["faster-whisper==1.2.1", "pypinyin==0.55.0", "opencc-python-reimplemented==0.1.7", "fonttools>=4.50,<5", "brotli>=1,<2", "numpy>=1.26,<3", "jieba==0.42.1", "pillow>=10,<14", "opencv-python-headless>=4.10,<5", "onnxruntime>=1.17,<2"]
 # ///
 """Institution materials -> one fullscreen montage -> verified publish package."""
 import argparse,json,sys
@@ -9,7 +9,7 @@ from workflow import *
 from build_job import build,compose
 import production
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='action',required=True)
     q=sub.add_parser('inventory');q.add_argument('input',type=Path);q.add_argument('--out',type=Path,required=True)
     for name in ('revise','variant'):
@@ -24,7 +24,7 @@ def main():
         if name in ('review','review-provider','review-contrast'):q.add_argument('--frames',nargs='+',required=True);q.add_argument('--note',required=True)
         if name=='review-content':q.add_argument('--note',required=True)
         if name=='review':q.add_argument('--listening-note');q.add_argument('--motion-note')
-    args=p.parse_args()
+    args=p.parse_args(argv)
     if args.action=='inventory':return inventory(args.input,args.out.resolve())
     job=args.job.resolve();action=args.action
     if action in ('revise','variant'):
@@ -37,7 +37,8 @@ def main():
         if not frozen.is_file():raise RuntimeError('任务绑定的流程版本缺失，请恢复 .montage/engines；不会改用新版继续付费生成。')
         if frozen.resolve()!=Path(__file__).resolve():
             from runtime_env import python_command
-            result=run(python_command(frozen,*sys.argv[1:],project_root=Path(runtime['project'])),check=False)
+            cli_tail = list(argv) if argv is not None else sys.argv[1:]
+            result=run(python_command(frozen,*cli_tail,project_root=Path(runtime['project'])),check=False)
             print(result.stdout,end='');print(result.stderr,end='',file=sys.stderr);sys.exit(result.returncode)
     if action=='validate-plan':validate_plan(job);return {'planValid':True}
     if action=='review-content':

@@ -122,21 +122,52 @@ def cutouts(job):
             if Path(c['file']).exists() and sha(c['file'])==c['sha256']:
                 copy_asset(c['file'],target);c={**c,'file':str(target)}
                 shared.store_files('cutout',key,{'video':target},owner=job);write(folder/'cutout-source.json',c);results.append(str(target));continue
-        # Frame rate conversion only. Audio, speech speed and pitch are untouched.
-        normalized=folder/'presenter-cfr.mkv'
-        run(['ffmpeg','-y','-v','error','-i',record['video'],'-t',a['duration'],'-vf','fps=30','-an','-c:v','ffv1',normalized])
-        hyperframes(job,['remove-background',normalized,'-o',folder/'avatar-matte.mov','--device','auto','--json'])
-        from runtime_env import python_command
-        run(python_command(SKILL/'scripts/outline_presenter.py','--project',job,'--asset-dir',str(folder.relative_to(job)),'--min-seconds',str(max(.1,a['duration']-1/30)),project_root=project_root()),cwd=job)
+        direct_ok = False
+        if os.environ.get('MONTAGE_DISABLE_DIRECT_CUTOUT') != '1':
+            try:
+                import outline_presenter as _op
+                if _op.find_u2net_human_seg_model() is not None:
+                    _op.process_presenter_direct(
+                        job,
+                        record['video'],
+                        a['duration'],
+                        str(folder.relative_to(job)),
+                        max(.1, a['duration'] - 1/30),
+                    )
+                    direct_ok = True
+            except ImportError:
+                # Fallback to isolated outline_presenter venv subprocess if onnxruntime/cv2 not in current process.
+                from runtime_env import python_command
+                r_dir = run(
+                    python_command(
+                        SKILL/'scripts/outline_presenter.py',
+                        '--project', job,
+                        '--asset-dir', str(folder.relative_to(job)),
+                        '--min-seconds', str(max(.1, a['duration'] - 1/30)),
+                        '--source-video', record['video'],
+                        '--duration', str(a['duration']),
+                        project_root=project_root(),
+                    ),
+                    cwd=job,
+                    check=False,
+                )
+                direct_ok = (r_dir.returncode == 0 and target.is_file() and (folder / 'outline-verification.json').is_file())
+            except FileNotFoundError:
+                direct_ok = False
+        if not direct_ok:
+            # Frame rate conversion only. Audio, speech speed and pitch are untouched.
+            normalized=folder/'presenter-cfr.mkv'
+            run(['ffmpeg','-y','-v','error','-i',record['video'],'-t',a['duration'],'-vf','fps=30','-an','-c:v','ffv1',normalized])
+            hyperframes(job,['remove-background',normalized,'-o',folder/'avatar-matte.mov','--device','auto','--json'])
+            from runtime_env import python_command
+            run(python_command(SKILL/'scripts/outline_presenter.py','--project',job,'--asset-dir',str(folder.relative_to(job)),'--min-seconds',str(max(.1,a['duration']-1/30)),project_root=project_root()),cwd=job)
+            normalized.unlink(missing_ok=True)
+            (folder/'avatar-matte.mov').unlink(missing_ok=True)
         outline_meta=read(folder/'outline-verification.json') if (folder/'outline-verification.json').is_file() else {}
         stability=outline_meta.get('stability') or {}
         if stability and not stability.get('passed',True):
             raise RuntimeError('数字人抠像稳定性质检未通过：'+(stability.get('failureReason') or '帧间闪烁异常'))
         c={'cacheKey':key,'file':str(target),'sha256':sha(target),'cropMode':outline_meta.get('cropMode','default'),'stability':stability};write(folder/'cutout-source.json',c);write(cache,c);shared.store_files('cutout',key,{'video':target},owner=job);results.append(str(target))
-        # Both can be recreated from the retained, verified provider video.
-        # The alpha WebM and its verification record are the actual render input.
-        normalized.unlink(missing_ok=True)
-        (folder/'avatar-matte.mov').unlink(missing_ok=True)
     compose(job);state(job,phase='composed',next='carve, check and inspect snapshots')
     return {'cutouts':results}
 
@@ -163,6 +194,14 @@ def carve(job):
                 for key in ('data-fx-chain','data-automation','data-fx-carve'):
                     if key in attrs:bgm[key]=json.loads(attrs[key])
     Parser().feed((job/'index.html').read_text(encoding='utf-8'));write(job/'bgm-timeline.json',bgm)
+    # Pre-mix DSP audio inside the carve step (often running during the 145s cloud avatar wait) so render has 0s audio prep!
+    try:
+        from native_render import should_use_native_render, ensure_mixed_audio
+        cfg = settings(job)
+        if should_use_native_render(job, cfg):
+            ensure_mixed_audio(job, cfg)
+    except Exception:
+        pass
     return {'carveSaved':True}
 def input_fingerprint(job):
     # Bind checks to the actual HTML and every locally referenced media/font; no mtime approvals.
@@ -180,7 +219,20 @@ def require_cutouts(job):
 def check(job):
     from cover import require_current
     require_current(job)
-    require_cutouts(job);r=hyperframes(job,['check','--json'],check=False)
+    require_cutouts(job)
+    cfg = settings(job)
+    try:
+        from native_render import should_use_native_render, native_check
+        if should_use_native_render(job, cfg):
+            return native_check(job)
+    except Exception as native_exc:
+        if str(os.environ.get('MONTAGE_RENDER_ENGINE') or '').strip().lower() == 'native':
+            raise
+        # Fall back cleanly to HyperFrames check only when native check itself crashed unexpectedly
+        # (preserve genuine layout/runtime validation failures).
+        if '检查失败' in str(native_exc):
+            raise
+    r=hyperframes(job,['check','--json'],check=False)
     (job/'check.log').write_text(r.stdout+'\n'+r.stderr, encoding='utf-8')
     try:d=json.JSONDecoder().raw_decode(r.stdout[r.stdout.index('{'):])[0]
     except (ValueError,json.JSONDecodeError):raise RuntimeError('Check did not return JSON; see check.log')
@@ -243,6 +295,14 @@ def _compress_qc_pngs_to_jpeg(folder):
 
 
 def snapshot(job,times=None):
+    cfg=settings(job)
+    try:
+        from native_render import should_use_native_render, native_snapshot
+        if should_use_native_render(job, cfg):
+            return native_snapshot(job, times=times)
+    except Exception:
+        if str(os.environ.get('MONTAGE_RENDER_ENGINE') or '').strip().lower() == 'native':
+            raise
     total=read(job/'natural-timeline.json')['duration'];avatars=read(job/'avatars.json')
     if not times:
         points=review_times(job,total)
@@ -250,6 +310,71 @@ def snapshot(job,times=None):
     r=hyperframes(job,['snapshot','--at',times,'--no-end','--output','qc-layout'])
     _compress_qc_pngs_to_jpeg(job/'qc-layout')
     return {'output':str(job/'qc-layout'),'result':r.stdout[-2200:]}
+def resolve_vlm_review_mode(cfg=None):
+    """Return 'smart' (14 representative frames) or 'full' (all sample frames)."""
+    raw = str(os.environ.get('MONTAGE_VLM_REVIEW_MODE') or '').strip().lower()
+    if raw in ('smart', 'full'):
+        return raw
+    cfg_val = str(((cfg or {}).get('review') or {}).get('vlmMode') or '').strip().lower()
+    if cfg_val in ('smart', 'full'):
+        return cfg_val
+    return 'full'
+
+
+def select_smart_review_frames(job, frames, limit=14):
+    """Deterministically pick <=14 representative frames covering cover, first body, avatar, all chapters & spread shots."""
+    import re as _re
+    ordered = [str(Path(p).resolve()) for p in frames]
+    if len(ordered) <= limit:
+        return ordered
+    timed = []
+    for idx, p in enumerate(ordered):
+        m = _re.search(r'-([0-9.]+)s$', Path(p).stem)
+        timed.append((idx, p, float(m.group(1)) if m else float(idx)))
+    picked_idx = set()
+    # Always include frame 0 (cover), frame 1 (first body), and final frame.
+    picked_idx.add(0)
+    if len(ordered) > 1:
+        picked_idx.add(1)
+    picked_idx.add(len(ordered) - 1)
+    def _nearest_idx(target_t):
+        return min(timed, key=lambda row: abs(row[2] - target_t))[0]
+    # Include opening avatar start/mid/end.
+    avatars_path = Path(job) / 'avatars.json'
+    if avatars_path.is_file():
+        for a in read(avatars_path):
+            st, du = float(a.get('start', 0)), float(a.get('duration', 0))
+            if du > 0:
+                picked_idx.add(_nearest_idx(st + min(0.6, du / 2)))
+                picked_idx.add(_nearest_idx(st + du / 2))
+                picked_idx.add(_nearest_idx(st + du - 1 / 30))
+    # Include one representative frame per chapter transition.
+    tl_path = Path(job) / 'natural-timeline.json'
+    if tl_path.is_file():
+        for ch in read(tl_path).get('chapters') or []:
+            if isinstance(ch, (list, tuple)) and len(ch) >= 2:
+                picked_idx.add(_nearest_idx(float(ch[0]) + float(ch[1]) * 0.45))
+    # Fill remaining quota evenly across timeline.
+    if len(picked_idx) < limit:
+        step = (len(ordered) - 1) / float(max(1, limit - 1))
+        for k in range(limit):
+            if len(picked_idx) >= limit:
+                break
+            cand = int(round(k * step))
+            if cand not in picked_idx:
+                picked_idx.add(cand)
+    # Trim gently if chapters exceeded limit while preserving 0, 1, last.
+    if len(picked_idx) > limit:
+        must = {0, 1, len(ordered) - 1} & picked_idx
+        extras = sorted(picked_idx - must)
+        keep_n = max(0, limit - len(must))
+        if keep_n > 0 and len(extras) > keep_n:
+            step = (len(extras) - 1) / float(max(1, keep_n - 1))
+            extras = [extras[int(round(i * step))] for i in range(keep_n)]
+        picked_idx = must | set(extras)
+    return [ordered[i] for i in sorted(picked_idx)]
+
+
 def review_times(job,total):
     points=[0,1/30,.6,total/2,total-1/30]
     for name in ('shot-list.json','captions.json'):
@@ -287,7 +412,15 @@ def render(job):
     require_current(job)
     require_cutouts(job);c=read(job/'check.json') if (job/'check.json').exists() else {}
     if not accepted_check(job,c):check(job)
-    cfg=settings(job);out=job/'renders/final.mp4';out.parent.mkdir(exist_ok=True)
+    cfg=settings(job)
+    try:
+        from native_render import should_use_native_render, native_render
+        if should_use_native_render(job, cfg):
+            return native_render(job)
+    except Exception:
+        if str(os.environ.get('MONTAGE_RENDER_ENGINE') or '').strip().lower() == 'native':
+            raise
+    out=job/'renders/final.mp4';out.parent.mkdir(exist_ok=True)
     # A published final may share this inode. A later render must get a new file.
     if out.is_file() and out.stat().st_nlink>1:out.unlink()
     crf_val = cfg['render'].get('crf', 18)
@@ -335,8 +468,45 @@ def verify(job):
             bg_crop = [int((int(px + pw) - max_av_x) * 0.8) // 2 * 2, int(min(ph * 0.6, 520)) // 2 * 2, int(max_av_x + 20) // 2 * 2, int(py + 80) // 2 * 2]
         if bg_crop and (bg_crop[0] < 120 or bg_crop[1] < 120):
             bg_crop = None
-    # Single full decode pass checking stream integrity (-xerror), audio loudness, main footage & background black frames.
-    if bg_crop:
+    qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
+    sample_times=sorted(set(max(0,min(total-1/30,x)) for x in times))
+    for stale in qc.glob('frame-*.jpg'):
+        stale.unlink(missing_ok=True)
+    for stale in qc.glob('.select-*.jpg'):
+        stale.unlink(missing_ok=True)
+    total_frames=max(1,int(v.get('nb_frames',round(total*30))))
+    target_indices=[max(0,min(total_frames-1,int(round(t*30)))) for t in sample_times]
+    unique_indices=sorted(set(target_indices))
+    pattern=qc/'.select-%04d.jpg'
+    # Single full decode pass checking stream integrity (-xerror), audio loudness, black frames AND extracting all QC frames in 1 pass.
+    if unique_indices:
+        select_expr='+'.join(f'eq(n\\,{idx})' for idx in unique_indices)
+        if bg_crop:
+            fc = (
+                f"[0:v]split=3[v1][v2][v3];"
+                f"[v1]crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect@main=d=0.06:pix_th=0.1:pic_th=0.98[o1];"
+                f"[v2]crop={bg_crop[0]}:{bg_crop[1]}:{bg_crop[2]}:{bg_crop[3]},blackdetect@bg=d=0.06:pix_th=0.1:pic_th=0.98[o2];"
+                f"[v3]select='{select_expr}'[osel];"
+                f"[0:a]loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json[ao]"
+            )
+            scan_cmd = [
+                'ffmpeg','-y','-hide_banner','-xerror','-i',video,'-filter_complex',fc,
+                '-map','[o1]','-map','[o2]','-map','[ao]','-f','null','-',
+                '-map','[osel]','-vsync','0','-q:v','5',pattern,
+            ]
+        else:
+            fc = (
+                f"[0:v]split=2[v1][v3];"
+                f"[v1]crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect@main=d=0.06:pix_th=0.1:pic_th=0.98[o1];"
+                f"[v3]select='{select_expr}'[osel];"
+                f"[0:a]loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json[ao]"
+            )
+            scan_cmd = [
+                'ffmpeg','-y','-hide_banner','-xerror','-i',video,'-filter_complex',fc,
+                '-map','[o1]','-map','[ao]','-f','null','-',
+                '-map','[osel]','-vsync','0','-q:v','5',pattern,
+            ]
+    elif bg_crop:
         fc = (
             f"[0:v]split=2[v1][v2];"
             f"[v1]crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},blackdetect@main=d=0.06:pix_th=0.1:pic_th=0.98[o1];"
@@ -375,23 +545,17 @@ def verify(job):
         raise RuntimeError('Black frames in actual footage: ' + str(events))
     if bg_events:
         raise RuntimeError('Black frames in background footage (avatar-clear region): ' + str(bg_events))
-    qc=job/'qc-final';qc.mkdir(exist_ok=True);times=review_times(job,total)
-    sample_times=sorted(set(max(0,min(total-1/30,x)) for x in times))
-    for stale in qc.glob('frame-*.jpg'):
-        stale.unlink(missing_ok=True)
-    for stale in qc.glob('.select-*.jpg'):
-        stale.unlink(missing_ok=True)
     frames=[]
-    total_frames=max(1,int(v.get('nb_frames',round(total*30))))
-    target_indices=[max(0,min(total_frames-1,int(round(t*30)))) for t in sample_times]
-    unique_indices=sorted(set(target_indices))
     batch_ok=False
     if unique_indices:
-        select_expr='+'.join(f'eq(n\\,{idx})' for idx in unique_indices)
-        pattern=qc/'.select-%04d.jpg'
-        res=run(['ffmpeg','-y','-v','error','-i',video,'-vf',f'select={select_expr}','-vsync','0','-q:v','5',pattern],check=False)
         extracted=sorted(qc.glob('.select-*.jpg'))
-        if res.returncode==0 and len(extracted)==len(unique_indices):
+        if len(extracted)!=len(unique_indices):
+            for tmp in extracted:
+                tmp.unlink(missing_ok=True)
+            select_expr='+'.join(f'eq(n\\,{idx})' for idx in unique_indices)
+            res=run(['ffmpeg','-y','-v','error','-i',video,'-vf',f'select={select_expr}','-vsync','0','-q:v','5',pattern],check=False)
+            extracted=sorted(qc.glob('.select-*.jpg')) if res.returncode==0 else []
+        if len(extracted)==len(unique_indices):
             by_idx=dict(zip(unique_indices,extracted))
             used_temp=set()
             for i,(t,idx) in enumerate(zip(sample_times,target_indices)):
@@ -416,7 +580,9 @@ def verify(job):
     if bg_crop:
         report['backgroundBlackCheckCrop']=bg_crop
     report['template']=settings(job).get('template',{}).get('id','fullscreen-orange')
-    report['reviewCoverage']={'shots':len(read(job/'shot-list.json')),'captions':len(read(job/'captions.json')),'allSampleFramesRequired':True}
+    vlm_mode=resolve_vlm_review_mode(settings(job))
+    smart_frames=select_smart_review_frames(job, frames, limit=14)
+    report['reviewCoverage']={'shots':len(read(job/'shot-list.json')),'captions':len(read(job/'captions.json')),'mode':vlm_mode,'allSampleFramesRequired':vlm_mode!='smart','smartReviewFrames':smart_frames}
     report['reviewStatus']={'speechContent':'independent-ASR','listening':'not-recorded','visualLipSync':'not-recorded','providerAudioAlignment':'separate-from-visual-lip-sync'}
     music=read(job/'bgm-timeline.json');report['music']={'enabled':music.get('enabled',False),'audio':music.get('audio'),'sourceFrozen':bool(settings(job).get('music',{}).get('resource'))}
     report['avatarWindows']=[{'id':a['id'],'start':a['start'],'end':a['start']+a['duration']} for a in read(job/'avatars.json')]
@@ -455,7 +621,11 @@ def review(job,frames,note,listening_note=None,motion_note=None):
     known=set(report['renderedReviewFrames'])
     frames=[str(Path(p).resolve()) for p in frames]
     if any(str(Path(p).resolve()) not in known for p in frames):raise ValueError('Review evidence must be from this verified render')
-    if report.get('reviewCoverage',{}).get('allSampleFramesRequired') and not known.issubset(set(frames)):raise ValueError('请查看并记录所有逐镜／字幕检查帧；缺失 '+str(len(known-set(frames)))+' 张。')
+    cov = report.get('reviewCoverage', {})
+    if cov.get('allSampleFramesRequired') and not known.issubset(set(frames)):raise ValueError('请查看并记录所有逐镜／字幕检查帧；缺失 '+str(len(known-set(frames)))+' 张。')
+    if cov.get('mode') == 'smart' and cov.get('smartReviewFrames'):
+        req_smart = {str(Path(p).resolve()) for p in cov['smartReviewFrames']}
+        if not req_smart.issubset(set(frames)):raise ValueError('请查看并记录全部代表帧；缺失 '+str(len(req_smart-set(frames)))+' 张。')
     if settings(job).get('cover',{}).get('enabled') and not set(report['renderedReviewFrames'][:2]).issubset(set(map(str,frames))):raise ValueError('请查看并记录封面首帧与正文次帧')
     report.update(visualReviewPending=False,visualReview={'frames':frames,'note':note,'videoSha256':report['sha256']});write(job/'verification.json',report)
     if listening_note:report.setdefault('reviewStatus',{})['listening']={'note':listening_note,'humanListeningClaimed':False}

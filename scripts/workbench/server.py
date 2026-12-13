@@ -3192,6 +3192,10 @@ def serve(args):
         for ident in list(app.processes):
             app.cancel(ident)
         try:
+            app.pipeline.shutdown_workers()
+        except Exception:
+            pass
+        try:
             app.store._conn().execute("PRAGMA wal_checkpoint(PASSIVE)")
             app.store.close()
         except Exception:
