@@ -331,6 +331,29 @@ class Pipeline:
         finally:
             slot.release()
 
+    def _avatars_cached_locally(self, job):
+        """Return True when every entry in avatars.json already has a hash-verified local video."""
+        try:
+            avatars = self.read(job / 'avatars.json', [])
+            if not isinstance(avatars, list) or not avatars:
+                return False
+            for avatar in avatars:
+                if not isinstance(avatar, dict) or not avatar.get('id'):
+                    return False
+                record = self.read(job / 'assets' / ('avatar-' + str(avatar['id'])) / 'generation-source.json', {})
+                if not isinstance(record, dict):
+                    return False
+                raw_video = str(record.get('video') or '').strip()
+                expected_sha = str(record.get('videoSha256') or '').strip()
+                if not raw_video or not expected_sha:
+                    return False
+                video = Path(raw_video)
+                if not video.is_file() or fingerprint(video) != expected_sha:
+                    return False
+            return True
+        except Exception:
+            return False
+
     def _avatar_wait_seconds(self, entry):
         try:
             if '0..300' in Path(entry).read_text(encoding='utf-8', errors='ignore'):
@@ -632,7 +655,11 @@ class Pipeline:
                     self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
                     return {'state':'needs_review','gate':step,'job':str(job),'phase':PHASE[step]}
             else:
-                avatar_slot = getattr(self.app, 'avatar_slot', None) if step == 'avatars' else None
+                avatar_slot = (
+                    None
+                    if (step != 'avatars' or self._avatars_cached_locally(job))
+                    else getattr(self.app, 'avatar_slot', None)
+                )
                 pre_threads = []
                 pre_done = {}
                 if step == 'avatars' and not self.invoke_override and os.environ.get('MONTAGE_DISABLE_PARALLEL_PREP') != '1':
