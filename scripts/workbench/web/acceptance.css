@@ -996,3 +996,182 @@ dialog.work-player-dialog::backdrop {
     font-size: 18px;
   }
 }
+
+/* =========================================================================
+   Global Tasks Dashboard (#tasks) + Machine Load Strip (Plan A)
+   ========================================================================= */
+.tasks-global-dashboard {
+  margin: 0 0 22px;
+}
+.tasks-global-dashboard .production-progress {
+  margin: 18px 0 16px;
+}
+.tasks-global-dashboard .production-progress.is-idle {
+  opacity: 0.55;
+}
+.tasks-global-kpi-grid {
+  margin-bottom: 0;
+}
+button.task-kpi-card.is-interactive {
+  appearance: none;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+  transition: background 0.14s ease;
+}
+button.task-kpi-card.is-interactive + .task-kpi-card,
+.task-kpi-card + button.task-kpi-card.is-interactive {
+  border-left: 1px solid var(--line, #dce2d8);
+}
+button.task-kpi-card.is-interactive:hover {
+  background: #f5f9f6;
+}
+button.task-kpi-card.is-interactive.is-active:hover {
+  background: #e5f2ea;
+}
+button.task-kpi-card.is-interactive.is-warn:hover {
+  background: #faf0dc;
+}
+button.task-kpi-card.is-interactive:focus-visible {
+  outline: 2px solid var(--accent, #285e4c);
+  outline-offset: -2px;
+  position: relative;
+  z-index: 1;
+}
+
+.machine-load-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line, #dce2d8);
+}
+.machine-load-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+.machine-load-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success, #2f664b);
+  flex-shrink: 0;
+}
+.machine-load-strip.is-warn .machine-load-dot {
+  background: var(--warning, #b5741c);
+}
+.machine-load-strip.is-critical .machine-load-dot {
+  background: var(--danger, #ae4137);
+}
+.machine-load-title {
+  font-weight: 600;
+  color: var(--ink, #253d35);
+}
+.machine-load-state {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: #edf5ef;
+  color: var(--success, #2f664b);
+}
+.machine-load-strip.is-warn .machine-load-state {
+  background: var(--warning-surface, #fbf2df);
+  color: var(--warning, #8e5b15);
+}
+.machine-load-strip.is-critical .machine-load-state {
+  background: #fbeae8;
+  color: var(--danger, #ae4137);
+}
+.machine-load-metrics {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 22px;
+  max-width: 760px;
+}
+.machine-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.machine-metric-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
+}
+.machine-metric-label {
+  color: var(--muted, #66746b);
+  flex-shrink: 0;
+}
+.machine-metric-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pine, #1b4332);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.machine-metric.is-warn .machine-metric-value {
+  color: var(--warning, #8e5b15);
+}
+.machine-metric.is-critical .machine-metric-value {
+  color: var(--danger, #ae4137);
+}
+.machine-metric-meta {
+  font-size: 11px;
+  color: var(--muted, #66746b);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.machine-metric-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--soft, #edf1e8);
+  overflow: hidden;
+}
+.machine-metric-bar > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: left;
+  background: var(--accent, #285e4c);
+  transition: transform 260ms cubic-bezier(.16, 1, .3, 1);
+}
+.machine-metric.is-warn .machine-metric-bar > span {
+  background: #c6862a;
+}
+.machine-metric.is-critical .machine-metric-bar > span {
+  background: var(--danger, #ae4137);
+}
+
+@media (max-width: 960px) {
+  .machine-load-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .machine-load-metrics {
+    max-width: none;
+  }
+}
+@media (max-width: 640px) {
+  .machine-load-metrics {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+}

@@ -90,8 +90,177 @@ function syncNavCountsFromStore() {
 }
 
 // =========================================================================
-// 1. Tasks Page (#tasks) — Paginated via GET /api/tasks
+// 1. Tasks Page (#tasks) — Paginated via GET /api/tasks + Global Dashboard
 // =========================================================================
+let tasksDashboardSignature = '';
+
+function machineBarLevel(pct, warnAt, critAt, forceCrit = false) {
+  if (forceCrit) return 'is-critical';
+  if (pct == null || !Number.isFinite(Number(pct))) return '';
+  const v = Number(pct);
+  if (v >= critAt) return 'is-critical';
+  if (v >= warnAt) return 'is-warn';
+  return 'is-normal';
+}
+
+function renderMachineLoadStrip(machine) {
+  if (!machine || typeof machine !== 'object') return '';
+  const cpu = machine.cpu || {};
+  const mem = machine.memory || {};
+  const disk = machine.disk || {};
+  const level = machine.level || 'normal';
+  const statusText = machine.statusText || '运行平稳';
+
+  const cpuPct = cpu.percent != null ? Math.max(0, Math.min(100, Number(cpu.percent))) : null;
+  const cpuVal = cpuPct != null ? `${Math.round(cpuPct)}%` : '—';
+  const cpuMeta = cpu.cores ? `${cpu.cores} 核` : '';
+  const cpuCls = machineBarLevel(cpuPct, 75, 90);
+
+  const memPct = mem.percent != null ? Math.max(0, Math.min(100, Number(mem.percent))) : null;
+  const memVal = memPct != null ? `${Math.round(memPct)}%` : '—';
+  const memMeta = (mem.usedGb != null && mem.totalGb != null) ? `${mem.usedGb} / ${mem.totalGb} GB` : '';
+  const memCls = machineBarLevel(memPct, 80, 90);
+
+  const diskPct = disk.usedPercent != null ? Math.max(0, Math.min(100, Number(disk.usedPercent))) : null;
+  const diskVal = disk.freeGb != null ? `剩 ${Number(disk.freeGb).toFixed(1)} GB` : '—';
+  const diskMeta = diskPct != null ? `已用 ${Math.round(diskPct)}%` : '';
+  const diskCls = machineBarLevel(diskPct, 85, 95, Boolean(disk.lowDisk));
+
+  const itemHtml = (label, value, meta, pct, cls, extraTitle = '') => `
+    <div class="machine-metric ${cls}"${extraTitle ? ` title="${E(extraTitle)}"` : ''}>
+      <div class="machine-metric-top">
+        <span class="machine-metric-label">${E(label)}</span>
+        <strong class="machine-metric-value">${E(value)}</strong>
+        ${meta ? `<span class="machine-metric-meta">${E(meta)}</span>` : ''}
+      </div>
+      <div class="machine-metric-bar" aria-hidden="true"><span style="transform:scaleX(${pct != null ? (pct / 100).toFixed(3) : 0})"></span></div>
+    </div>`;
+
+  return `<div class="machine-load-strip is-${E(level)}" role="region" aria-label="机器负载">
+    <div class="machine-load-head">
+      <span class="machine-load-dot" aria-hidden="true"></span>
+      <span class="machine-load-title">机器负载</span>
+      <span class="machine-load-state">${E(statusText)}</span>
+    </div>
+    <div class="machine-load-metrics">
+      ${itemHtml('CPU', cpuVal, cpuMeta, cpuPct, cpuCls)}
+      ${itemHtml('内存', memVal, memMeta, memPct, memCls)}
+      ${itemHtml('磁盘', diskVal, diskMeta, diskPct, diskCls, disk.warning || '')}
+    </div>
+  </div>`;
+}
+
+function tasksGlobalDashboardHtml(dash) {
+  if (!dash || typeof dash !== 'object') {
+    return `<div class="production-live-heading">
+      <div>
+        <h2>制作总览</h2>
+        <div class="production-state"><p class="production-message">正在读取全局制作进度与机器状态…</p></div>
+      </div>
+    </div>`;
+  }
+  const percent = Math.max(0, Math.min(100, Number(dash.activeProgressPercent) || 0));
+  const runningTasks = Number(dash.runningTasks) || 0;
+  const planningTasks = Number(dash.planningTasks) || 0;
+  const queuedTasks = Number(dash.queuedTasks) || 0;
+  const attentionTasks = Number(dash.attentionTasks) || 0;
+  const activeTasks = Number(dash.activeTasks) || 0;
+  const runningVideos = Number(dash.runningVideos) || 0;
+  const queuedVideos = Number(dash.queuedVideos) || 0;
+  const attentionVideos = Number(dash.attentionVideos) || 0;
+  const activeCompletedVideos = Number(dash.activeCompletedVideos) || 0;
+  const activeTotalVideos = Number(dash.activeTotalVideos) || 0;
+  const activeCompletionRate = Number(dash.activeCompletionRate) || 0;
+
+  let runningSub = '当前无制作中任务';
+  if (runningTasks > 0) {
+    const parts = [];
+    if (runningVideos > 0) parts.push(`${runningVideos} 条视频制作中`);
+    if (planningTasks > 0) parts.push(`${planningTasks} 个策划中`);
+    runningSub = parts.length ? parts.join(' · ') : '任务执行中';
+  }
+  const queuedSub = queuedTasks > 0
+    ? `共 ${queuedVideos} 条视频排队中`
+    : '当前无排队任务';
+  const completedValueHtml = activeTasks > 0
+    ? `<strong>${activeCompletedVideos}</strong><small>/ ${activeTotalVideos} 条</small>`
+    : `<strong>0</strong><small>条</small>`;
+  const completedSub = activeTasks > 0
+    ? `在途共 ${activeTasks} 个任务 · 完成率 ${activeCompletionRate}%`
+    : '当前无在途批次';
+  const attentionSub = attentionTasks > 0
+    ? `共 ${attentionVideos} 条视频需处理`
+    : '运行正常';
+
+  const etaSec = Number(dash.etaSeconds);
+  const etaLiveAttr = (dash.hasActive && Number.isFinite(etaSec) && etaSec > 0)
+    ? ` data-batch-eta-base="${Math.round(etaSec)}" data-batch-eta-at="${(Date.now() / 1000).toFixed(2)}"`
+    : '';
+  const stateIcon = runningTasks > 0
+    ? '<svg class="live-spinner" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 1-9 9"/></svg>'
+    : icon(attentionTasks > 0 ? 'alert' : queuedTasks > 0 ? 'clapper' : 'check');
+
+  return `<div class="production-live-heading">
+      <div>
+        <h2>制作总览</h2>
+        <div class="production-state">${stateIcon}<p class="production-message" role="status">${E(dash.statusLine || '')}</p></div>
+      </div>
+      <div class="production-live-tools">
+        <div class="production-percent"><strong>${percent}<small>%</small></strong><span>${activeTasks > 0 ? '在途进度' : '产线空闲'}</span></div>
+        <button type="button" class="text-button" data-action="refresh-tasks-dashboard">刷新状态</button>
+      </div>
+    </div>
+    <div class="production-progress${activeTasks === 0 ? ' is-idle' : ''}" role="progressbar" aria-label="全局在途制作进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="transform:scaleX(${percent / 100})"></span></div>
+    <div class="task-kpi-grid tasks-global-kpi-grid" role="region" aria-label="全局制作指标">
+      <button type="button" class="task-kpi-card is-interactive${runningTasks > 0 ? ' is-active' : ''}" data-action="tasks-filter-paged" data-filter="active">
+        <span class="task-kpi-label">正在制作</span>
+        <div class="task-kpi-value"><strong>${runningTasks}</strong><small>个</small></div>
+        <span class="task-kpi-sub">${E(runningSub)}</span>
+      </button>
+      <button type="button" class="task-kpi-card is-interactive" data-action="tasks-filter-paged" data-filter="active">
+        <span class="task-kpi-label">排队等待</span>
+        <div class="task-kpi-value"><strong>${queuedTasks}</strong><small>个</small></div>
+        <span class="task-kpi-sub">${E(queuedSub)}</span>
+      </button>
+      <div class="task-kpi-card${activeCompletedVideos > 0 ? ' is-done' : ''}">
+        <span class="task-kpi-label">在途已完成</span>
+        <div class="task-kpi-value">${completedValueHtml}</div>
+        <span class="task-kpi-sub">${E(completedSub)}</span>
+      </div>
+      <button type="button" class="task-kpi-card is-interactive${attentionTasks > 0 ? ' is-warn' : ''}" data-action="tasks-filter-paged" data-filter="pending">
+        <span class="task-kpi-label">异常待处理</span>
+        <div class="task-kpi-value"><strong>${attentionTasks}</strong><small>个</small></div>
+        <span class="task-kpi-sub">${E(attentionSub)}</span>
+      </button>
+      <div class="task-kpi-card">
+        <span class="task-kpi-label">预计全部完成</span>
+        <div class="task-kpi-value"><strong class="is-time"${etaLiveAttr}>${E(dash.etaText || '当前空闲')}</strong></div>
+        <span class="task-kpi-sub">${E(dash.etaSub || '')}</span>
+      </div>
+    </div>
+    ${renderMachineLoadStrip(dash.machine || state?.machine)}`;
+}
+
+function paintTasksGlobalDashboard(dash, force = false) {
+  const host = $('#tasks-global-dashboard');
+  if (!host) return;
+  const target = dash || pagerState.tasks.data?.dashboard || state?.taskDashboard || null;
+  const sig = target ? JSON.stringify([
+    target.statusLine, target.activeProgressPercent, target.activeTasks,
+    target.runningTasks, target.planningTasks, target.queuedTasks, target.attentionTasks,
+    target.runningVideos, target.queuedVideos, target.attentionVideos,
+    target.activeTotalVideos, target.activeCompletedVideos, target.activeCompletionRate,
+    target.etaSeconds, target.etaText, target.etaSub,
+    target.machine?.level, target.machine?.statusText,
+    target.machine?.cpu?.percent, target.machine?.memory?.percent, target.machine?.memory?.usedGb,
+    target.machine?.disk?.freeGb, target.machine?.disk?.usedPercent, target.machine?.disk?.lowDisk,
+  ]) : 'loading';
+  if (!force && host.dataset.dashSig === sig) return;
+  host.dataset.dashSig = sig;
+  tasksDashboardSignature = sig;
+  host.innerHTML = tasksGlobalDashboardHtml(target);
+}
+
 async function loadTasksPage(resetPage = false) {
   const st = pagerState.tasks;
   if (resetPage) st.page = 1;
@@ -109,13 +278,20 @@ async function loadTasksPage(resetPage = false) {
     if (seq !== st.seq) return;
     st.data = data;
     st.page = data.page;
+    if (data.dashboard) {
+      state.taskDashboard = data.dashboard;
+      if (data.dashboard.machine) state.machine = data.dashboard.machine;
+    }
     // Keep fetched tasks accessible for quick acceptance lookups
     for (const item of data.items || []) {
       const idx = (state.tasks || []).findIndex(x => x.id === item.id);
       if (idx === -1) state.tasks.push(item);
       else state.tasks[idx] = { ...state.tasks[idx], ...item };
     }
-    if (route === 'tasks') paintTasksPaginated();
+    if (route === 'tasks') {
+      paintTasksGlobalDashboard(data.dashboard);
+      paintTasksPaginated();
+    }
   } catch (err) {
     if (route === 'tasks' && $('#tasks-body')) {
       $('#tasks-body').innerHTML = `<p class="inline-error">${E(err.message)}</p>`;
@@ -153,7 +329,9 @@ renderTasks = function () {
   taskInstitution = st.institutionId;
   taskQuery = st.q;
 
+  const initialDash = st.data?.dashboard || state?.taskDashboard || null;
   main.innerHTML = `${heading('制作任务', '进度、重试与交付，都在这里接着处理。', `<a class="primary" href="#create">${icon('plus')} 新建制作</a>`)}
+    <section id="tasks-global-dashboard" class="production-live panel tasks-global-dashboard" aria-label="制作总览"></section>
     <div class="filter-tabs task-tabs" role="group" aria-label="按任务状态筛选">${[['all', '全部任务'], ['active', '进行中'], ['pending', '待开始 / 已中断'], ['completed', '已完成'], ['cancelled', '已停止']].map(([id, name]) =>
       `<button type="button" data-action="tasks-filter-paged" data-filter="${id}" class="${st.status === id ? 'active' : ''}" aria-pressed="${st.status === id}">${name}</button>`
     ).join('')}</div>
@@ -166,6 +344,7 @@ renderTasks = function () {
     </div>
     <div id="tasks-body">${st.data ? '' : '<p class="subtle">正在加载制作任务…</p>'}</div>`;
 
+  paintTasksGlobalDashboard(initialDash, true);
   if (st.data) paintTasksPaginated();
   loadTasksPage(false);
 
@@ -190,7 +369,7 @@ renderTask = function () {
   const existing = (state.tasks || []).find(x => x.id === selectedTask);
   if (existing) {
     renderTaskBeforePaged();
-    // If task came from trimmed list summary, hydrate full events in background once
+    // If task came from trimmed list summary, hydrate full events & calibrated ETA in background
     if (selectedTask && fetchingTaskDetailId !== selectedTask) {
       const targetId = selectedTask;
       fetchingTaskDetailId = targetId;
@@ -198,10 +377,15 @@ renderTask = function () {
         if (fetchingTaskDetailId === targetId) fetchingTaskDetailId = '';
         const idx = (state.tasks || []).findIndex(x => x.id === targetId);
         const prevEventsLen = idx >= 0 ? (state.tasks[idx].events || []).length : 0;
+        const prevEtaSig = idx >= 0 ? JSON.stringify(state.tasks[idx].eta || null) : '';
         if (idx >= 0) state.tasks[idx] = full;
         else state.tasks.push(full);
-        if (route === 'task' && selectedTask === targetId && (full.events || []).length !== prevEventsLen) {
-          renderTaskBeforePaged();
+        if (route === 'task' && selectedTask === targetId) {
+          if ((full.events || []).length !== prevEventsLen) {
+            renderTaskBeforePaged();
+          } else if (JSON.stringify(full.eta || null) !== prevEtaSig && typeof renderLiveProgress === 'function') {
+            renderLiveProgress();
+          }
         }
       }).catch(() => {
         if (fetchingTaskDetailId === targetId) fetchingTaskDetailId = '';
@@ -668,10 +852,15 @@ refresh = async function (paint = true, force = false) {
   const out = await refreshBeforePaged(paint, force);
   syncNavCountsFromStore();
   const nextSig = JSON.stringify([state?.counts, state?.tasks?.map(t => [t.id, t.status, t.progress, t.updated]), state?.publish?.summary, state?.publish?.activeCount]);
-  if (paint && prevSig !== nextSig) {
-    if (route === 'tasks') loadTasksPage(false);
-    else if (route === 'works') loadWorksPage(false);
-    else if (route === 'publish') loadPublishBatchesPage(false);
+  if (paint) {
+    if (route === 'tasks' && state?.taskDashboard) {
+      paintTasksGlobalDashboard(state.taskDashboard);
+    }
+    if (prevSig !== nextSig) {
+      if (route === 'tasks') loadTasksPage(false);
+      else if (route === 'works') loadWorksPage(false);
+      else if (route === 'publish') loadPublishBatchesPage(false);
+    }
   }
   return out;
 };
@@ -732,6 +921,10 @@ document.addEventListener('click', e => {
   if (!btn) return;
   const action = btn.dataset.action;
 
+  if (action === 'refresh-tasks-dashboard') {
+    loadTasksPage(false).then(() => notify('已刷新全局制作状态与机器负载'));
+    return;
+  }
   if (action === 'tasks-filter-paged') {
     pagerState.tasks.status = btn.dataset.filter || 'all';
     pagerState.tasks.page = 1;

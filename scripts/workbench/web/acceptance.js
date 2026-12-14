@@ -168,7 +168,7 @@ function enhanceManagement() {
     toolbar = document.createElement('div');
     toolbar.className = 'management-toolbar';
     toolbar.innerHTML = '<label class="manage-selection"><input type="checkbox" aria-label="全选当前列表"><span>全选当前列表</span></label><span class="management-count">已选 0 项</span><button type="button" class="danger-button" data-manage-bulk disabled>删除所选</button>';
-    (main.querySelector('#project-overview-area') || main.querySelector('.page-heading,.detail-top')).after(toolbar);
+    (main.querySelector('#tasks-global-dashboard') || main.querySelector('#project-overview-area') || main.querySelector('.page-heading,.detail-top')).after(toolbar);
     toolbar.querySelector('input').onchange = e => {
       managementSelection.clear();
       for (const x of managementObjects().filter(i => !window.canDeleteKind || window.canDeleteKind(i.kind))) {
@@ -329,36 +329,61 @@ function computeBatchDashboard(t) {
     avgPerVideo = batchElapsed / completed;
   }
 
-  // Remaining ETA estimation
+  // Remaining ETA estimation: prefer server history-calibrated, step-aware ETA
+  // so first videos have an immediate estimate and subsequent videos aren't skewed by slot waits.
   let etaText = '—';
   let etaSub = '';
   let etaLiveBase = 0;
   let etaLiveAt = 0;
+  const serverEta = t.eta && typeof t.eta === 'object' ? t.eta : null;
   if (isTerminal || pending === 0) {
     etaText = completed === total && total > 0 ? '已完成' : '已结束';
     etaSub = avgPerVideo > 0 ? `均条 ${formatElapsedDuration(avgPerVideo)}` : (total > 0 ? '全部处理完毕' : '');
   } else if (isPaused) {
     etaText = '已暂停';
     etaSub = `${failedCount} 条需处理`;
+  } else if (serverEta && serverEta.state === 'running' && Number(serverEta.etaSeconds) > 0) {
+    const etaSec = Math.max(15, Math.round(Number(serverEta.etaSeconds)));
+    etaText = '约 ' + formatElapsedDuration(etaSec);
+    etaSub = serverEta.sub || (serverEta.avgVideoSeconds ? `历史均条 ${formatElapsedDuration(serverEta.avgVideoSeconds)}` : '');
+    etaLiveBase = etaSec;
+    etaLiveAt = nowSec;
+  } else if (serverEta && serverEta.state === 'queued') {
+    etaText = serverEta.text || '待开始';
+    etaSub = serverEta.sub || '排队中';
   } else if (!startedAt && !isActive) {
     etaText = '待开始';
     etaSub = '排队中';
-  } else if (avgPerVideo > 0 && isActive) {
-    const runningRem = runningRows.reduce((sum, x) => {
-      const tm = batchItemTiming(x, (t.results || []).find(item => item.index === x.index));
-      return sum + Math.max(15, avgPerVideo - tm.currentElapsed);
-    }, 0);
+  } else if (isActive) {
+    const histBase = state.taskDashboard?.baseline;
+    const baseVideo = Number(histBase?.avgVideoSeconds) || avgPerVideo || 420;
+    const subVideo = Number(histBase?.subsequentVideoSeconds) || baseVideo;
+    const paceSec = Number(histBase?.parallelPaceSeconds) || Math.round(baseVideo * 0.7);
+    const phaseFloors = [0.02, 0.07, 0.28, 0.62, 0.85, 0.96, 1.0];
+    const runningRems = runningRows.map(x => {
+      const msg = String(x.message || '');
+      const unitBase = (Number(x.index) || 0) > 0 ? subVideo : baseVideo;
+      let prog = phaseFloors[Math.max(0, Math.min(6, Number(x.phase) || 0))] ?? 0.1;
+      if (msg.includes('等待数字人并发槽位')) prog = 0.18;
+      else if (msg.includes('avatars')) prog = 0.34;
+      else if (msg.includes('cutouts')) prog = 0.60;
+      else if (msg.includes('render')) prog = 0.84;
+      return Math.max(15, unitBase * (1 - prog));
+    });
     const waitingCount = Math.max(0, pending - runningRows.length);
-    const effParallel = Math.max(1, runningRows.length || 1);
-    const totalWorkLeft = runningRem + waitingCount * avgPerVideo;
-    const etaSec = Math.max(15, Math.round(totalWorkLeft / effParallel));
+    const activeTail = runningRems.length ? Math.max(...runningRems) : baseVideo;
+    const earliestFree = runningRems.length ? Math.min(...runningRems) : 0;
+    const totalLeft = waitingCount > 0 ? Math.max(activeTail, earliestFree + waitingCount * paceSec) : activeTail;
+    const etaSec = Math.max(15, Math.round(totalLeft));
     etaText = '约 ' + formatElapsedDuration(etaSec);
-    etaSub = `均条 ${formatElapsedDuration(avgPerVideo)}`;
+    etaSub = histBase?.videoSampleCount
+      ? `近 ${histBase.videoSampleCount} 条均条 ${formatElapsedDuration(baseVideo)}`
+      : `参考均条 ${formatElapsedDuration(baseVideo)}`;
     etaLiveBase = etaSec;
     etaLiveAt = nowSec;
   } else {
     etaText = '估算中';
-    etaSub = '首条完成后计算';
+    etaSub = '等待历史基线';
   }
 
   const uniquePeople = new Set(rows.map(x => x.personName).filter(Boolean));
@@ -400,7 +425,7 @@ function renderLiveProgress() {
   if (!t) return;
   const rows = t.queueItems || [], planning = t.planning, current = (planning?.id === t.activeItemId ? planning : null) || rows.find(x => x.id === t.activeItemId) || rows.find(x => !x.settled || ['assigned', 'running', 'stopping'].includes(x.status)) || rows.find(x => x.position === 1) || rows.find(x => x.status === 'queued') || rows.find(x => x.position) || rows.find(x => !['completed', 'cancelled'].includes(x.status));
   const running = t.status === 'running' || ['assigned', 'running', 'stopping'].includes(current?.status), queued = t.status === 'queued' || current?.status === 'queued', percent = Math.max(0, Math.min(100, Number(t.progress) || 0)), d = managementState.diagnostics?.[current?.id];
-  const key = JSON.stringify([t.id, t.status, percent, t.phase, t.message, t.batchStartedAt, t.batchFinishedAt, rows, planning, t.results, d, diagnosticOpen, state.config.agent, state.queue?.headId]);
+  const key = JSON.stringify([t.id, t.status, percent, t.phase, t.message, t.batchStartedAt, t.batchFinishedAt, t.eta, rows, planning, t.results, d, diagnosticOpen, state.config.agent, state.queue?.headId]);
   let panel = main.querySelector('#live-production');
   if (panel && liveSignature === key) return;
   liveSignature = key;

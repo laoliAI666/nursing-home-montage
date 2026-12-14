@@ -203,7 +203,7 @@ class JobQueue:
                     cleaned_tasks[tid] = bool(self.app.task(tid).get('intermediatesCleaned'))
                 except (OSError, ValueError):
                     cleaned_tasks[tid] = False
-        fields=('id','taskId','index','kind','sequence','person','personName','number','title','status','phase','message','created','updated','lastActiveAt','deadline','elapsedSeconds','archiveState','archiveError','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
+        fields=('id','taskId','index','kind','sequence','person','personName','number','title','status','phase','message','created','updated','stepStartedAt','lastActiveAt','deadline','elapsedSeconds','archiveState','archiveError','stopReason','platformAgentId','settled','recoveryRequested','answerPending','recoveryRequestedAt','recoveryDispatched','recoveryState','recoveryResult')
         def _public_item(x):
             started = x.get('started')
             if started is None and x.get('attempts'):
@@ -545,6 +545,15 @@ class JobQueue:
                 and (now - float(self._last_heartbeat_write.get(ident, 0.0))) < 1.5
             )
             self._accumulate_elapsed(row, now)
+            prev_phase = row.get('phase')
+            prev_msg = str(row.get('message') or '')
+            def _step_key(p, m):
+                for tok in ('等待数字人并发槽位', '等待本地重算槽位', 'validate-plan', 'setup', 'content-review', 'preflight', 'voice-tts', 'voice-align', 'voice', 'build', 'avatars', 'provider-review', 'cutouts', 'cover', 'carve', 'check', 'snapshot', 'layout-review', 'render', 'verify', 'final-review', 'package'):
+                    if tok in m:
+                        return f'{p}:{tok}'
+                return f'{p}:{m[:40]}'
+            if row.get('stepStartedAt') is None or _step_key(prev_phase, prev_msg) != _step_key(phase, redacted_msg):
+                row['stepStartedAt'] = now
             row.update(status=status,phase=phase,message=redacted_msg,question=question,seen=now,updated=now)
             if status=='completed':
                 row['finished']=now

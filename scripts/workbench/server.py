@@ -1542,6 +1542,25 @@ class App:
                 out['batchFinishedAt'] = float(t['updated'])
         return out
 
+    def machine_load(self) -> dict:
+        from system_metrics import sample_machine_load
+        return sample_machine_load(self.project)
+
+    def task_dashboard(self) -> dict:
+        from system_metrics import compute_global_dashboard
+        return compute_global_dashboard(self)
+
+    def enrich_task_eta(self, pub_task: dict, *, queue_items=None, baseline=None) -> dict:
+        from system_metrics import compute_timing_baseline, estimate_batch_eta
+        if queue_items is None:
+            queue_items = list((self.queue.public() or {}).get('items') or [])
+        if baseline is None:
+            raw_items = list((self.queue.data() or {}).get('items') or [])
+            baseline = compute_timing_baseline(raw_items)
+        out = dict(pub_task)
+        out['eta'] = estimate_batch_eta(out, queue_items, baseline)
+        return out
+
     def avatar_recovery_items(self, job: Path) -> list[dict]:
         items = []
         runs_dir = Path(job) / "runs"
@@ -1828,11 +1847,24 @@ class Handler(BaseHTTPRequestHandler):
             }
         else:
             styles_payload = {"defaultCoverId": "", "defaultVideoStyleId": "", "covers": [], "videos": [], "defaultTextStyleId": "", "textStyles": [], "globalBannedWords": {"enabled": False, "action": "repair", "words": []}, "bannedWordPacks": [], "demoAssets": {}}
+        queue_pub = self.app.queue.public() if can_tasks else {"items": [], "headId": None}
+        task_dash = self.app.task_dashboard() if can_tasks else None
+        machine_info = task_dash["machine"] if task_dash else self.app.machine_load()
+        recent_tasks = self.app.store.active_or_recent_tasks(30) if can_tasks else []
+        if can_tasks and recent_tasks and task_dash:
+            q_items = queue_pub.get("items") or []
+            base = task_dash.get("baseline")
+            recent_tasks = [
+                self.app.enrich_task_eta(item, queue_items=q_items, baseline=base)
+                for item in recent_tasks
+            ]
         return {
             "config": self.app.config(actor=actor),
             "styles": styles_payload,
-            "queue": self.app.queue.public() if can_tasks else {"items": [], "headId": None},
-            "tasks": self.app.store.active_or_recent_tasks(30) if can_tasks else [],
+            "queue": queue_pub,
+            "tasks": recent_tasks,
+            "taskDashboard": task_dash,
+            "machine": machine_info,
             "archives": self.app.archive.public()[:30] if can_works else [],
             "publish": self.app.store.publish_overview_for_state(15) if can_pub else {"settings": self.app.publish.public_settings() if actor.can("settings.read") else {}, "accounts": self.app.publish.cached_accounts() if actor.can("people.update") else {"items": []}, "batches": [], "summary": {"activeItems": 0, "publishedItems": 0, "failedItems": 0, "totalBatches": 0}, "productStatuses": {}, "activeCount": 0},
             "counts": {
@@ -1981,14 +2013,16 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             if url.path == "/api/tasks":
                 self.require_perm(actor, "tasks.read")
-                return self.reply(200, self.app.store.query_tasks(
+                payload = self.app.store.query_tasks(
                     page=query.get("page", [1])[0],
                     page_size=query.get("pageSize", [20])[0],
                     status=query.get("status", ["all"])[0],
                     institution_id=query.get("institutionId", [""])[0],
                     person_id=query.get("personId", [""])[0],
                     q=query.get("q", [""])[0],
-                ))
+                )
+                payload["dashboard"] = self.app.task_dashboard()
+                return self.reply(200, payload)
             if url.path == "/api/works":
                 self.require_perm(actor, "works.read")
                 return self.reply(200, self.app.store.query_works(
@@ -2042,7 +2076,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, self.app.library.public(self.app.library.get(ident), True))
             if url.path.startswith("/api/tasks/"):
                 self.require_perm(actor, "tasks.read")
-                return self.reply(200, self.app.public_task(self.app.task(url.path.rsplit("/", 1)[-1])))
+                return self.reply(200, self.app.enrich_task_eta(self.app.public_task(self.app.task(url.path.rsplit("/", 1)[-1]))))
             if url.path.startswith("/media/"):
                 return self.media(url.path, actor)
             return self.reply(404, {"error": "页面不存在"})
