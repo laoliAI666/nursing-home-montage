@@ -327,6 +327,7 @@ class MaterialPreparation:
                                 targetAssetId=None, total=len(targets), processed=len(targets),
                                 completedAt=data.get("completedAt") or time.time())
                     self._save(ident, data)
+                    self._refresh_auto_cover(ident, data, client=None)
                     return self.summary(value, data)
             else:
                 pending = list(targets)
@@ -516,12 +517,13 @@ class MaterialPreparation:
                 self._save(ident, data)
 
             # Step 2: Probe media metadata + extract frames + call vision model.
+            client = None
+            probed = {}
             if media_assets:
                 from auto_editor import frame as read_frame
                 from model_api import ModelResponseError, image_part
 
                 client = self.app.models.client()
-                probed = {}
                 for asset in media_assets:
                     data.update(currentName=asset["name"], currentStage="probe", processed=processed)
                     self._save(ident, data)
@@ -551,13 +553,16 @@ class MaterialPreparation:
                     instruction = (
                         "按素材短编号观察实拍画面。每个编号返回一条客观、简洁的可见内容描述（40–100 字，说明场景、设施或人物活动），"
                         "视频对照两个时点判断镜头或主体是否有明显移动（motion: true/false）；"
-                        "同时标注场景类别 sceneType（exterior/lobby/corridor/lounge/room/dining/garden/activity/medical/bathroom/detail/other 之一）"
-                        "及 genericSafe（true 表示适合作为院区环境/大堂/走廊/公区通用背景空镜，卫生间、门牌、展柜或局部特写填 false）。"
+                        "同时标注场景类别 sceneType（exterior/lobby/corridor/lounge/room/dining/garden/activity/medical/bathroom/detail/other 之一）、"
+                        "genericSafe（true 表示适合作为院区环境/大堂/走廊/公区通用背景空镜，卫生间、门牌、展柜或局部特写填 false）、"
+                        "hasSignage（true 表示画面中清晰完整出现机构门头招牌或前台形象墙/Logo，斑驳残缺字或角落小牌填 false）、"
+                        "coverScore（1–5 整数，作为机构代表封面图的美观度与构图完整度：完整明亮有辨识度填 4–5，白墙/卫生间/台阶/拼图/杂乱局部填 1–2），"
+                        "视频额外标注 bestFrame（\"frame1\" 或 \"frame2\"，代表图 1 与图 2 中构图更清晰完整的一帧）。"
                         "不凭图片推断护理水平、价格或人员身份。"
-                        'JSON {"media":[{"id":"M1","description":"可见细节","motion":true,"sceneType":"lobby","genericSafe":true}]}。'
+                        'JSON {"media":[{"id":"M1","description":"可见细节","motion":true,"sceneType":"lobby","genericSafe":true,"hasSignage":false,"coverScore":4,"bestFrame":"frame1"}]}。'
                     )
                     payload = {"media": {code: candidates[code]["kind"] for code in candidates}}
-                    response = client.ask(instruction, payload, visuals, max_tokens=2400)
+                    response = client.ask(instruction, payload, visuals, max_tokens=2600)
                     rows = response.get("media") if isinstance(response, dict) else None
                     if not isinstance(rows, list):
                         return set()
@@ -581,6 +586,13 @@ class MaterialPreparation:
                             scene_type=row.get("sceneType"),
                             generic_safe=row.get("genericSafe") if isinstance(row.get("genericSafe"), bool) else None,
                         )
+                        raw_cs = row.get("coverScore")
+                        try:
+                            cover_score = max(1, min(5, int(round(float(raw_cs))))) if raw_cs is not None else None
+                        except (TypeError, ValueError):
+                            cover_score = None
+                        raw_bf = str(row.get("bestFrame") or "").strip().lower()
+                        best_frame = raw_bf if (asset["kind"] == "video" and raw_bf in ("frame1", "frame2")) else None
                         updates[sha] = {
                             "sha256": sha,
                             "kind": asset["kind"],
@@ -594,6 +606,9 @@ class MaterialPreparation:
                             "motion": asset["kind"] == "video" and row.get("motion") is True,
                             "sceneType": sem["sceneType"],
                             "genericSafe": sem["genericSafe"],
+                            "hasSignage": row.get("hasSignage") is True if isinstance(row.get("hasSignage"), bool) else None,
+                            "coverScore": cover_score,
+                            "bestFrame": best_frame,
                             "blocked": None,
                             "source": "ai",
                             "analyzedAt": now,
@@ -637,6 +652,19 @@ class MaterialPreparation:
                 elif batches:
                     process_batch(batches[0])
 
+            # Step 3: Automatically pick the most representative cover (non-fatal, guaranteed fallback).
+            try:
+                data.update(currentName="优选机构封面", currentStage="cover", processed=min(processed, total))
+                self._save(ident, data)
+                if client is None and bool(self.app.models.public().get("configured")):
+                    try:
+                        client = self.app.models.client()
+                    except Exception:
+                        client = None
+                self._refresh_auto_cover(ident, data, client=client, probed=probed)
+            except Exception:
+                pass
+
             # Finalize status.
             now = time.time()
             data.update(
@@ -666,6 +694,45 @@ class MaterialPreparation:
                 if self.active_runs.get(ident) == run_id:
                     self.active_runs.pop(ident, None)
                     self.threads.pop(ident, None)
+
+    def _refresh_auto_cover(self, ident, data, *, client=None, probed=None):
+        """Select and persist an automatic representative cover without overriding manual selection."""
+        try:
+            value = self.app.library.get(ident)
+        except Exception:
+            return None
+        enabled_media = [
+            a for a in value.get("assets", [])
+            if a.get("current") and a.get("enabled") and a.get("kind") in MEDIA_KINDS
+        ]
+        if not enabled_media:
+            return None
+        # Respect explicit manual cover selection when the chosen asset is still enabled.
+        manual_id = value.get("coverAsset")
+        if manual_id and any(a["id"] == manual_id for a in enabled_media):
+            return None
+
+        from institution_cover import select_visual_cover
+
+        picked = select_visual_cover(self.app, value, data, client=client, probed=probed)
+        if not picked:
+            return None
+        with self.app.transaction():
+            latest = self.app.library.get(ident)
+            latest_enabled = [
+                a for a in latest.get("assets", [])
+                if a.get("current") and a.get("enabled") and a.get("kind") in MEDIA_KINDS
+            ]
+            latest_manual = latest.get("coverAsset")
+            if latest_manual and any(a["id"] == latest_manual for a in latest_enabled):
+                return None
+            if not any(a["id"] == picked["assetId"] for a in latest_enabled):
+                return None
+            latest["autoCover"] = picked
+            self.write(self.app.library.path(ident), latest)
+            if hasattr(self.app, "store"):
+                self.app.store.sync_institution(ident)
+        return picked
 
     def update_asset_analysis(self, ident, asset_id, *, description=None, motion=None):
         """Manually update one asset's visual summary and motion flag."""

@@ -2966,14 +2966,42 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "file":
                 return self.file(view_path)
             if kind == "thumb" and asset["kind"] in ("image", "video"):
-                thumb = self.app.library.path(ident).parent / "thumbnails" / (aid + ".jpg")
-                if not thumb.is_file():
+                query = parse_qs(urlsplit(self.path).query)
+                seek_sec = None
+                if asset["kind"] == "video":
+                    raw_t = query.get("t", [None])[0]
+                    if raw_t is not None:
+                        try:
+                            val = float(raw_t)
+                            if 0.0 <= val <= 36000.0:
+                                seek_sec = round(val, 2)
+                        except (TypeError, ValueError):
+                            seek_sec = None
+                thumb_name = f"{aid}_t{int(round(seek_sec * 1000))}.jpg" if (asset["kind"] == "video" and seek_sec is not None) else f"{aid}.jpg"
+                thumb = self.app.library.path(ident).parent / "thumbnails" / thumb_name
+                if not thumb.is_file() or thumb.stat().st_size == 0:
                     thumb.parent.mkdir(exist_ok=True)
+                    effective_seek = seek_sec
+                    if asset["kind"] == "video" and effective_seek is None:
+                        try:
+                            prep = getattr(self.app, "material_prep", None)
+                            prep_data = prep._load(ident) if prep else None
+                            entry = (prep_data.get("items") or {}).get(asset.get("sha256")) if isinstance(prep_data, dict) else None
+                            from institution_cover import recommended_thumb_time
+                            effective_seek = recommended_thumb_time(asset, entry)
+                        except Exception:
+                            effective_seek = None
+                        if effective_seek is None:
+                            effective_seek = 0.3
                     cmd = ["ffmpeg", "-v", "error", "-y"]
-                    if asset["kind"] == "video":
-                        cmd += ["-ss", "0.3"]
-                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=640:420:force_original_aspect_ratio=decrease", str(thumb)]
+                    if asset["kind"] == "video" and effective_seek is not None and effective_seek > 0:
+                        cmd += ["-ss", f"{effective_seek:.2f}"]
+                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", str(thumb)]
                     run_command(cmd, capture_output=True, timeout=30)
+                    # Fallback to first frame if seeking past EOF or odd container failed to emit a frame.
+                    if asset["kind"] == "video" and (not thumb.is_file() or thumb.stat().st_size == 0):
+                        fallback_cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", str(thumb)]
+                        run_command(fallback_cmd, capture_output=True, timeout=30)
                 return self.file(thumb)
             raise ValueError("不支持这种素材预览")
         if parts[2] == "style-demo" and len(parts) == 4:

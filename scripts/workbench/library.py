@@ -45,10 +45,10 @@ class Library:
     def public(self, value, detail=False):
         current = [a for a in value["assets"] if a["current"]]
         enabled = [a for a in current if a["enabled"]]
-        cover = next((a for a in enabled if a["id"] == value.get("coverAsset")), None) or next((a for a in enabled if a["kind"] == "image"), None) or next((a for a in enabled if a["kind"] == "video"), None)
         ident = value["id"]
         tasks = [t for t in self.app.tasks() if t.get("institutionId") == ident]
         from product_archive import product_deletion
+        from institution_cover import resolve_institution_cover
         completed_count = 0
         for task in tasks:
             rows = self.app.queue.for_task(task['id'])
@@ -57,11 +57,18 @@ class Library:
             completed_count += sum(not product_deletion(task, index) for index in indices)
         prep = getattr(self.app, "material_prep", None)
         prep_data = prep._load(ident) if prep else None
+        cover, cover_time, cover_focus_y = resolve_institution_cover(value, prep_data)
+        thumb_url = None
+        if cover:
+            thumb_url = f"/media/library/{ident}/{cover['id']}/thumb"
+            if cover.get("kind") == "video" and cover_time is not None:
+                thumb_url += f"?t={cover_time:.2f}"
         result = {k: value.get(k) for k in ("id", "name", "address", "description", "created", "updated", "revision", "reference", "coverAsset", "createdByName", "updatedByName")}
         result.update(counts={k: sum(a["kind"] == k for a in enabled) for k in ("video", "image", "text")},
                       fileCount=len(current), enabledCount=len(enabled), taskCount=len(tasks),
                       completedCount=completed_count,
-                      thumbnail=f"/media/library/{ident}/{cover['id']}/thumb" if cover else None)
+                      thumbnail=thumb_url,
+                      thumbnailFocusY=cover_focus_y)
         if prep:
             result["materialPrep"] = prep.summary(value, prep_data)
         result['completedCount']+=sum(len(a['results']) for a in self.app.archive.public() if a.get('institutionId')==ident and not any(t['id']==a['id'] for t in tasks))
