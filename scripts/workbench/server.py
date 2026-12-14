@@ -347,6 +347,8 @@ class App:
         from job_queue import avatar_concurrency_limit, heavy_concurrency_limit
         self.heavy_slot = threading.Semaphore(heavy_concurrency_limit())
         self.avatar_slot = threading.Semaphore(avatar_concurrency_limit())
+        from pipeline import _EngineWorkerPool
+        self.worker_pool = _EngineWorkerPool()
         self.active_requests = 0
         self.exiting = False
         self.lock_state = threading.local()
@@ -393,6 +395,17 @@ class App:
             self.library.bootstrap()
             self.queue.migrate()
             self.store.ensure_synced()
+
+    def reap_idle_workers(self):
+        pool = getattr(self, 'worker_pool', None)
+        if pool is not None:
+            return pool.reap_idle()
+        return 0
+
+    def shutdown_workers(self):
+        pool = getattr(self, 'worker_pool', None)
+        if pool is not None:
+            pool.shutdown_all()
 
     def exit_blocked(self):
         with self.transaction():
@@ -3163,6 +3176,7 @@ def pump_once(app, coordinator, last_errors=None):
         ('publish', app.publish.tick, False),
         ('coordinator', coordinator.tick, True),
         ('updater', app.updater.tick, False),
+        ('worker_reap', app.reap_idle_workers, False),
         ('gc', app.gc.tick, False),
     )
     for name, fn, check_draining in steps:
@@ -3263,7 +3277,7 @@ def serve(args):
         for ident in list(app.processes):
             app.cancel(ident)
         try:
-            app.pipeline.shutdown_workers()
+            app.shutdown_workers()
         except Exception:
             pass
         try:

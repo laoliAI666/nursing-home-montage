@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+import weakref
 
 STEPS = ['validate-plan', 'setup', 'content-review', 'preflight', 'voice', 'build',
          'avatars', 'provider-review', 'cutouts', 'cover', 'carve', 'check',
@@ -74,19 +75,100 @@ HEAVY_LOCAL_STEPS = frozenset({
     'voice', 'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
 })
 WORKER_HEAVY_ACTIONS = frozenset({'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify'})
+WORKER_BROWSER_ACTIONS = frozenset({'cover', 'cover-generate'})
 WORKER_LIGHT_ACTIONS = frozenset({
-    'validate-plan', 'setup', 'preflight', 'build', 'cover', 'cover-generate',
+    'validate-plan', 'setup', 'preflight', 'build',
     'carve', 'package', 'review-content', 'review-provider', 'review-contrast', 'review',
 })
 AVATAR_WAIT_SECONDS = 180
+DEFAULT_HEAVY_IDLE_TTL_SECONDS = 180.0
+DEFAULT_LIGHT_IDLE_TTL_SECONDS = 120.0
+DEFAULT_HEAVY_MAX_JOBS = 12
+DEFAULT_HEAVY_MAX_RSS_MB = 6144
+_POOL_ATTACH_LOCK = threading.RLock()
+_ATEXIT_LOCK = threading.Lock()
+_LIVE_POOLS = weakref.WeakSet()
+_ATEXIT_REGISTERED = False
+
+
+def _shutdown_live_pools():
+    for pool in list(_LIVE_POOLS):
+        try:
+            pool.shutdown_all()
+        except Exception:
+            pass
+
+
+def _ensure_pool_atexit():
+    global _ATEXIT_REGISTERED
+    with _ATEXIT_LOCK:
+        if not _ATEXIT_REGISTERED:
+            import atexit
+            atexit.register(_shutdown_live_pools)
+            _ATEXIT_REGISTERED = True
+
+
+def _env_int(name, default, *, minimum=0, maximum=16):
+    raw = str(os.environ.get(name) or '').strip()
+    if raw:
+        try:
+            return max(minimum, min(maximum, int(raw)))
+        except ValueError:
+            pass
+    return default
+
+
+def _env_float(name, default, *, minimum=0.0):
+    raw = str(os.environ.get(name) or '').strip()
+    if raw:
+        try:
+            return max(minimum, float(raw))
+        except ValueError:
+            pass
+    return default
+
+
+def _role_for_action(action):
+    if action in WORKER_HEAVY_ACTIONS:
+        return 'heavy'
+    if action in WORKER_BROWSER_ACTIONS:
+        return 'browser'
+    return 'light'
+
+
+def _process_rss_mb(pid):
+    """Best-effort current resident memory (MB) of a child worker process; returns None if unavailable."""
+    if not pid or pid <= 0:
+        return None
+    if sys.platform.startswith('linux'):
+        try:
+            for line in Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='ignore').splitlines():
+                if line.startswith('VmRSS:'):
+                    kb = int(line.split()[1])
+                    return kb / 1024.0
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.check_output(['ps', '-o', 'rss=', '-p', str(pid)], text=True, timeout=2).strip()
+            if out:
+                return int(out) / 1024.0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    return None
 
 
 class _ResidentWorker:
     """One persistent engine_worker.py process bound to a specific frozen engine."""
 
-    def __init__(self, cmd, cwd, env):
+    def __init__(self, cmd, cwd, env, *, engine_dir='', role='light'):
         self.cmd = list(cmd)
         self.cwd = str(cwd)
+        self.engine_dir = str(engine_dir)
+        self.role = str(role)
+        self.last_used = time.monotonic()
+        self.jobs_run = 0
         self.proc = subprocess.Popen(
             self.cmd,
             cwd=self.cwd,
@@ -112,17 +194,24 @@ class _ResidentWorker:
     def alive(self):
         return self.proc.poll() is None
 
-    def close(self):
-        if self.proc.poll() is None:
+    def request_quit(self):
+        if self.proc.poll() is None and self.proc.stdin:
             try:
-                if self.proc.stdin:
-                    self.proc.stdin.write('{"cmd":"quit"}\n')
-                    self.proc.stdin.flush()
-                    self.proc.wait(timeout=3)
+                self.proc.stdin.write('{"cmd":"quit"}\n')
+                self.proc.stdin.flush()
+            except Exception:
+                pass
+
+    def close(self, *, grace_seconds=3, quit_sent=False):
+        if self.proc.poll() is None:
+            if not quit_sent:
+                self.request_quit()
+            try:
+                self.proc.wait(timeout=max(0.1, grace_seconds))
             except Exception:
                 pass
         if self.proc.poll() is None:
-            stop_process(self.proc, grace_seconds=3)
+            stop_process(self.proc, grace_seconds=max(1, int(grace_seconds)))
         for fh in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             if fh is not None:
                 try:
@@ -131,52 +220,194 @@ class _ResidentWorker:
                     pass
 
 
-class _EngineWorkerPool:
-    """Thread-safe pool of resident engine_worker.py processes keyed by (engine_dir, role)."""
+def _close_workers(workers, *, grace_seconds=3):
+    live = [w for w in workers if w is not None]
+    if not live:
+        return
+    for w in live:
+        try:
+            w.request_quit()
+        except Exception:
+            pass
+    deadline = time.monotonic() + max(0.2, grace_seconds)
+    for w in live:
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            w.close(grace_seconds=remaining, quit_sent=True)
+        except Exception:
+            pass
 
-    def __init__(self):
+
+class _EngineWorkerPool:
+    """App-shared, bounded pool of resident engine_worker.py processes with idle TTL reaping.
+
+    Capacities are enforced globally per role across all engine directories so switching
+    frozen engines or running many videos never accumulates leaked processes.
+    """
+
+    def __init__(self, *, worker_factory=_ResidentWorker, clock=time.monotonic, rss_probe=_process_rss_mb):
         self._lock = threading.Lock()
+        # role -> list of (engine_dir_str, worker), ordered oldest -> newest (LRU at index 0)
         self._idle = {}
         self._active = set()
+        self._worker_factory = worker_factory
+        self._clock = clock
+        self._rss_probe = rss_probe
+        _ensure_pool_atexit()
+        _LIVE_POOLS.add(self)
+
+    def _should_recycle_on_release(self, role, worker):
+        if role != 'heavy':
+            return False
+        max_jobs = _env_int('MONTAGE_HEAVY_WORKER_MAX_JOBS', DEFAULT_HEAVY_MAX_JOBS, minimum=0, maximum=1000)
+        if max_jobs > 0 and getattr(worker, 'jobs_run', 0) >= max_jobs:
+            return True
+        max_rss_mb = _env_int('MONTAGE_HEAVY_WORKER_MAX_RSS_MB', DEFAULT_HEAVY_MAX_RSS_MB, minimum=0, maximum=65536)
+        if max_rss_mb > 0 and self._rss_probe is not None:
+            rss = self._rss_probe(getattr(worker, 'pid', None))
+            if rss is not None and rss >= max_rss_mb:
+                return True
+        return False
+
+    def _max_idle_for(self, role):
+        if role == 'heavy':
+            from job_queue import heavy_concurrency_limit
+            cap = heavy_concurrency_limit()
+            return min(cap, _env_int('MONTAGE_MAX_IDLE_HEAVY_WORKERS', 1, minimum=0, maximum=4))
+        if role == 'browser':
+            return _env_int('MONTAGE_MAX_IDLE_BROWSER_WORKERS', 1, minimum=0, maximum=2)
+        return _env_int('MONTAGE_MAX_IDLE_LIGHT_WORKERS', 2, minimum=0, maximum=4)
+
+    def _idle_ttl_for(self, role):
+        unified = str(os.environ.get('MONTAGE_WORKER_IDLE_TTL_SECONDS') or '').strip()
+        if unified:
+            return _env_float('MONTAGE_WORKER_IDLE_TTL_SECONDS', DEFAULT_HEAVY_IDLE_TTL_SECONDS, minimum=0.0)
+        if role == 'heavy':
+            return _env_float('MONTAGE_HEAVY_WORKER_IDLE_TTL_SECONDS', DEFAULT_HEAVY_IDLE_TTL_SECONDS, minimum=0.0)
+        return _env_float('MONTAGE_LIGHT_WORKER_IDLE_TTL_SECONDS', DEFAULT_LIGHT_IDLE_TTL_SECONDS, minimum=0.0)
+
+    def _collect_expired_locked(self, now):
+        to_close = []
+        for role, bucket in list(self._idle.items()):
+            ttl = self._idle_ttl_for(role)
+            kept = []
+            for eng, w in bucket:
+                if not w.alive():
+                    to_close.append(w)
+                elif ttl <= 0 or (now - getattr(w, 'last_used', now)) >= ttl:
+                    to_close.append(w)
+                else:
+                    kept.append((eng, w))
+            if kept:
+                self._idle[role] = kept
+            else:
+                self._idle.pop(role, None)
+        return to_close
 
     def borrow(self, engine_dir, role, cmd, cwd, env):
-        key = (str(Path(engine_dir).resolve()), str(role))
+        eng_key = str(Path(engine_dir).resolve())
+        role = str(role)
+        to_close = []
         with self._lock:
-            bucket = self._idle.get(key) or []
-            while bucket:
-                w = bucket.pop()
-                if w.alive():
-                    self._active.add(w)
-                    return w
-        w = _ResidentWorker(cmd, cwd, env)
+            now = self._clock()
+            to_close.extend(self._collect_expired_locked(now))
+            bucket = self._idle.get(role) or []
+            for idx in range(len(bucket) - 1, -1, -1):
+                eng, w = bucket[idx]
+                if eng == eng_key:
+                    bucket.pop(idx)
+                    if not bucket:
+                        self._idle.pop(role, None)
+                    if w.alive():
+                        w.last_used = now
+                        self._active.add(w)
+                        found = w
+                        break
+                    to_close.append(w)
+            else:
+                found = None
+                # Before spawning a new heavy/browser worker for a different engine,
+                # evict stale idle workers of the same role first to avoid double peak memory.
+                if role in ('heavy', 'browser') and bucket:
+                    for _, stale in bucket:
+                        to_close.append(stale)
+                    self._idle.pop(role, None)
+        if to_close:
+            _close_workers(to_close)
+        if found is not None:
+            return found
+        w = self._worker_factory(cmd, cwd, env, engine_dir=eng_key, role=role)
+        w.last_used = self._clock()
         with self._lock:
             self._active.add(w)
         return w
 
     def release(self, engine_dir, role, worker, *, healthy=True):
-        key = (str(Path(engine_dir).resolve()), str(role))
+        eng_key = str(Path(engine_dir).resolve())
+        role = str(role)
+        if healthy:
+            worker.jobs_run = getattr(worker, 'jobs_run', 0) + 1
+        recycle = bool(healthy and worker.alive() and self._should_recycle_on_release(role, worker))
+        to_close = []
         with self._lock:
+            now = self._clock()
             self._active.discard(worker)
-            if healthy and worker.alive():
-                max_idle = 1 if role == 'heavy' else 3
-                bucket = self._idle.setdefault(key, [])
-                if len(bucket) < max_idle:
-                    bucket.append(worker)
-                    return
-        worker.close()
+            to_close.extend(self._collect_expired_locked(now))
+            max_idle = self._max_idle_for(role)
+            ttl = self._idle_ttl_for(role)
+            if healthy and not recycle and worker.alive() and max_idle > 0 and ttl > 0:
+                worker.last_used = now
+                bucket = self._idle.setdefault(role, [])
+                bucket.append((eng_key, worker))
+                while len(bucket) > max_idle:
+                    _, evicted = bucket.pop(0)
+                    to_close.append(evicted)
+            else:
+                to_close.append(worker)
+        if to_close:
+            _close_workers(to_close)
+
+    def reap_idle(self, now=None):
+        with self._lock:
+            ts = self._clock() if now is None else now
+            to_close = self._collect_expired_locked(ts)
+        if to_close:
+            _close_workers(to_close)
+        return len(to_close)
+
+    def stats(self):
+        with self._lock:
+            return {
+                'active': len(self._active),
+                'idleByRole': {role: len(bucket) for role, bucket in self._idle.items()},
+                'idleTotal': sum(len(bucket) for bucket in self._idle.values()),
+            }
 
     def shutdown_all(self):
         with self._lock:
             workers = list(self._active)
             for bucket in self._idle.values():
-                workers.extend(bucket)
+                workers.extend(w for _, w in bucket)
             self._active.clear()
             self._idle.clear()
-        for w in workers:
-            try:
-                w.close()
-            except Exception:
-                pass
+        _close_workers(workers, grace_seconds=3)
+
+
+def get_shared_worker_pool(app):
+    """Return the single _EngineWorkerPool attached to `app`, creating it lazily once."""
+    pool = getattr(app, 'worker_pool', None)
+    if isinstance(pool, _EngineWorkerPool):
+        return pool
+    with _POOL_ATTACH_LOCK:
+        pool = getattr(app, 'worker_pool', None)
+        if isinstance(pool, _EngineWorkerPool):
+            return pool
+        pool = _EngineWorkerPool()
+        try:
+            setattr(app, 'worker_pool', pool)
+        except Exception:
+            pass
+        return pool
 
 
 def _rotate_log(path, keep=3):
@@ -263,9 +494,7 @@ class Pipeline:
     def __init__(self, app, read, write, invoke=None):
         self.app, self.read, self.write = app, read, write
         self.invoke_override = invoke
-        self._workers = _EngineWorkerPool()
-        import atexit
-        atexit.register(self._workers.shutdown_all)
+        self._workers = get_shared_worker_pool(app)
 
     def shutdown_workers(self):
         self._workers.shutdown_all()
@@ -386,7 +615,7 @@ class Pipeline:
         return None
 
     def _run_via_resident_worker(self, row, lease, action, entry, cli_tail, env, stdout, stderr, receipt, job):
-        role = 'heavy' if action in WORKER_HEAVY_ACTIONS else 'light'
+        role = _role_for_action(action)
         worker_cmd = self._worker_command(entry)
         if not worker_cmd:
             return None
@@ -546,7 +775,7 @@ class Pipeline:
                     entry is not None
                     and cli_tail is not None
                     and os.environ.get('MONTAGE_DISABLE_ENGINE_WORKER') != '1'
-                    and action in (WORKER_HEAVY_ACTIONS | WORKER_LIGHT_ACTIONS)
+                    and action in (WORKER_HEAVY_ACTIONS | WORKER_BROWSER_ACTIONS | WORKER_LIGHT_ACTIONS)
                 )
                 if use_worker:
                     w_res = self._run_via_resident_worker(row, lease, action, entry, cli_tail, env, stdout, stderr, receipt, job)
