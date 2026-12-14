@@ -545,10 +545,40 @@ function worksPagedToolbarHtml(pageItems) {
       <button type="button" data-action="works-view-mode" data-view="grid" class="${viewMode === 'grid' ? 'active' : ''}" aria-pressed="${viewMode === 'grid'}">${icon('grid')} 平铺</button>
       <button type="button" data-action="works-view-mode" data-view="list" class="${viewMode === 'list' ? 'active' : ''}" aria-pressed="${viewMode === 'list'}">${icon('text')} 列表</button>
     </div>
-    ${canDelete ? `<button type="button" class="danger-button" data-action="delete-selected-works" ${selectedCount ? '' : 'disabled'}>删除所选（${selectedCount}）</button>` : ''}
-    <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布所选（${selectedCount}）</button>
+    ${canDelete ? `<button type="button" class="danger-button" data-action="delete-selected-works" ${selectedCount ? '' : 'disabled'}>删除</button>` : ''}
+    <button type="button" class="secondary" data-action="download-selected-works" ${selectedCount ? '' : 'disabled'}>${icon('download')} 下载</button>
+    <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布</button>
     <a class="secondary" href="#publish">查看发布任务</a>
   </div>`;
+}
+
+async function downloadSelectedWorks(opener) {
+  const items = [...publishSelection.values()].filter(x => x && x.taskId && !x.deletionPending);
+  if (!items.length) {
+    notify('请先勾选要下载的成品', true);
+    return;
+  }
+  await busy(opener, async () => {
+    try {
+      const res = await api('/api/products/batch-download', {
+        items: items.map(x => ({
+          taskId: x.taskId,
+          index: Number(x.index),
+          version: x.version || '',
+        })),
+      });
+      const link = document.createElement('a');
+      link.href = res.downloadUrl;
+      if (res.filename) link.download = res.filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      setTimeout(() => link.remove(), 1000);
+      notify(res.count === 1 ? '已开始下载发布包' : `已开始打包下载 ${res.count} 条视频发布包`);
+    } catch (err) {
+      notify(err.message, true);
+    }
+  });
 }
 
 function openBatchDeleteWorks(opener) {
@@ -754,7 +784,7 @@ function paintPublishBatchesPaginated() {
     const hasFilter = st.status !== 'all' || st.platform || st.personId || st.q;
     host.innerHTML = emptyState(
       hasFilter ? '当前筛选下没有发布任务' : '还没有发布任务',
-      hasFilter ? '切换上方筛选条件或关键词查看全部发布记录。' : '前往成品库勾选视频成品，点击「一键发布所选」即可开始分发。',
+      hasFilter ? '切换上方筛选条件或关键词查看全部发布记录。' : '前往成品库勾选视频成品，点击「一键发布」即可开始分发。',
       hasFilter ? '' : `<a class="primary" href="#works">${icon('send')} 去成品库勾选发布</a>`
     );
     return;
@@ -959,6 +989,10 @@ document.addEventListener('click', e => {
     );
     items.forEach(x => publishSelection.set(x.key, x));
     paintWorksPaginated();
+    return;
+  }
+  if (action === 'download-selected-works') {
+    downloadSelectedWorks(btn);
     return;
   }
   if (action === 'delete-selected-works') {

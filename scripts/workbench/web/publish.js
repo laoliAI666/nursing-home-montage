@@ -535,7 +535,8 @@ function worksPublishToolbarHtml(visibleItems) {
     <label class="works-publish-check-all"><input type="checkbox" id="works-select-all-publish" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}><span>全选当前可发布（${publishable.length}）</span></label>
     <button type="button" class="text-button" data-action="select-unpublished-works" ${publishable.length ? '' : 'disabled'}>只选未发布</button>
     <span class="publish-bar-count" id="works-publish-selected-count">已勾选 ${selectedCount} 条成品</span>
-    <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布所选（${selectedCount}）</button>
+    <button type="button" class="secondary" data-action="download-selected-works" ${selectedCount ? '' : 'disabled'}>${icon('download')} 下载</button>
+    <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布</button>
     <a class="secondary" href="#publish">查看发布任务</a>
   </div>`;
 }
@@ -829,7 +830,7 @@ function publishBatchesHtml() {
       (pub.batches || []).length ? '当前筛选下没有发布任务' : '还没有发布任务',
       (pub.batches || []).length
         ? '切换上方筛选条件查看全部发布记录。'
-        : '前往成品库勾选视频成品，点击「一键发布所选」即可开始分发。',
+        : '前往成品库勾选视频成品，点击「一键发布」即可开始分发。',
       `<a class="primary" href="#works">${icon('send')} 去成品库勾选发布</a>`
     );
   }

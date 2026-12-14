@@ -7,8 +7,53 @@ import shutil
 import threading
 import time
 import uuid
+import zipfile
 
 MAX_BATCH_DELETE = 200
+MAX_BATCH_DOWNLOAD = 100
+
+
+def safe_package_name(title, fallback='养老院探访'):
+    safe = re.sub(r'[^\w\-\u3400-\u9fff（）()]', '_', str(title or fallback))[:70].strip('_')
+    return safe or fallback
+
+
+def write_batch_packages_zip(stream, entries):
+    """Stream one or more publish packages into a single ZIP without re-compressing media."""
+    if not entries:
+        raise ValueError('请先勾选要下载的成品')
+    single = len(entries) == 1
+    width = max(2, len(str(len(entries))))
+    with zipfile.ZipFile(stream, 'w', zipfile.ZIP_STORED, allowZip64=True) as archive:
+        for pos, entry in enumerate(entries, start=1):
+            safe = safe_package_name(entry.get('title'))
+            prefix = '' if single else f'{pos:0{width}d}_{safe}/'
+            video = entry.get('video')
+            cover = entry.get('cover')
+            copy_path = entry.get('copy_path')
+            copy_text = entry.get('copy_text')
+            package_zip = entry.get('package_zip')
+            if video and Path(video).is_file():
+                archive.write(Path(video), f'{prefix}{safe}.mp4')
+                if cover and Path(cover).is_file():
+                    archive.write(Path(cover), f'{prefix}{safe}_封面.png')
+                if copy_path and Path(copy_path).is_file():
+                    archive.write(Path(copy_path), f'{prefix}{safe}_发布文案.txt')
+                elif copy_text is not None:
+                    archive.writestr(f'{prefix}{safe}_发布文案.txt', str(copy_text).encode('utf-8'))
+            elif package_zip and Path(package_zip).is_file():
+                with zipfile.ZipFile(Path(package_zip), 'r') as src:
+                    for info in src.infolist():
+                        if info.is_dir():
+                            continue
+                        parts = [p for p in Path(info.filename).parts if p not in ('', '.', '..') and not p.startswith('/')]
+                        if not parts:
+                            continue
+                        member = '/'.join(parts)
+                        with src.open(info, 'r') as r, archive.open(f'{prefix}{member}', 'w') as w:
+                            shutil.copyfileobj(r, w, 256 * 1024)
+            else:
+                raise ValueError(f'成品「{entry.get("title") or safe}」文件缺失，无法打包下载')
 
 
 def sha(path):
@@ -973,6 +1018,148 @@ class ProductArchive:
                 self.app.update(ident, productDeletions={**deletions, str(index): 'deleted'})
             if hasattr(self.app, 'store'):
                 self.app.store.sync_archive(ident)
+
+    def resolve_package_entry(self, ident: str, index: int, version: str | None = None) -> dict:
+        """Resolve a single product's deliverable files for single or batch ZIP download."""
+        if not re.fullmatch(r'[a-f0-9]{12}', str(ident or '')) or isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError('所选成品参数无效')
+        ver = str(version or '').strip()
+        if ver and ver != 'original' and not re.fullmatch(r'[a-f0-9]{12}', ver):
+            raise ValueError('所选成品版本无效')
+
+        from publish_assets import publication_text
+
+        manifest_path = self.root / ident / 'manifest.json'
+        if manifest_path.is_file():
+            manifest = self.read(manifest_path, {}) or {}
+            ver_key = ver or (manifest.get('currentVersions') or {}).get(str(index), 'original')
+            product = next(
+                (p for p in manifest.get('products', []) if p.get('index') == index and p.get('version') == ver_key),
+                None,
+            )
+            if product is None and not ver:
+                candidates = [p for p in manifest.get('products', []) if p.get('index') == index]
+                product = candidates[-1] if candidates else None
+            if product is not None:
+                title = str(product.get('title') or manifest.get('title') or '养老院探访')
+                if manifest.get('workspace'):
+                    folder, ws_title = self.workspace_media(ident, index, product['version'])
+                    return {
+                        'taskId': ident,
+                        'index': index,
+                        'version': product['version'],
+                        'title': str(ws_title or title),
+                        'video': folder / 'final.mp4',
+                        'cover': folder / 'cover.png',
+                        'copy_path': folder / '发布文案.txt',
+                        'copy_text': None,
+                        'package_zip': None,
+                    }
+                prod_dir = self.root / ident / str(product['index']) / product['version']
+                if prod_dir.is_symlink() or not prod_dir.resolve().is_relative_to(self.root.resolve()):
+                    raise ValueError('成品路径无效')
+                video = prod_dir / 'final.mp4'
+                cover = prod_dir / 'cover.png'
+                copy_path = prod_dir / '发布文案.txt'
+                pkg = prod_dir / '发布包.zip'
+                for p in (video, cover, copy_path, pkg):
+                    if p.is_symlink():
+                        raise ValueError('成品路径无效')
+                if video.is_file():
+                    copy_text = None
+                    if not copy_path.is_file():
+                        copy_path = None
+                        pub_doc = self.read(self.root / ident / str(index) / 'publication.json', {}) or {}
+                        if pub_doc:
+                            copy_text = publication_text(pub_doc)
+                        else:
+                            copy_text = publication_text({'title': title})
+                    return {
+                        'taskId': ident,
+                        'index': index,
+                        'version': product['version'],
+                        'title': title,
+                        'video': video,
+                        'cover': cover if cover.is_file() else None,
+                        'copy_path': copy_path,
+                        'copy_text': copy_text,
+                        'package_zip': None,
+                    }
+                if pkg.is_file():
+                    return {
+                        'taskId': ident,
+                        'index': index,
+                        'version': product['version'],
+                        'title': title,
+                        'video': None,
+                        'cover': None,
+                        'copy_path': None,
+                        'copy_text': None,
+                        'package_zip': pkg,
+                    }
+                raise ValueError(f'成品「{title}」的文件缺失，请刷新后重试')
+
+        # Fallback: completed task product not yet migrated into archive manifest
+        task = self.app.task(ident)
+        if not 0 <= index < int(task.get('count') or 0) or product_deletion(task, index):
+            raise ValueError('所选成品不存在或已删除，请刷新成品库后重试')
+        ws = self.app.edits.workspace_media(ident, index, ver or None)
+        if ws is not None:
+            folder, ws_title = ws
+            return {
+                'taskId': ident,
+                'index': index,
+                'version': ver or 'original',
+                'title': str(ws_title or task.get('title') or '养老院探访'),
+                'video': folder / 'final.mp4',
+                'cover': folder / 'cover.png',
+                'copy_path': folder / '发布文案.txt',
+                'copy_text': None,
+                'package_zip': None,
+            }
+        _, job, video, _, edition = self.app.edits.current(ident, index, ver or None)
+        root = Path(edition['job']) if edition['id'] != 'original' else job
+        if not Path(video).is_file():
+            raise ValueError('所选成品视频文件缺失，请刷新后重试')
+        cover = self.app.edits.media(ident, index, 'cover', edition['id'])
+        plan = self.read(root / 'plan.json', {}) or {}
+        pub = plan.get('publication') or {}
+        title = str(pub.get('title') or task.get('title') or '养老院探访')
+        return {
+            'taskId': ident,
+            'index': index,
+            'version': edition['id'],
+            'title': title,
+            'video': Path(video),
+            'cover': Path(cover) if cover and Path(cover).is_file() else None,
+            'copy_path': None,
+            'copy_text': publication_text({**pub, 'title': title}),
+            'package_zip': None,
+        }
+
+    def resolve_batch_download_items(self, items) -> list[dict]:
+        """Validate and resolve a batch of selected products for ZIP download."""
+        if not isinstance(items, list) or not items:
+            raise ValueError('请先勾选要下载的成品')
+        if len(items) > MAX_BATCH_DOWNLOAD:
+            raise ValueError(f'单次最多下载 {MAX_BATCH_DOWNLOAD} 条成品，请分批操作')
+        targets = []
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError('所选成品参数无效')
+            ident = str(item.get('taskId') or '')
+            index = item.get('index')
+            ver = str(item.get('version') or '').strip()
+            if not re.fullmatch(r'[a-f0-9]{12}', ident) or isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                raise ValueError('所选成品参数无效')
+            if ver and ver != 'original' and not re.fullmatch(r'[a-f0-9]{12}', ver):
+                raise ValueError('所选成品版本无效')
+            key = (ident, index, ver)
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+        return [self.resolve_package_entry(ident, index, ver or None) for ident, index, ver in targets]
 
     def delete_products(self, items):
         """Delete many products one by one; a failing item never blocks the rest."""

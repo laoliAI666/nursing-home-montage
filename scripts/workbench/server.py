@@ -352,6 +352,8 @@ class App:
         self.active_requests = 0
         self.exiting = False
         self.lock_state = threading.local()
+        self._download_tickets = {}
+        self._download_tickets_lock = threading.Lock()
         self.processes = {}
         self.service_mode = 'standalone'
         self.workbench_host = workbench_host
@@ -1646,6 +1648,53 @@ class App:
         current = read(self.edits.root / "reference/0/current.json", {}).get("version", "original")
         return {"available": path.is_file(), "title": "已认可的项目样片" if current == "original" else "项目样片 · 封面修改版", "duration": delivery.get("durationSeconds"), "video": "/media/video/reference/0/video?version=" + current, "cover": "/media/video/reference/0/cover?version=" + current, "package": "/media/video/reference/0/package?version=" + current, "currentVersion": current}
 
+    def create_batch_download_ticket(self, user_id: str, items) -> dict:
+        from product_archive import safe_package_name
+        entries = self.archive.resolve_batch_download_items(items)
+        normalized = [
+            {"taskId": e["taskId"], "index": e["index"], "version": e["version"]}
+            for e in entries
+        ]
+        if len(entries) == 1:
+            filename = f"{safe_package_name(entries[0]['title'])}_发布包.zip"
+        else:
+            stamp = time.strftime("%Y%m%d_%H%M", time.localtime())
+            filename = f"视频发布包_共{len(entries)}条_{stamp}.zip"
+        ticket = uuid.uuid4().hex
+        now = time.time()
+        with self._download_tickets_lock:
+            expired = [k for k, v in self._download_tickets.items() if v["expiresAt"] <= now]
+            for k in expired:
+                self._download_tickets.pop(k, None)
+            while len(self._download_tickets) >= 64:
+                oldest = min(self._download_tickets.items(), key=lambda kv: kv[1]["createdAt"])[0]
+                self._download_tickets.pop(oldest, None)
+            self._download_tickets[ticket] = {
+                "userId": str(user_id or ""),
+                "items": normalized,
+                "filename": filename,
+                "count": len(entries),
+                "createdAt": now,
+                "expiresAt": now + 300.0,
+            }
+        return {
+            "ticket": ticket,
+            "downloadUrl": f"/api/products/batch-download/{ticket}",
+            "count": len(entries),
+            "filename": filename,
+        }
+
+    def get_batch_download_ticket(self, ticket: str, user_id: str) -> dict:
+        now = time.time()
+        with self._download_tickets_lock:
+            expired = [k for k, v in self._download_tickets.items() if v["expiresAt"] <= now]
+            for k in expired:
+                self._download_tickets.pop(k, None)
+            entry = self._download_tickets.get(ticket)
+        if not entry or entry["userId"] != str(user_id or ""):
+            raise ValueError("下载链接已失效，请重新勾选后点击下载")
+        return entry
+
 
 DELETE_KIND_PERMS = {
     "institution": "library.delete",
@@ -2060,6 +2109,12 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/publish/state":
                 self.require_perm(actor, "publish.read")
                 return self.reply(200, self.app.store.publish_overview_for_state(15))
+            match = re.fullmatch(r"/api/products/batch-download/([a-f0-9]{32})", url.path)
+            if match:
+                self.require_perm(actor, "works.read")
+                ticket_info = self.app.get_batch_download_ticket(match[1], actor.user_id)
+                entries = self.app.archive.resolve_batch_download_items(ticket_info["items"])
+                return self.batch_package_file(entries, ticket_info["filename"])
             match = re.fullmatch(r"/api/products/(reference|[a-f0-9]{12})/(\d+)/detail", url.path)
             if match:
                 self.require_any_perm(actor, "works.read", "tasks.read")
@@ -2332,7 +2387,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, Management(self.app, read, write).dispatch(action, v))
                 return self.reply(200, Management(self.app, read, write).dispatch(action, v))
 
-            # Works deletion
+            # Works batch download & deletion
+            if url.path == '/api/products/batch-download':
+                self.require_perm(actor, "works.read")
+                info = self.app.create_batch_download_ticket(actor.user_id, v.get('items'))
+                self.app.auth.log_audit(actor, action="works.download", resource_type="product", resource_id=f"batch:{info['count']}", summary=f"打包下载 {info['count']} 条成品发布包", detail={"count": info["count"], "filename": info["filename"]}, ip=ip)
+                return self.reply(200, info)
             if url.path == '/api/products/batch-delete':
                 self.require_perm(actor, "works.delete")
                 if v.get('confirm') is not True:
@@ -2991,6 +3051,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Disposition', "attachment; filename*=UTF-8''"+quote('发布包.zip'))
+            self.end_headers()
+            try:
+                shutil.copyfileobj(stream, self.wfile, 256 * 1024)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def batch_package_file(self, entries, filename):
+        from tempfile import TemporaryFile
+        from urllib.parse import quote
+        from product_archive import write_batch_packages_zip
+        tmp_dir = self.app.data / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryFile(dir=tmp_dir) as stream:
+            write_batch_packages_zip(stream, entries)
+            size = stream.tell()
+            stream.seek(0)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/zip')
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Disposition', f'attachment; filename="packages.zip"; filename*=UTF-8\'\'{quote(filename)}')
             self.end_headers()
             try:
                 shutil.copyfileobj(stream, self.wfile, 256 * 1024)
