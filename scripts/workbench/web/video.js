@@ -17,11 +17,11 @@ renderCreate = function () {
   const group = count.closest('.form-row');
   group.insertAdjacentHTML(
     'afterend',
-    '<details class="per-video-preferences" id="per-video-preferences"><summary>为每条视频补充偏好 <span>可选</span></summary><p class="form-help">单条要求优先于整批偏好；未填写的部分仍按整批偏好制作。</p><div id="video-preference-fields"></div></details>'
+    '<details class="per-video-preferences" id="per-video-preferences"><summary>为每条视频补充偏好 <span>可选</span></summary><p class="form-help">可为每条视频单独指定内容重点；留空则按机构资料与所选口播写法自动制作。</p><div id="video-preference-fields"></div></details>'
   );
   const paint = () => {
     $('#video-preference-fields').innerHTML = Array.from({ length: Number(count.value) }, (_, i) =>
-      `<div class="form-group"><label class="field-label" for="video-pref-${i}">第 ${i + 1} 条视频的偏好</label><textarea id="video-pref-${i}" data-video-preference="${i}" rows="2" placeholder="留空沿用整批偏好。例如：这一条着重展示花园散步，封面突出户外生活，口播从子女关心的问题切入。">${E(createDraft.videoPreferences?.[i] || '')}</textarea></div>`
+      `<div class="form-group"><label class="field-label" for="video-pref-${i}">第 ${i + 1} 条视频的偏好</label><textarea id="video-pref-${i}" data-video-preference="${i}" rows="2" placeholder="留空按机构资料与所选口播写法自动制作。例如：这一条着重展示花园散步，封面突出户外生活，口播从子女关心的问题切入。">${E(createDraft.videoPreferences?.[i] || '')}</textarea></div>`
     ).join('');
   };
   paint();
@@ -55,7 +55,7 @@ renderTask = function () {
   if (brief) {
     brief.insertAdjacentHTML(
       'beforeend',
-      `<h3>逐条偏好</h3>${(t.videoPreferences || []).map((text, i) => `<p>第 ${i + 1} 条：${E(text || '沿用整批偏好与默认规范')}</p>`).join('')}`
+      `<h3>逐条偏好</h3>${(t.videoPreferences || []).map((text, i) => `<p>第 ${i + 1} 条：${E(text || '按机构资料与默认规范制作')}</p>`).join('')}`
     );
   }
 };

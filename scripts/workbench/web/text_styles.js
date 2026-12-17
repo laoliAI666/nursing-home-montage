@@ -943,11 +943,11 @@
     const form = $('#create-form');
     if (!form || !textStylesList().length) return;
     if ($('#batch-text-style-group', form)) return;
-    const reqGroup = $('#requirements', form)?.closest('.form-group');
+    const anchorGroup = $('#requirements', form)?.closest('.form-group') || $('#institution-select', form)?.closest('.form-group');
     const holder = document.createElement('div');
     holder.className = 'form-group';
     holder.id = 'batch-text-style-group';
-    if (reqGroup) reqGroup.insertAdjacentElement('afterend', holder);
+    if (anchorGroup) anchorGroup.insertAdjacentElement('afterend', holder);
     else form.insertAdjacentElement('afterbegin', holder);
     renderBatchTextStyleBox(holder);
   };
