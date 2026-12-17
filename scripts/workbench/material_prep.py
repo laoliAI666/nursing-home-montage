@@ -66,6 +66,38 @@ class MaterialPreparation:
     def is_running(self, ident):
         return self._is_thread_alive(ident)
 
+    def forget_institution(self, ident):
+        """Drop in-memory preparation handles after an institution directory has been deleted."""
+        with self.lock:
+            thread = self.threads.get(ident)
+            if not (thread and thread.is_alive()):
+                self.threads.pop(ident, None)
+                self.active_runs.pop(ident, None)
+
+    def prune_deleted_asset(self, ident, value, deleted_sha):
+        """Remove unreferenced cached analysis for a deleted asset and refresh prep status."""
+        if not ident or not self._path(ident).is_file():
+            return
+        data = self._load(ident)
+        changed = False
+        remaining_assets = value.get("assets") or []
+        if deleted_sha and not any(a.get("sha256") == deleted_sha for a in remaining_assets):
+            if deleted_sha in data["items"]:
+                data["items"].pop(deleted_sha, None)
+                changed = True
+        enabled = [a for a in remaining_assets if a.get("current") and a.get("enabled")]
+        if not self._is_thread_alive(ident):
+            if not enabled:
+                if data.get("status") != "idle" or data.get("error"):
+                    data.update(status="idle", total=0, processed=0, currentName="", currentStage="", error=None, needsModel=False)
+                    changed = True
+            elif all(self._asset_ready(a, data["items"].get(a["sha256"])) for a in enabled):
+                if data.get("status") != "ready" or data.get("error"):
+                    data.update(status="ready", total=len(enabled), processed=len(enabled), error=None, needsModel=False, completedAt=data.get("completedAt") or time.time())
+                    changed = True
+        if changed:
+            self._save(ident, data)
+
     def _asset_ready(self, asset, entry):
         if not isinstance(entry, dict):
             return False

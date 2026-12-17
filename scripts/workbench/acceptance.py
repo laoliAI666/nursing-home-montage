@@ -202,16 +202,21 @@ class Acceptance:
             release_input = source == frozen and source.is_dir() and bool(task.get('materialSnapshot')) and bool(task.get('institutionId'))
             introduction = None
             if release_input:
-                for asset in task['materialSnapshot']:
-                    _, stored = self.app.library.asset(task['institutionId'], asset['id'])
-                    if digest(stored) != asset['sha256']:
-                        raise ValueError('资料库中的原版本不完整，暂不清理任务资料副本')
-                intro_file = next(iter(source.glob('000_机构资料_*.txt')), None)
-                introduction = intro_file.read_text(encoding='utf-8') if intro_file else task.get('materialIntroduction')
-                if introduction is None:
+                try:
+                    for asset in task['materialSnapshot']:
+                        _, stored = self.app.library.asset(task['institutionId'], asset['id'])
+                        if digest(stored) != asset['sha256']:
+                            release_input = False
+                            break
+                except (ValueError, OSError):
                     release_input = False
-                else:
-                    roots.append(source)
+                if release_input:
+                    intro_file = next(iter(source.glob('000_机构资料_*.txt')), None)
+                    introduction = intro_file.read_text(encoding='utf-8') if intro_file else task.get('materialIntroduction')
+                    if introduction is None:
+                        release_input = False
+                    else:
+                        roots.append(source)
             files = self.inventory(roots, keep)
             retained = [{'path': str(p), 'sha256': digest(p)} for p in sorted(keep) if p.is_file()]
             # Do not break a different unfinished project that links to this job.

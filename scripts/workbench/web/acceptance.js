@@ -265,6 +265,7 @@ async function openDelete(items, opener) {
           await refresh(false);
           d.close();
           if (route === 'task' && !state.tasks.some(t => t.id === selectedTask)) setRoute('tasks');
+          else if (route === 'institution' && !findInstitution(location.hash.split('/')[1])) setRoute('library');
           else render();
           notify(first.kind === 'task' ? '已提交后台清理，成品会保留在成品库' : '已删除所选资料');
         } catch (err) {

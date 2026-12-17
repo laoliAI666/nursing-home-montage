@@ -122,6 +122,7 @@ async function renderCoverEdit(detail) {
     const institution = findInstitution(instId) || state.institutions.find(x => x.reference && page.id === 'reference');
     const assets = institution ? (await api('/api/library/' + institution.id)).assets.filter(a => ['image', 'video'].includes(a.kind)) : [];
     if (videoPage !== page) return;
+    coverInput.photos = coverInput.photos.map(id => (id && assets.some(a => a.id === id)) ? id : '');
     const coverStyles = state.styles?.covers || [];
     const initialTemplate = draft.template || payload.template || 'teal-adaptive';
     const initial = { header_text: draft.header_text ?? payload.header_text ?? '养老院探访', title: draft.title ?? payload.title, highlights: draft.highlights ?? payload.highlights, labels: draft.labels ?? payload.labels, template: initialTemplate };

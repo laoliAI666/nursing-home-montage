@@ -88,15 +88,29 @@ class Management:
         pending = [x for x in rows if x['status'] in ('queued','assigned','running','stopping','needs_input') or not x.get('settled')]
         tasks = self.app.tasks()
         active_ids = {x['taskId'] for x in pending}
-        active_ids.update(t['id'] for t in tasks if t['status'] in ('queued','running','stopping','needs_input'))
+        active_ids.update(
+            t['id'] for t in tasks
+            if t['status'] in ('queued','running','stopping','needs_input')
+            or t.get('cleanupStatus') in ('queued','running')
+        )
         active = [t for t in tasks if t['id'] in active_ids]
         if kind in ('task','video') and (ident if kind == 'task' else parent) in active_ids:
             return '仍在排队、制作或等待处理，请先结束该任务'
         if kind=='person' and not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',ident):return '人物标识无效'
-        if kind=='institution' and any(t.get('institutionId')==ident for t in tasks):return '仍有关联任务使用这家机构的资料，请先删除关联任务；成品会保留'
-        if kind=='asset' and any(a.get('id')==ident for t in tasks for a in t.get('materialSnapshot',[])):return '已有任务仍引用这个素材版本，请先删除关联任务'
-        if kind in ('institution','asset') and any(t.get('institutionId') == (ident if kind == 'institution' else parent) for t in active):
-            return '当前有任务正在使用这家机构的资料'
+        if kind in ('institution', 'asset'):
+            target_inst = ident if kind == 'institution' else parent
+            prep = getattr(self.app, 'material_prep', None)
+            if prep and prep.is_running(target_inst):
+                return '正在后台整理这家机构的素材，请等待整理完成后再删除'
+            if kind == 'asset':
+                ref_active = next((t for t in active if any(a.get('id') == ident for a in t.get('materialSnapshot', []))), None)
+                if ref_active:
+                    label = ref_active.get('title') or ref_active['id']
+                    return f'进行中的任务「{label}」正在使用这个素材，请等任务结束或停止后再删除'
+            inst_active = next((t for t in active if t.get('institutionId') == target_inst), None)
+            if inst_active:
+                label = inst_active.get('title') or inst_active['id']
+                return f'进行中的任务「{label}」正在使用这家机构的资料，请等任务结束或停止后再删除'
         cfg = self.app.pc.load()
         if kind == 'person':
             training = getattr(self.app, 'voice_training', None)
@@ -144,8 +158,14 @@ class Management:
             folder = self.app.data / 'delete-previews'
             self.app.ensure_dir(folder)
             self.write(folder / (token+'.json'), {'expires':time.time()+600, 'values':values,'items':items})
-            return {'token':token,'items':items,'canDelete':not any(x['blocked'] for x in items),
-                    'notice':('删除后在后台清理任务工程、缓存、日志及任务记录。全部成品版本、封面和发布包独立保留在成品库；原始素材不受影响。任务数据无法恢复。' if values.get('kind')=='task' else '删除所选资料及工作台保存的副本，原始外部文件与已完成成品保留。此操作无法恢复。')}
+            kind = values.get('kind')
+            if kind == 'task':
+                notice = '删除后在后台清理任务工程、缓存、日志及任务记录。全部成品版本、封面和发布包独立保留在成品库；原始素材不受影响。任务数据无法恢复。'
+            elif kind in ('institution', 'asset'):
+                notice = '删除所选资料及工作台保存的副本，原始外部文件、历史任务记录与已完成成品保留。此操作无法恢复。'
+            else:
+                notice = '删除所选资料及工作台保存的副本，原始外部文件与已完成成品保留。此操作无法恢复。'
+            return {'token':token,'items':items,'canDelete':not any(x['blocked'] for x in items), 'notice':notice}
 
     def delete(self, token):
         if not isinstance(token,str) or len(token)!=48 or any(c not in '0123456789abcdef' for c in token): raise ValueError('请先预览删除范围')
@@ -164,22 +184,41 @@ class Management:
     def remove_catalog(self,item):
         kind,ident,parent=item['kind'],item['id'],item['parent']
         if kind=='institution':
+            reason = self.blocked('institution', ident, '')
+            if reason:
+                raise ValueError(reason)
             self.app.archive.remove_tree(self.app.library.path(ident).parent)
+            prep = getattr(self.app, 'material_prep', None)
+            if prep and hasattr(prep, 'forget_institution'):
+                prep.forget_institution(ident)
             if hasattr(self.app, 'store'):
                 self.app.store.sync_institution(ident)
         elif kind=='asset':
+            reason = self.blocked('asset', ident, parent)
+            if reason:
+                raise ValueError(reason)
             value=self.app.library.get(parent)
             asset=next(a for a in value['assets'] if a['id']==ident)
-            # Historical snapshots may need this version after acceptance.
-            if any(a['id']==ident for t in self.app.tasks() for a in t.get('materialSnapshot',[])):
-                raise ValueError('已有任务仍引用这个素材版本，请先删除关联任务')
             _,path=self.app.library.asset(parent,ident)
             if path.is_symlink() or path.resolve().parent!=(self.app.library.path(parent).parent/'assets').resolve():raise ValueError('素材路径无效')
             path.unlink(missing_ok=True)
             value['assets']=[a for a in value['assets'] if a['id']!=ident]
-            for versions in value.get('sourceVersions',{}).values():versions.pop(asset['name'],None)
+            if value.get('coverAsset') == ident:
+                value.pop('coverAsset', None)
+            auto_cover = value.get('autoCover')
+            if isinstance(auto_cover, dict) and auto_cover.get('assetId') == ident:
+                value.pop('autoCover', None)
+            if not any(a.get('current') and a.get('name') == asset['name'] for a in value['assets']):
+                for versions in value.get('sourceVersions',{}).values():versions.pop(asset['name'],None)
             self.app.library.commit(value,'删除素材：'+asset['name'])
-            (self.app.library.path(parent).parent/'thumbnails'/(ident+'.jpg')).unlink(missing_ok=True)
+            thumb_dir = self.app.library.path(parent).parent/'thumbnails'
+            if thumb_dir.is_dir():
+                (thumb_dir/(ident+'.jpg')).unlink(missing_ok=True)
+                for extra_thumb in thumb_dir.glob(ident+'_t*.jpg'):
+                    extra_thumb.unlink(missing_ok=True)
+            prep = getattr(self.app, 'material_prep', None)
+            if prep and hasattr(prep, 'prune_deleted_asset'):
+                prep.prune_deleted_asset(parent, value, asset.get('sha256'))
         elif kind=='person':
             if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',ident):raise ValueError('人物标识无效')
             cfg=self.app.pc.load();cfg['people'].pop(ident)
