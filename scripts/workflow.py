@@ -370,9 +370,18 @@ _DIALECT_NUMERAL_PHONEMES = {
 _NUMERAL_CHARS = frozenset(_DIALECT_NUMERAL_PHONEMES.keys())
 
 
+def _strip_thousand_commas(text):
+    s = str(text or '')
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', s)
+    return s
+
+
 def _extract_numeral_tokens(raw_text):
     """Extract normalized numeral tokens while ignoring colloquial non-quantitative '一X' idioms."""
-    raw = strip_parenthetical(raw_text or '').replace('〇', '零')
+    raw = _strip_thousand_commas(strip_parenthetical(raw_text or '')).replace('〇', '零')
     arabic_re = re.compile(r'\d{4}(?=年)|\d+\.\d+|\d+')
     # 1) Explicit Arabic numbers converted to spoken Chinese numerals.
     arabic_spoken = []
@@ -1059,6 +1068,7 @@ def _transcribe_snippet_for_numeral_check(clip_path, sent, cfg):
 
 def _numeral_token_matches_recognized(exp_tok, rec_text, *, dialect=''):
     """Check whether expected spoken numeral token appears in recognized snippet (with dialect phonetic tolerance)."""
+    rec_text = _strip_thousand_commas(rec_text)
     arabic_act, act_tokens, act_raw = _extract_numeral_tokens(rec_text)
     all_act = list(dict.fromkeys([*arabic_act, *act_tokens, *act_raw]))
     if exp_tok in all_act:
