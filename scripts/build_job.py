@@ -513,7 +513,7 @@ def build(job):
                 copy_asset(working_src,dest)
             is_fb = bool(s.get('isFallback'))
             match_kind = s.get('match') or ('context' if is_fb else None)
-            shot={'id':f'shot-{len(shots):02}','asset':str(dest.relative_to(job)),'sourceSha256':row['sha256'],'start':st,'end':end,'duration':end-st,'sourceStart':src_start,'positionY':s.get('positionY',50),'description':s['description'],'sentenceIndex':si}
+            shot={'id':f'shot-{len(shots):02}','asset':str(dest.relative_to(job)),'start':st,'end':end,'duration':end-st,'sourceStart':src_start,'positionY':s.get('positionY',50),'description':s['description'],'sentenceIndex':si}
             if match_kind:
                 shot['match'] = match_kind
             if is_fb:
