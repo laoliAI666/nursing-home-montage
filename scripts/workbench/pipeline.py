@@ -426,7 +426,7 @@ class _EngineWorkerPool:
                 healthy = False
             finally:
                 if worker is not None:
-                    self.release(worker, healthy=healthy)
+                    self.release(engine_dir, role, worker, healthy=healthy)
                 with self._lock:
                     self._warming_roles.discard(warm_key)
 

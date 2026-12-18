@@ -976,17 +976,37 @@ def _transcribe_funasr_segments(audio, cfg):
     return [{'start': words[0]['start'], 'end': words[-1]['end'], 'text': raw_text, 'words': words}]
 
 
+_CRITICAL_FACT_NUMERAL_RE = re.compile(
+    r'(?:\d{4}(?=年)|\d+\.\d+|\d+)'
+    r'|[零一二两三四五六七八九十百千万亿点]+(?=(?:张床|张|床位|床|元|块|万|千|百|米|公里|千米|号线|路|层|楼|栋|号|年|月|日|天|小时|分钟|平米|平方米|平方|亩|人|位|家|间|室|甲|级|折|岁))'
+)
+
+
 def extract_critical_numeral_sentences(text):
-    """Return list of (sentence_text, expected_numerals) for sentences with factual numbers (beds, prices, transit, medical)."""
+    """Return list of (sentence_text, expected_numerals) for sentences with genuine quantitative/factual numbers."""
     found = []
     for sent in [s.strip() for s in re.split(r'(?<=[。！？!?；;])', str(text or '')) if s.strip()]:
-        has_num = bool(_NUMERAL_HINT_RE.search(sent))
+        raw = strip_parenthetical(sent).replace('〇', '零')
+        matches = list(_CRITICAL_FACT_NUMERAL_RE.finditer(raw))
+        if not matches:
+            continue
         has_ctx = bool(_CRITICAL_CONTEXT_RE.search(sent)) or bool(re.search(r'[0-9０-９]', sent))
-        if has_num and has_ctx:
-            arabic_spoken, tokens, _ = _extract_numeral_tokens(sent)
-            merged = list(dict.fromkeys([t for t in [*arabic_spoken, *tokens] if t]))
-            if merged:
-                found.append((sent, merged))
+        if not has_ctx:
+            continue
+        merged = []
+        for m in matches:
+            tok = m.group(0)
+            if re.fullmatch(r'\d{4}', tok) and raw[m.end():m.end() + 1] == '年':
+                spoken = spoken_characters(tok + '年')[:-1]
+            elif re.search(r'\d', tok):
+                spoken = spoken_characters(tok)
+            else:
+                spoken = tok
+            spoken = spoken.replace('两', '二').strip('点')
+            if spoken and spoken not in merged:
+                merged.append(spoken)
+        if merged:
+            found.append((sent, merged))
     return found
 
 
@@ -1021,7 +1041,7 @@ def _get_cached_whisper_model(cfg):
 
 
 def _transcribe_snippet_for_numeral_check(clip_path, sent, cfg):
-    """Fast targeted ASR transcription on a 3-6s clip with strong contextual prompt."""
+    """Fast independent targeted ASR transcription on a 3-6s clip without leaking expected numerals into prompt."""
     from opencc import OpenCC
     cc = OpenCC('t2s')
     model = _get_cached_whisper_model(cfg)
@@ -1031,7 +1051,8 @@ def _transcribe_snippet_for_numeral_check(clip_path, sent, cfg):
         beam_size=5,
         word_timestamps=False,
         vad_filter=False,
-        initial_prompt=sent[:40] or None,
+        condition_on_previous_text=False,
+        initial_prompt=None,
     )
     return ''.join(cc.convert(s.text) for s in parts)
 
@@ -1077,12 +1098,13 @@ def _numeral_token_matches_recognized(exp_tok, rec_text, *, dialect=''):
 
 def _locate_numeral_subspan_in_clean_sentence(s_clean, exp_nums):
     """Find minimal [start_idx, end_idx) inside s_clean covering all expected numeral tokens (with small context)."""
+    norm_clean = s_clean.replace('两', '二')
     lo = None
     hi = None
     for tok in exp_nums:
         if not tok:
             continue
-        idx = s_clean.find(tok)
+        idx = norm_clean.find(tok.replace('两', '二'))
         if idx >= 0:
             lo = idx if lo is None else min(lo, idx)
             hi = (idx + len(tok)) if hi is None else max(hi, idx + len(tok))
@@ -1128,9 +1150,10 @@ def verify_critical_numeral_snippets(audio, text, segments, cfg, out, *, only_se
             continue
         # Never truncate before the numeral span ends; cap only runaway pathological spans at 18s.
         clip_dur = min(18.0, span_dur)
+        # Place -ss after -i for sample-accurate MP3 seeking (prevents 1-2s bitrate-estimate drift).
         clip_path = snippet_dir / f'num-{idx:02d}.wav'
-        run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{t0:.3f}', '-t', f'{clip_dur:.3f}',
-             '-i', str(audio), '-vn', '-ar', '16000', '-ac', '1', str(clip_path)])
+        run(['ffmpeg', '-y', '-v', 'error', '-i', str(audio), '-ss', f'{t0:.3f}', '-t', f'{clip_dur:.3f}',
+             '-vn', '-ar', '16000', '-ac', '1', str(clip_path)])
         try:
             prompt_hint = s_clean[sub_lo:sub_hi][:40] or sent[:40]
             recognized = _transcribe_snippet_for_numeral_check(clip_path, prompt_hint, cfg)
