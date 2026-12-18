@@ -97,8 +97,8 @@
       <div class="ts-global-banned-info">
         ${icon('spark')}
         <div>
-          <strong>全站固定开头钩子库：${oh.enabled ? `已启用（共 ${ohCount} 条默认开场 · 所有数字人共用）` : `已停用（库内保留 ${ohCount} 条）`}</strong>
-          <small>批量出片自动轮换并替换 <code>{人物}</code> 与 <code>{养老院}</code>，杜绝突兀或割裂开场${sampleHook ? ` · 示例：「${E(sampleHook)}」` : ''}。</small>
+          <strong>全站固定开头钩子库（全局兜底）：${oh.enabled ? `已启用（共 ${ohCount} 条默认开场）` : `已停用（库内保留 ${ohCount} 条）`}</strong>
+          <small>批量出片自动轮换并替换 <code>{人物}</code> 与 <code>{养老院}</code>${sampleHook ? ` · 示例：「${E(sampleHook)}」` : ''}。<b>提示：此为全局默认配置，仅在所选数字人未绑定专属片头钩子时生效。</b></small>
         </div>
       </div>
       <button type="button" class="secondary" data-action="manage-opening-hooks">${canManage ? '管理开头钩子库' : '查看开头钩子库'}</button>
@@ -135,8 +135,8 @@
           <div class="ts-sec-card">
             <div class="switch-row" style="margin-top:0">
               <label>
-                <strong>启用固定开头钩子库（推荐开启）</strong>
-                <small class="ts-sw-desc">开启后，多条视频自动轮换下方句式并替换 <code>{人物}</code>（当前数字人）与 <code>{养老院}</code>（当前机构口播名），第 1 句原样锁定。</small>
+                <strong>启用固定开头钩子库（全局兜底 · 推荐开启）</strong>
+                <small class="ts-sw-desc">仅当所选数字人未选择专属片头钩子时生效：自动轮换下方句式并替换 <code>{人物}</code> 与 <code>{养老院}</code>，第 1 句原样锁定。</small>
               </label>
               <input type="checkbox" class="switch" id="oh-enabled" ${draft.enabled ? 'checked' : ''} ${dis}>
             </div>
@@ -432,6 +432,9 @@
           </div>`;
       } else if (activeBlock === 'opening') {
         host.innerHTML = `
+          <div class="ts-global-fallback-note">
+            <span>全局兜底提醒：</span>本页为全局默认开头配置，<b>仅在所选数字人未选择专属片头钩子时才会生效</b>；若数字人已绑定片头钩子，将优先使用该数字人的片头钩子与预渲染开场视频（并由第 2 段正文开头自然报出养老院名称）。
+          </div>
           <div class="ts-sec-card">
             <h3>开头怎么讲（数字人出镜的黄金前几秒）</h3>
             <p class="form-help">告诉 AI 第一段怎么开场最能留住观众。</p>

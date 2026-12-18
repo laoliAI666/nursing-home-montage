@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import hashlib,json,math,re
 from workflow import *
+from workflow import _resolve_prebaked_opening
 from alignment import character_map,safe_boundary
 from caption_layout import Typography,auto_caption_lines
 
@@ -354,10 +355,13 @@ def build(job):
     for i,c in enumerate(cues):
         if i>0 and c['start']<cues[i-1]['start']+0.05:
             c['start']=round(min(total-0.04*(len(cues)-i),cues[i-1]['start']+0.05),4)
+    s0_display_end = len(clean(strip_parenthetical(plan['sentences'][0].get('subtitleText') or plan['sentences'][0]['text']))) if plan.get('sentences') else 0
     for i,c in enumerate(cues):
         next_start=cues[i+1]['start'] if i+1<len(cues) else total
         if i+1<len(cues):
-            end_t=min(c['speechEnd']+.2,next_start-.025)
+            is_opening_last_cue = bool(s0_display_end and c.get('canonicalRange') and c['canonicalRange'][1] == s0_display_end)
+            hold_allowance = 0.50 if is_opening_last_cue else 0.20
+            end_t=min(c['speechEnd']+hold_allowance,next_start-.025)
             if end_t<=c['start']+0.03:
                 end_t=max(c['start']+0.03,next_start-.005)
             c['end']=round(min(next_start,end_t),6)
@@ -574,10 +578,22 @@ def build(job):
     avatars=[]
     max_opening=cfg['avatar'].get('max_opening_seconds',10.0)
     min_opening=cfg['avatar'].get('min_opening_seconds',4.2)
+    prebaked_pair = _resolve_prebaked_opening(job, plan, cfg) if v.get('prebakedOpening') else None
     for si in indices:
         first,last=ranges[si];prev_end=chars[first-1]['end'] if first else 0
         start=0 if si==0 else max(prev_end+.02,chars[first]['start']-cfg['avatar']['sentence_padding'])
-        if si==0:
+        use_prebaked = bool(si == 0 and prebaked_pair is not None)
+        if use_prebaked:
+            pre_dir, pre_manifest = prebaked_pair
+            pre_open_dur = float(v['prebakedOpening'].get('effectiveOpeningDuration') or v['prebakedOpening'].get('openingDuration') or pre_manifest.get('voiceDurationSeconds') or pre_manifest.get('durationSeconds'))
+            pre_vid_dur = float(pre_manifest.get('durationSeconds') or pre_open_dur)
+            next_start = chars[ranges[1][0]]['start'] if len(ranges) > 1 and ranges[1][0] < len(chars) else duration
+            end = min(duration, pre_vid_dur, math.ceil(pre_open_dur * fps) / fps)
+            if next_start > 0.2:
+                end = min(end, math.floor((next_start - 0.02) * fps) / fps)
+            avatar_text = strip_parenthetical(plan['sentences'][0]['text']).strip()
+            last_char_end = chars[min(last, len(chars)) - 1]['end']
+        elif si==0:
             cut,end,avatar_text=_resolve_opening_avatar_window(
                 plan['sentences'],ranges,chars,duration,fps,max_opening,min_opening
             )
@@ -587,9 +603,57 @@ def build(job):
             avatar_text=plan['sentences'][si]['text']
             last_char_end=chars[last-1]['end']
         start=math.floor(start*fps)/fps;ident='opening' if si==0 else 'closing';out=job/'assets'/('avatar-'+ident);out.mkdir(exist_ok=True)
-        run(['ffmpeg','-y','-v','error','-ss',start,'-i',raw,'-t',end-start,'-vn','-ar','24000','-ac','1','-c:a','pcm_s16le',out/'driver.wav'])
+        if use_prebaked:
+            pre_dir, pre_manifest = prebaked_pair
+            pre_files = pre_manifest['files']
+            copy_asset(pre_dir / pre_files['driver']['name'], out / 'driver.wav')
+            src_folder = out / 'prebaked-source'
+            src_folder.mkdir(exist_ok=True)
+            copied_raw = copy_asset(pre_dir / pre_files['rawVideo']['name'], src_folder / 'source.mp4')
+            prov_align_entry = pre_files.get('providerAlignment') or pre_files.get('alignment')
+            copied_align = copy_asset(pre_dir / prov_align_entry['name'], src_folder / 'alignment.json')
+            review_frames = []
+            for fk in sorted(k for k in pre_files if k.startswith('frame-')):
+                cf = copy_asset(pre_dir / pre_files[fk]['name'], src_folder / pre_files[fk]['name'])
+                review_frames.append(str(cf))
+            e = read(job / 'avatar-engine.json')
+            portrait = Path(e['image'])
+            avatar_key = digest({'pcm': pcm_sha(out / 'driver.wav'), 'portrait': sha(portrait), 'avatar': e['avatar'], 'resource': e['avatar']['req_key'], 'connection': cfg.get('person', {}).get('connection'), 'project': str(project_root())})
+            raw_sha = sha(copied_raw)
+            write(out / 'generation-source.json', {
+                'cacheKey': avatar_key,
+                'video': str(copied_raw),
+                'videoSha256': raw_sha,
+                'taskId': pre_manifest.get('taskId') or '',
+                'run': str(src_folder),
+                'alignment': str(copied_align),
+                'driverPcmSha256': pcm_sha(out / 'driver.wav'),
+                'visualReviewFrames': review_frames,
+                'visualReviewPending': False,
+                'reusedVerifiedGeneration': True,
+                'prebaked': True,
+                'prebakedFingerprint': pre_manifest['fingerprint'],
+            })
+            outlined_target = copy_asset(pre_dir / pre_files['outlinedVideo']['name'], out / 'avatar-outlined.webm')
+            cutout_key = digest({'video': raw_sha, 'outlineScript': sha(SKILL / 'scripts/outline_presenter.py'), 'matte': 'u2net_human_seg', 'size': [320, 440]})
+            write(out / 'cutout-source.json', {
+                'cacheKey': cutout_key,
+                'file': str(outlined_target),
+                'sha256': sha(outlined_target),
+                'cropMode': pre_manifest.get('cropMode', 'default'),
+                'stability': pre_manifest.get('stability') or {},
+                'prebaked': True,
+            })
+            if pre_manifest.get('stability'):
+                write(out / 'outline-verification.json', {
+                    'cropMode': pre_manifest.get('cropMode', 'default'),
+                    'stability': pre_manifest.get('stability'),
+                    'prebaked': True,
+                })
+        else:
+            run(['ffmpeg','-y','-v','error','-ss',start,'-i',raw,'-t',end-start,'-vn','-ar','24000','-ac','1','-c:a','pcm_s16le',out/'driver.wav'])
         is_last=si==len(ranges)-1 and si!=0;display_end=total if is_last else offset+end
-        avatars.append({'id':ident,'video':str((out/'avatar-outlined.webm').relative_to(job)),'audio':str((out/'driver.wav').relative_to(job)),'start':offset+start,'duration':display_end-offset-start,'x':avatar_x,'y':cfg['avatar']['bottom']-cfg['avatar']['height'],'width':cfg['avatar']['width'],'height':cfg['avatar']['height'],'fadeIn':cfg['avatar']['fade_in'],'fadeOut':0 if is_last else min(cfg['avatar']['fade_out'],max(.04,end-last_char_end)),'text':avatar_text,'sourceNarrationStart':start})
+        avatars.append({'id':ident,'video':str((out/'avatar-outlined.webm').relative_to(job)),'audio':str((out/'driver.wav').relative_to(job)),'start':offset+start,'duration':display_end-offset-start,'x':avatar_x,'y':cfg['avatar']['bottom']-cfg['avatar']['height'],'width':cfg['avatar']['width'],'height':cfg['avatar']['height'],'fadeIn':cfg['avatar']['fade_in'],'fadeOut':0 if is_last else min(cfg['avatar']['fade_out'],max(.04,end-last_char_end)),'text':avatar_text,'sourceNarrationStart':start,**({'prebaked':True} if use_prebaked else {})})
     write(job/'avatars.json',avatars)
     write(job/'build-inputs.json',{'planSha256':sha(job/'plan.json'),'voiceSha256':v['sha256'],'sourceHashes':{p:r['sha256'] for p,r in files.items()},'noPostTtsTimeStretch':True})
     state(job,phase='timed',next='avatars',duration=total)

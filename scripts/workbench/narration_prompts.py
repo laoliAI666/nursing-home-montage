@@ -134,6 +134,8 @@ def user_prompt(
     *,
     closing_hook=None,
     opening_hook=None,
+    opening_has_institution=True,
+    opening_verbatim=False,
     person_name=None,
     rules=None,
     dialect=None,
@@ -182,16 +184,21 @@ def user_prompt(
     per_para_lo = max(45, body_lo // 3)
     per_para_hi = max(per_para_lo + 8, (body_hi + 2) // 3)
     effective_variation = dict(variation) if isinstance(variation, dict) else variation
+    adapt_open = bool(opening_hook and adapt_hook and not opening_verbatim)
     if opening_hook and isinstance(effective_variation, dict):
         # When opening is fixed by template library, do NOT force an arbitrary narrow opening topic/style.
         effective_variation.pop('开场切入点', None)
         effective_variation.pop('开场写法', None)
-        effective_variation['开场方式'] = '使用固定开头钩子，正文从第 2 段自然承接展开'
+        effective_variation['开场方式'] = (
+            '使用固定开头钩子，正文从第 2 段自然承接展开'
+            if opening_has_institution else
+            f'第 1 段使用通用固定开场钩子（不含具体院名），第 2 段（正文开头）须自然报出「{spoken_name}」再展开介绍'
+        )
     hook_budget_desc = (
         f'第1段固定开头钩子约 {hook_est}字（原样保留）'
-        if opening_hook and not adapt_hook else
+        if opening_hook and not adapt_open else
         f'第1段固定开头钩子粤语版约 {hook_est}字'
-        if opening_hook and adapt_hook else
+        if opening_hook and adapt_open else
         '第1段开头 20–26字（最多1个逗号）'
     )
     value = {
@@ -215,8 +222,8 @@ def user_prompt(
         value['出镜人称呼'] = str(person_name).strip()
     if opening_hook:
         value['固定开头钩子'] = (
-            f'须转为地道广东话粤语口语，严格保留人物称呼、机构口播名与原意，禁止括号：{opening_hook}'
-            if adapt_hook else
+            f'须转为地道广东话粤语口语，严格保留人物称呼{"、机构口播名" if opening_has_institution else ""}与原意，禁止括号：{opening_hook}'
+            if adapt_open else
             f'第 1 段必须原样使用，一字不改：{opening_hook}'
         )
     if optional_facts:

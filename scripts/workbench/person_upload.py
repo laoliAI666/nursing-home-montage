@@ -13,7 +13,7 @@ from voice_training import AUDIO_FORMATS, MAX_AUDIO_BYTES, voice_draft_tokens
 IMAGE_FORMATS = {'.jpg': 'jpeg_pipe', '.jpeg': 'jpeg_pipe', '.png': 'png_pipe', '.webp': 'webp_pipe'}
 MAX_IMAGE_BYTES = 20_000_000
 MAX_UPLOAD_BYTES = MAX_IMAGE_BYTES + MAX_AUDIO_BYTES + 65_536
-TEXT_FIELDS = {'name', 'social_media_name', 'speaker', 'custom_speaker_id', 'person_voice_provider', 'person_aliyun_model', 'person_volcengine_model', 'voice_drafts', 'voice_dialect', 'speech_rate', 'default', 'music_track_id', 'closing_hook', 'xiaohongshu_account_id', 'douyin_account_id', 'channels_account_id', 'kuaishou_account_id', 'xiaohongshu_binding', 'douyin_binding', 'channels_binding', 'kuaishou_binding', 'platform_bindings', 'cover_template_id', 'video_style_id'}
+TEXT_FIELDS = {'name', 'social_media_name', 'speaker', 'custom_speaker_id', 'person_voice_provider', 'person_aliyun_model', 'person_volcengine_model', 'voice_drafts', 'voice_dialect', 'speech_rate', 'default', 'music_track_id', 'closing_hook', 'closing_hook_id', 'opening_avatar_enabled', 'opening_hook_id', 'opening_hook_text', 'xiaohongshu_account_id', 'douyin_account_id', 'channels_account_id', 'kuaishou_account_id', 'xiaohongshu_binding', 'douyin_binding', 'channels_binding', 'kuaishou_binding', 'platform_bindings', 'cover_template_id', 'video_style_id'}
 
 
 def read_form(content_type, body):
@@ -29,7 +29,7 @@ def read_form(content_type, body):
             raise ValueError('人物资料上传格式不正确。')
         data = part.get_payload(decode=True) or b''
         if field in TEXT_FIELDS:
-            limit = 2048 if field in ('closing_hook', 'voice_drafts') else 1024
+            limit = 2048 if field in ('closing_hook', 'opening_hook_text', 'voice_drafts') else 1024
             if part.get_filename() or len(data) > limit:
                 raise ValueError('人物资料字段格式不正确。')
             parts[field] = data.decode('utf-8')
@@ -44,6 +44,9 @@ def read_form(content_type, body):
     if audio_suffix not in AUDIO_FORMATS or len(recording) > MAX_AUDIO_BYTES:
         raise ValueError('请选择不超过 10 MB 的 WAV、MP3、M4A、AAC、FLAC 或 OGG 录音。')
     parts['default'] = parts.get('default') == 'on'
+    if 'opening_avatar_enabled' in parts:
+        raw_flag = str(parts['opening_avatar_enabled'] or '').strip().lower()
+        parts['opening_avatar_enabled'] = raw_flag in ('on', 'true', '1', 'yes')
     return parts, (photo_suffix, photo), (audio_suffix, recording)
 
 

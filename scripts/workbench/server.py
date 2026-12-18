@@ -393,10 +393,13 @@ class App:
         self.updater = WorkbenchUpdater(self, read, write)
         from runtime_gc import RuntimeGC
         self.gc = RuntimeGC(self, read, write)
+        from opening_prebake import OpeningPrebakeManager
+        self.opening_prebake = OpeningPrebakeManager(self)
         if recover:
             self.library.bootstrap()
             self.queue.migrate()
             self.store.ensure_synced()
+            self.opening_prebake.recover_pending()
 
     def reap_idle_workers(self):
         pool = getattr(self, 'worker_pool', None)
@@ -405,6 +408,9 @@ class App:
         return 0
 
     def shutdown_workers(self):
+        prebake = getattr(self, 'opening_prebake', None)
+        if prebake is not None:
+            prebake.stop()
         pool = getattr(self, 'worker_pool', None)
         if pool is not None:
             pool.shutdown_all()
@@ -532,6 +538,13 @@ class App:
         keys = self.pc.connection_keys(c)
         can_people = actor is None or actor.can("people.read") or actor.can("tasks.create") or actor.can("tasks.read") or actor.can("works.read")
         can_settings = actor is None or actor.can("settings.read")
+        from person_hooks import (
+            inspect_person_opening_state,
+            load_person_closing_hooks,
+            load_person_opening_hooks,
+            person_opening_avatar_enabled,
+        )
+        montage_dir = self.pc.directory().resolve()
         people = []
         if can_people:
             for ident, p in cfg["people"].items():
@@ -548,7 +561,8 @@ class App:
                         portrait_version = ""
                 sample_exists = bool(voice_training.get("hasSample"))
                 sample_version = str(voice_training.get("sampleVersion") or "")
-                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "hasSample": sample_exists, "sampleVersion": sample_version, "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
+                opening_state = inspect_person_opening_state(cfg, {**p, 'id': ident}, montage_dir=montage_dir, skill_dir=self.skill.resolve())
+                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "hasSample": sample_exists, "sampleVersion": sample_version, "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "closing_hook_id": p.get("closing_hook_id") or "", "opening_avatar_enabled": person_opening_avatar_enabled(p), "opening_hook_id": p.get("opening_hook_id") or "", "opening_hook_text": p.get("opening_hook_text") or "", "openingAsset": opening_state, "narrationReference": p.get("narration_reference") or None, "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
                 people[-1]['voiceProfiles'] = {
                     key: {name: profile.get(name) for name in ('speaker', 'custom_speaker_id')}
                     for key, profile in voice_profiles(p).items()
@@ -599,6 +613,7 @@ class App:
                 "clientId": bool(pub_settings.get("clientId")),
             }
         from text_styles import load_text_styles_state
+        from person_hooks import load_person_closing_hooks, load_person_opening_hooks
         ts_state = load_text_styles_state(cfg)
         return {
             "project": str(self.project) if (can_settings and self.deploy_mode == 'local') else "",
@@ -615,6 +630,9 @@ class App:
             "globalBannedWords": ts_state["globalBannedWords"] if can_settings else {"enabled": ts_state["globalBannedWords"]["enabled"], "action": ts_state["globalBannedWords"]["action"], "count": len(ts_state["globalBannedWords"]["words"])},
             "bannedWordPacks": ts_state["bannedWordPacks"] if can_settings else [],
             "globalOpeningHooks": ts_state["globalOpeningHooks"],
+            "personOpeningHooks": load_person_opening_hooks(cfg),
+            "personClosingHooks": load_person_closing_hooks(cfg),
+            "openingAvatarCostPerSecond": 0.5,
             "publish": pub_settings,
             "brand": self.brand_state(cfg),
             "agent": self.agent_state(),
@@ -649,6 +667,7 @@ class App:
             for v in self.styles.list_videos(self.skill)
         ]
         from text_styles import load_text_styles_state
+        from person_hooks import load_person_closing_hooks, load_person_opening_hooks
         ts_state = load_text_styles_state(cfg)
         return {
             "defaultCoverId": default_cover,
@@ -660,6 +679,9 @@ class App:
             "globalBannedWords": ts_state["globalBannedWords"],
             "bannedWordPacks": ts_state["bannedWordPacks"],
             "globalOpeningHooks": ts_state["globalOpeningHooks"],
+            "personOpeningHooks": load_person_opening_hooks(cfg),
+            "personClosingHooks": load_person_closing_hooks(cfg),
+            "openingAvatarCostPerSecond": 0.5,
             "demoAssets": {
                 "host": "/media/style-demo/virtual-host.png",
                 "room": "/media/style-demo/scene-room.jpg",
@@ -1012,6 +1034,26 @@ class App:
                 write(self.data / "preferences.json", {"onboarded": bool(values["onboarded"])})
         return self.config(actor=actor)
 
+    def save_person_opening_hooks(self, values):
+        from person_hooks import save_person_opening_hooks as _save_poh
+        with self.transaction():
+            cfg = self.pc.load()
+            items = _save_poh(cfg, values)
+            self.pc.write(self.pc.directory() / "project.json", cfg)
+        return {"personOpeningHooks": items, "config": self.config()}
+
+    def save_person_closing_hooks(self, values):
+        from person_hooks import save_person_closing_hooks as _save_pch
+        with self.transaction():
+            cfg = self.pc.load()
+            items = _save_pch(cfg, values)
+            self.pc.write(self.pc.directory() / "project.json", cfg)
+        return {"personClosingHooks": items, "config": self.config()}
+
+    def trigger_person_opening_render(self, ident, *, force=False):
+        res = self.opening_prebake.enqueue_if_needed(ident, force=force)
+        return {"id": ident, "openingAsset": res, "config": self.config()}
+
     def save_person(self, values, *, actor_id=None):
         with self.transaction():
             ident = values.get("id")
@@ -1040,7 +1082,8 @@ class App:
                 if destination:
                     destination.unlink(missing_ok=True)
                 raise
-        return {"id": ident, "config": self.config()}
+        opening_result = self.opening_prebake.enqueue_if_needed(ident)
+        return {"id": ident, "openingAsset": opening_result, "config": self.config()}
 
     def apply_person_fields(self, cfg, person, values, *, binding=None):
         name = str(values.get('name', person.get('name', ''))).strip()
@@ -1142,6 +1185,41 @@ class App:
                 person.pop('music_resource', None)
         if 'closing_hook' in values:
             apply_closing_hook(person, values.get('closing_hook'))
+        if 'closing_hook_id' in values:
+            ch_id = str(values.get('closing_hook_id') or '').strip()
+            if ch_id and person_closing_hook(person):
+                person['closing_hook_id'] = ch_id
+            else:
+                person.pop('closing_hook_id', None)
+        if 'opening_avatar_enabled' in values:
+            raw_flag = values.get('opening_avatar_enabled')
+            if isinstance(raw_flag, str):
+                person['opening_avatar_enabled'] = raw_flag.strip().lower() in ('on', 'true', '1', 'yes')
+            else:
+                person['opening_avatar_enabled'] = bool(raw_flag)
+        elif 'opening_avatar_enabled' not in person:
+            person['opening_avatar_enabled'] = True
+        if 'opening_hook_id' in values or 'opening_hook_text' in values:
+            from person_hooks import load_person_opening_hooks
+            oh_id = str(values.get('opening_hook_id') or '').strip()
+            oh_text = re.sub(r'[\r\n\s]+', ' ', str(values.get('opening_hook_text') or '')).strip()[:120]
+            if oh_id and not oh_text:
+                found = next((row for row in load_person_opening_hooks(cfg) if row['id'] == oh_id), None)
+                if found:
+                    oh_text = found['text']
+            if oh_text:
+                if re.search(r'[（()）]', oh_text):
+                    raise ValueError('片头钩子请不要包含括号，直接写口播要念出的开场白。')
+                if '{养老院}' in oh_text or '{{养老院}}' in oh_text:
+                    raise ValueError('数字人专属片头钩子用于跨养老院复用，请不要使用 {养老院} 占位符。')
+                person['opening_hook_text'] = oh_text
+                if oh_id:
+                    person['opening_hook_id'] = oh_id
+                else:
+                    person.pop('opening_hook_id', None)
+            else:
+                person.pop('opening_hook_id', None)
+                person.pop('opening_hook_text', None)
         if 'cover_template_id' in values:
             cid = str(values.get('cover_template_id') or '').strip()
             if cid:
@@ -1281,9 +1359,50 @@ class App:
         if snapshot:
             task.update({k: snapshot[k] for k in ("institutionId", "institutionName", "institutionRevision", "materialSnapshot")})
         task["videoPreferences"] = preferences
-        person_hooks = {pid: hook for pid in ordered_person_ids if pid in profiles and (hook := person_closing_hook(profiles[pid]))}
+        from person_hooks import (
+            inspect_person_opening_state,
+            opening_asset_dir,
+            person_opening_avatar_enabled,
+            person_opening_hook_info,
+            render_person_hook,
+        )
+        person_hooks = {
+            pid: render_person_hook(hook, str(profiles[pid].get('spoken_name') or profiles[pid].get('name') or '').strip())
+            for pid in ordered_person_ids
+            if pid in profiles and (hook := person_closing_hook(profiles[pid]))
+        }
         if person_hooks:
             task['personClosingHooks'] = person_hooks
+        montage_dir = self.pc.directory().resolve()
+        person_opening_hooks = {}
+        person_opening_avatar_flags = {}
+        person_opening_assets = {}
+        for pid in ordered_person_ids:
+            if pid not in profiles:
+                continue
+            prof = {**profiles[pid], 'id': pid}
+            av_on = person_opening_avatar_enabled(prof)
+            person_opening_avatar_flags[pid] = av_on
+            oh_info = person_opening_hook_info(prof, raw_cfg)
+            if oh_info['text']:
+                person_opening_hooks[pid] = oh_info['text']
+                if av_on:
+                    ost = inspect_person_opening_state(raw_cfg, prof, montage_dir=montage_dir, skill_dir=self.skill.resolve())
+                    if ost.get('fingerprint'):
+                        person_opening_assets[pid] = {
+                            'fingerprint': ost['fingerprint'],
+                            'dir': str(opening_asset_dir(montage_dir, pid, ost['fingerprint'])),
+                            'status': ost['status'],
+                            'spokenText': ost['spokenText'],
+                            'subtitleText': ost['subtitleText'],
+                            'durationSeconds': ost['durationSeconds'],
+                        }
+        if person_opening_hooks:
+            task['personOpeningHooks'] = person_opening_hooks
+        if person_opening_avatar_flags:
+            task['personOpeningAvatarEnabled'] = person_opening_avatar_flags
+        if person_opening_assets:
+            task['personOpeningAssets'] = person_opening_assets
         person_spoken_names = {
             pid: spoken_name
             for pid in ordered_person_ids
@@ -1338,6 +1457,12 @@ class App:
             task_settings['videoMusicTracks'] = {pid: {'enabled': True, 'resource': row['resource'], 'id': row['id'], 'name': row['name']} for pid, row in task['videoMusicTracks'].items()}
         if task.get('personClosingHooks'):
             task_settings['personClosingHooks'] = task['personClosingHooks']
+        if task.get('personOpeningHooks'):
+            task_settings['personOpeningHooks'] = task['personOpeningHooks']
+        if task.get('personOpeningAvatarEnabled'):
+            task_settings['personOpeningAvatarEnabled'] = task['personOpeningAvatarEnabled']
+        if task.get('personOpeningAssets'):
+            task_settings['personOpeningAssets'] = task['personOpeningAssets']
         if task.get('personSpokenNames'):
             task_settings['personSpokenNames'] = task['personSpokenNames']
         if task.get('personVoiceDialects'):
@@ -2643,6 +2768,22 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/people":
                 self.require_perm(actor, "people.update")
                 return self.reply(200, self.app.save_person(v, actor_id=actor.user_id))
+            if url.path == "/api/people/opening-hooks":
+                self.require_any_perm(actor, "people.update", "people.create")
+                res = self.app.save_person_opening_hooks(v)
+                self.app.auth.log_audit(actor, action="people.opening_hooks_update", resource_type="settings", summary=f"更新数字人片头钩子库（共 {len(res['personOpeningHooks'])} 条）", ip=ip)
+                return self.reply(200, res)
+            if url.path == "/api/people/closing-hooks":
+                self.require_any_perm(actor, "people.update", "people.create")
+                res = self.app.save_person_closing_hooks(v)
+                self.app.auth.log_audit(actor, action="people.closing_hooks_update", resource_type="settings", summary=f"更新数字人片尾钩子库（共 {len(res['personClosingHooks'])} 条）", ip=ip)
+                return self.reply(200, res)
+            match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/opening-render', url.path)
+            if match:
+                self.require_perm(actor, "people.update")
+                res = self.app.trigger_person_opening_render(match[1], force=bool(v.get("force")))
+                self.app.auth.log_audit(actor, action="people.opening_render", resource_type="person", resource_id=match[1], summary=f"触发数字人「{match[1]}」开场视频渲染", ip=ip)
+                return self.reply(202, res)
             match = re.fullmatch(r'/api/people/voice-drafts/(voice-[0-9a-f]{32})', url.path)
             if match:
                 self.require_perm(actor, "people.voice_clone")
@@ -2758,9 +2899,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('上传中断，请重新保存。')
         values, photo, recording = read_form(self.headers['Content-Type'], body)
         ident = create_person(self.app, values, photo, recording, run_command, actor_id=actor.user_id if actor else None)
+        opening_result = self.app.opening_prebake.enqueue_if_needed(ident)
         if actor:
             self.app.auth.log_audit(actor, action="people.create", resource_type="person", resource_id=ident, summary=f"新建数字人「{values.get('name', ident)}」", ip=ip)
-        return self.reply(201, {'id': ident, 'config': self.app.config(actor=actor)})
+        return self.reply(201, {'id': ident, 'openingAsset': opening_result, 'config': self.app.config(actor=actor)})
 
     def start_voice_draft(self, actor, query, ip):
         from voice_training import MAX_AUDIO_BYTES
@@ -2792,9 +2934,10 @@ class Handler(BaseHTTPRequestHandler):
         if len(data) != length:
             raise ValueError('图片上传中断，请重新选择。')
         result = replace_person_portrait(self.app, ident, q.get('name', [''])[0], data, run_command)
+        opening_result = self.app.opening_prebake.enqueue_if_needed(ident)
         if actor:
             self.app.auth.log_audit(actor, action="people.update", resource_type="person", resource_id=ident, summary=f"更换数字人「{result['name']}」的人物图片", ip=ip)
-        return self.reply(200, {'id': ident, 'portraitVersion': result['portraitVersion'], 'config': self.app.config(actor=actor)})
+        return self.reply(200, {'id': ident, 'portraitVersion': result['portraitVersion'], 'openingAsset': opening_result, 'config': self.app.config(actor=actor)})
 
     def upload_voice_sample(self, ident, q):
         from voice_training import MAX_AUDIO_BYTES
@@ -3019,6 +3162,25 @@ class Handler(BaseHTTPRequestHandler):
         if parts[2] == "person" and len(parts) == 4:
             p = self.app.pc.load()["people"].get(parts[3], {})
             return self.file(self.app.pc.asset_path(p.get("portrait")))
+        if parts[2] == "person" and len(parts) == 5 and parts[4] == "opening-preview":
+            cfg = self.app.pc.load()
+            p = cfg["people"].get(parts[3])
+            if not p:
+                raise ValueError("人物不存在")
+            from person_hooks import opening_asset_dir, opening_asset_fingerprint, read_verified_opening_manifest
+            montage_dir = self.app.pc.directory().resolve()
+            fp = opening_asset_fingerprint(cfg, {**p, "id": parts[3]}, montage_dir=montage_dir, skill_dir=self.app.skill.resolve())
+            if not fp:
+                raise ValueError("该数字人暂无可播放的开场视频")
+            adir = opening_asset_dir(montage_dir, parts[3], fp)
+            manifest = read_verified_opening_manifest(adir, fp)
+            if not manifest:
+                raise ValueError("开场视频尚未渲染完成")
+            preview_info = (manifest.get("files") or {}).get("previewVideo") or (manifest.get("files") or {}).get("rawVideo") or {}
+            preview_path = adir / str(preview_info.get("name") or "")
+            if not preview_path.is_file():
+                raise ValueError("开场预览视频文件缺失")
+            return self.file(preview_path)
         if parts[2] == "person" and len(parts) == 5 and parts[4] == "sample":
             p = self.app.pc.load()["people"].get(parts[3])
             if not p:

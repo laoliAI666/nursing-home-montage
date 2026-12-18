@@ -1313,6 +1313,196 @@ def fit_voice_duration(audio, out, cfg, target):
                                      'sourceSha256':sha(audio)}}
 
 
+PREBAKED_OPENING_TARGET_GAP_SECONDS = 0.14
+PREBAKED_OPENING_MAX_TAIL_SILENCE = 0.15
+# Backwards-compatible alias kept for tests/diagnostics.
+PREBAKED_OPENING_PAUSE_SECONDS = PREBAKED_OPENING_TARGET_GAP_SECONDS
+
+
+def _prebaked_opening_timing(opening_align, opening_dur):
+    """Compute (effective_opening_dur, extra_pause_seconds, speech_end) so opening->body breath is ~0.14s.
+
+    Trims excessive trailing silence (>0.15s) after the last spoken word/segment without altering
+    spoken [0, speech_end] audio, and avoids double-pausing when TTS already has natural tail silence.
+    """
+    speech_end = 0.0
+    for seg in (opening_align or {}).get('segments') or []:
+        if not isinstance(seg, dict):
+            continue
+        words = seg.get('words')
+        if isinstance(words, list) and words:
+            for w in words:
+                if isinstance(w, dict) and isinstance(w.get('end'), (int, float)):
+                    speech_end = max(speech_end, float(w['end']))
+        elif isinstance(seg.get('end'), (int, float)):
+            speech_end = max(speech_end, float(seg['end']))
+    speech_end = max(0.0, min(float(opening_dur), speech_end))
+    if speech_end <= 0.2:
+        return round(float(opening_dur), 4), PREBAKED_OPENING_TARGET_GAP_SECONDS, round(speech_end, 4)
+    tail_silence = max(0.0, float(opening_dur) - speech_end)
+    if tail_silence > PREBAKED_OPENING_MAX_TAIL_SILENCE:
+        effective_dur = round(min(float(opening_dur), speech_end + PREBAKED_OPENING_TARGET_GAP_SECONDS), 4)
+        extra_pause = 0.0
+    else:
+        effective_dur = round(float(opening_dur), 4)
+        extra_pause = round(max(0.0, PREBAKED_OPENING_TARGET_GAP_SECONDS - tail_silence), 4)
+    return effective_dur, extra_pause, round(speech_end, 4)
+
+
+def _resolve_prebaked_opening(job, plan, cfg):
+    """Return (asset_dir, manifest) when plan binds a verified prebaked opening asset matching sentence 0."""
+    if cfg.get('avatar', {}).get('mode') == 'off':
+        return None
+    sentences = plan.get('sentences') or []
+    if len(sentences) < 2:
+        return None
+    pre = cfg.get('prebaked_opening') or (plan.get('settings') or {}).get('prebaked_opening')
+    if not isinstance(pre, dict) or not pre.get('assetDir') or not pre.get('fingerprint'):
+        return None
+    asset_dir = Path(str(pre['assetDir'])).expanduser()
+    if not asset_dir.is_absolute():
+        asset_dir = pc.directory() / asset_dir
+    if not (asset_dir / 'manifest.json').is_file():
+        return None
+    try:
+        manifest = read(asset_dir / 'manifest.json')
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get('fingerprint') != pre['fingerprint']:
+        return None
+    files = manifest.get('files') or {}
+    for req_key in ('voice', 'driver', 'alignment', 'rawVideo', 'outlinedVideo'):
+        entry = files.get(req_key)
+        if not isinstance(entry, dict) or not entry.get('name') or not entry.get('sha256'):
+            return None
+        target = asset_dir / str(entry['name'])
+        if not target.is_file() or sha(target) != entry['sha256']:
+            return None
+    expected_s0 = clean(strip_parenthetical(sentences[0].get('text', '')))
+    manifest_s0 = clean(strip_parenthetical(manifest.get('spokenText', '')))
+    if not expected_s0 or expected_s0 != manifest_s0:
+        return None
+    return asset_dir.resolve(), manifest
+
+
+def _mean_volume_db(audio_path):
+    res = run(
+        ['ffmpeg', '-hide_banner', '-i', str(audio_path), '-af', 'volumedetect', '-f', 'null', '-'],
+        check=False,
+    )
+    m = re.search(r'mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB', (res.stderr or '') + '\n' + (res.stdout or ''))
+    return float(m.group(1)) if m else None
+
+
+def _shift_alignment_segments(segments, offset):
+    shifted = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        new_seg = copy.deepcopy(seg)
+        if isinstance(new_seg.get('start'), (int, float)):
+            new_seg['start'] = round(float(new_seg['start']) + offset, 4)
+        if isinstance(new_seg.get('end'), (int, float)):
+            new_seg['end'] = round(float(new_seg['end']) + offset, 4)
+        if isinstance(new_seg.get('words'), list):
+            for w in new_seg['words']:
+                if isinstance(w, dict):
+                    if isinstance(w.get('start'), (int, float)):
+                        w['start'] = round(float(w['start']) + offset, 4)
+                    if isinstance(w.get('end'), (int, float)):
+                        w['end'] = round(float(w['end']) + offset, 4)
+        shifted.append(new_seg)
+    return shifted
+
+
+def _fit_body_duration(body_audio, out, cfg, target, fixed_prefix_seconds):
+    """Apply atempo ONLY to body+cta so prebaked opening audio stays 1.0x bit-identical."""
+    if target is None:
+        return body_audio, {}
+    lead, fps = cfg['voice']['start'], cfg['video']['fps']
+    body_dur = decoded_duration(body_audio)
+    total_original = fixed_prefix_seconds + body_dur
+    duration = frame_duration(total_original, lead, fps)
+    if within_target(duration, target):
+        return body_audio, {}
+    if target != MINUTE_TARGET or duration < 55:
+        if os.environ.get('MONTAGE_ALLOW_DURATION_OVERRUN') == '1':
+            return body_audio, {}
+        return body_audio, {'durationAdjustmentRequired': duration}
+    # Target upper bound is 70s (leave 0.12s safety margin); compute tempo solely for body segment.
+    allowed_body = (70.0 - lead - 0.12) - fixed_prefix_seconds
+    if allowed_body <= 5.0:
+        if os.environ.get('MONTAGE_ALLOW_DURATION_OVERRUN') == '1':
+            return body_audio, {}
+        return body_audio, {'durationAdjustmentRequired': duration}
+    rate = body_dur / allowed_body
+    if rate <= 1.0 or rate > 1.25:
+        if os.environ.get('MONTAGE_ALLOW_DURATION_OVERRUN') == '1':
+            return body_audio, {}
+        return body_audio, {'durationAdjustmentRequired': duration}
+    sped = out / 'body-tempo.wav'
+    temp = out / 'body-tempo.tmp.wav'
+    run(['ffmpeg', '-y', '-v', 'error', '-i', str(body_audio), '-vn', '-af', f'atempo={rate:.10f}',
+         '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le', str(temp)])
+    fitted = frame_duration(fixed_prefix_seconds + decoded_duration(temp), lead, fps)
+    if not within_target(fitted, target):
+        temp.unlink(missing_ok=True)
+        if os.environ.get('MONTAGE_ALLOW_DURATION_OVERRUN') == '1':
+            return body_audio, {}
+        return body_audio, {'durationAdjustmentRequired': duration}
+    temp.replace(sped)
+    return sped, {
+        'tempoAdjustment': {
+            'rate': rate,
+            'beforeSeconds': duration,
+            'afterSeconds': fitted,
+            'sourceSha256': sha(body_audio),
+            'bodyOnly': True,
+        }
+    }
+
+
+def _stitch_prebaked_opening_audio(opening_voice, body_audio, output_mp3, pause_seconds=0.0, *, opening_trim_seconds=None):
+    """Match body loudness to opening voice and stitch trimmed opening + optional pause + body into narration.mp3."""
+    open_db = _mean_volume_db(opening_voice)
+    body_db = _mean_volume_db(body_audio)
+    gain_db = 0.0
+    if open_db is not None and body_db is not None:
+        gain_db = max(-6.0, min(6.0, open_db - body_db))
+    open_filter = 'aresample=48000,aformat=channel_layouts=mono'
+    if opening_trim_seconds is not None and float(opening_trim_seconds) > 0.2:
+        trim_end = float(opening_trim_seconds)
+        fade_start = max(0.0, trim_end - 0.02)
+        open_filter = f'atrim=end={trim_end:.4f},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.4f}:d=0.02,{open_filter}'
+    body_filter = f'volume={gain_db:.2f}dB,aresample=48000,aformat=channel_layouts=mono' if abs(gain_db) >= 0.25 else 'aresample=48000,aformat=channel_layouts=mono'
+    pause_val = max(0.0, float(pause_seconds or 0.0))
+    if pause_val > 0.002:
+        filter_complex = (
+            f'[0:a]{open_filter}[a0];'
+            f'anullsrc=r=48000:cl=mono:d={pause_val:.4f}[sil];'
+            f'[1:a]{body_filter}[a1];'
+            f'[a0][sil][a1]concat=n=3:v=0:a=1[out]'
+        )
+    else:
+        filter_complex = (
+            f'[0:a]{open_filter}[a0];'
+            f'[1:a]{body_filter}[a1];'
+            f'[a0][a1]concat=n=2:v=0:a=1[out]'
+        )
+    tmp = output_mp3.with_name(output_mp3.name + '.tmp.mp3')
+    run([
+        'ffmpeg', '-y', '-v', 'error',
+        '-i', str(opening_voice),
+        '-i', str(body_audio),
+        '-filter_complex', filter_complex,
+        '-map', '[out]',
+        '-c:a', 'libmp3lame', '-q:a', '2',
+        str(tmp),
+    ])
+    tmp.replace(output_mp3)
+    return output_mp3, round(gain_db, 2)
+
+
 def _voice_cache_context(job, reuse=None):
     plan,_=validate_plan(job);setup(job);cfg=settings(job)
     from preflight import require_preflight
@@ -1322,9 +1512,19 @@ def _voice_cache_context(job, reuse=None):
     text=(job/'narration.txt').read_text(encoding='utf-8').strip();out=job/'runs/voice'
     target=os.environ.get('MONTAGE_TARGET_DURATION_SECONDS')
     target=int(target) if target and not reuse else None
+    prebaked = _resolve_prebaked_opening(job, plan, cfg) if not reuse else None
     cache_inputs={'text':text,'tts':read(job/'avatar-engine.json')['tts'],'connection':cfg.get('person',{}).get('connection'),'project':str(project_root())}
     if target == MINUTE_TARGET:
         cache_inputs['durationPolicy']={'target':target,'minimum':55,'lead':cfg['voice']['start'],'fps':cfg['video']['fps']}
+    if prebaked is not None:
+        _, manifest = prebaked
+        cache_inputs['prebakedOpening'] = {
+            'fingerprint': manifest['fingerprint'],
+            'voiceSha256': manifest['files']['voice']['sha256'],
+            'gapPolicy': 'v2-trimmed-tail',
+            'targetGap': PREBAKED_OPENING_TARGET_GAP_SECONDS,
+            'maxTailSilence': PREBAKED_OPENING_MAX_TAIL_SILENCE,
+        }
     key=digest(cache_inputs)
     cache=project_root()/'作品/.montage-cache/voice'/f'{key}.json'
     return plan, cfg, text, out, target, key, cache
@@ -1347,6 +1547,7 @@ def _try_restore_voice_cache(job, text, out, key, cache, reuse=None):
             if checked.get('passed') and checked.get('sha256')==sha(audio) and checked.get('textSha256')==digest(text):
                 result={'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,'reusedVerifiedVoice':True}
                 if restored.get('tempoAdjustment'):result['tempoAdjustment']=restored['tempoAdjustment']
+                if restored.get('prebakedOpening'):result['prebakedOpening']=restored['prebakedOpening']
                 if checked.get('reviewWarnings'):result['reviewWarnings']=checked['reviewWarnings']
                 write(job/'voice.json',result);state(job,phase='voice_ready',next='build');return result
             raise RuntimeError('Cached voice alignment does not match its audio/text; refuse regeneration until reviewed')
@@ -1357,6 +1558,7 @@ def _try_restore_voice_cache(job, text, out, key, cache, reuse=None):
             out.mkdir(parents=True);audio=copy_asset(cached['audio'],out/'narration.mp3');copy_asset(cached['alignment'],out/'alignment-check.json')
             result={'audio':str(audio),'sha256':sha(audio),'duration':decoded_duration(audio),'alignment':str(out/'alignment-check.json'),'textSha256':digest(text),'cacheKey':key,'reusedVerifiedVoice':True}
             if cached.get('tempoAdjustment'):result['tempoAdjustment']=cached['tempoAdjustment']
+            if cached.get('prebakedOpening'):result['prebakedOpening']=cached['prebakedOpening']
             if checked.get('reviewWarnings'):result['reviewWarnings']=checked['reviewWarnings']
             write(job/'voice.json',result);state(job,phase='voice_ready',next='build');return result
     return None
@@ -1364,10 +1566,28 @@ def _try_restore_voice_cache(job, text, out, key, cache, reuse=None):
 
 def voice_tts(job, reuse=None):
     """Network-only TTS synthesis phase (safe to run outside heavy_slot)."""
-    _, _, text, out, _, key, cache = _voice_cache_context(job, reuse=reuse)
+    plan, cfg, text, out, _, key, cache = _voice_cache_context(job, reuse=reuse)
     restored = _try_restore_voice_cache(job, text, out, key, cache, reuse=reuse)
     if restored is not None:
         return {'cached': True, 'voice': restored}
+    prebaked = _resolve_prebaked_opening(job, plan, cfg) if not reuse else None
+    if prebaked is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        body_text = '\n'.join(strip_parenthetical(s['text']) for s in plan['sentences'][1:]).strip()
+        body_txt_path = out / 'body-narration.txt'
+        body_txt_path.write_text(body_text + '\n', encoding='utf-8')
+        body_run = out / 'body-run'
+        if not body_run.exists():
+            r = engine(job, ['generate', '--text-file', body_txt_path, '--out', body_run, '--audio-only', '--skip-local-asr'])
+        else:
+            s = read(body_run / 'run.json')
+            if s['text'] != body_text or s['config']['tts'] != read(job / 'avatar-engine.json')['tts']:
+                raise RuntimeError('Narration/config changed; use a new job version')
+            r = engine(job, ['resume', body_run, '--audio-only', '--skip-local-asr'])
+        if r.returncode not in (0, 3):
+            raise RuntimeError(r.stdout[-2200:] + r.stderr[-1000:])
+        s = read(body_run / 'run.json')
+        return {'cached': False, 'ttsReady': True, 'prebakedOpening': True, 'raw': str(s['tts']['file']), 'out': str(out)}
     if not out.exists():
         args=['generate','--text-file',job/'narration.txt','--out',out,'--audio-only','--skip-local-asr']
         if reuse:args+=['--reuse-audio',Path(reuse).resolve()]
@@ -1381,12 +1601,160 @@ def voice_tts(job, reuse=None):
     return {'cached': False, 'ttsReady': True, 'raw': str(s['tts']['file']), 'out': str(out)}
 
 
+def _voice_align_with_prebaked_opening(job, plan, cfg, full_text, out, target, key, cache, asset_dir, manifest):
+    """Align body+cta, apply atempo to body+cta only, stitch with 1.0x prebaked opening, merge timestamps."""
+    body_run = out / 'body-run'
+    if not (body_run / 'run.json').is_file():
+        tts_res = voice_tts(job)
+        if tts_res.get('cached'):
+            return tts_res['voice']
+    body_text = '\n'.join(strip_parenthetical(s['text']) for s in plan['sentences'][1:]).strip()
+    opening_voice = asset_dir / manifest['files']['voice']['name']
+    opening_align = read(asset_dir / manifest['files']['alignment']['name'])
+    opening_dur = decoded_duration(opening_voice)
+    effective_open_dur, pause_sec, opening_speech_end = _prebaked_opening_timing(opening_align, opening_dur)
+    opening_trim = effective_open_dur if effective_open_dur < opening_dur - 0.01 else None
+    body_offset = effective_open_dur + pause_sec
+
+    s = read(body_run / 'run.json')
+    body_raw = Path(s['tts']['file'])
+    body_audio, timing = _fit_body_duration(body_raw, out, cfg, target, body_offset)
+    if 'durationAdjustmentRequired' in timing:
+        return timing
+
+    inst_hint = institution_asr_hint(plan)
+    initial_asr_prompt = merge_initial_asr_hint(plan.get('asrPrompt', ''), inst_hint)
+
+    def _align_body_single_pass(cur_raw, cur_audio, cur_timing):
+        native_words = (s.get('tts') or {}).get('wordTimestamps')
+        if native_words and os.environ.get('MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS') != '1':
+            if cur_audio == cur_raw:
+                nat = align_from_native_timestamps(cur_raw, body_text, native_words, body_run, cfg)
+                if nat is not None:
+                    return nat, body_run / 'alignment-check.json'
+            else:
+                orig_chk = body_run / 'original-check'
+                orig_chk.mkdir(exist_ok=True)
+                nat_raw = align_from_native_timestamps(cur_raw, body_text, native_words, orig_chk, cfg)
+                if nat_raw is not None:
+                    rate = (cur_timing.get('tempoAdjustment') or {}).get('rate') or 1.0
+                    scaled = _scale_alignment_timestamps(nat_raw, cur_audio, cur_raw, rate, body_text)
+                    write(body_run / 'alignment-check.json', scaled)
+                    return scaled, orig_chk / 'alignment-check.json'
+        if cur_audio == cur_raw:
+            aln = align_audio(cur_raw, body_text, body_run, cfg, initial_asr_prompt, retry_prompt=inst_hint)
+            return aln, body_run / 'alignment-check.json'
+        orig_chk = body_run / 'original-check'
+        orig_chk.mkdir(exist_ok=True)
+        raw_aln = align_audio(cur_raw, body_text, orig_chk, cfg, initial_asr_prompt, retry_prompt=inst_hint)
+        rate = (cur_timing.get('tempoAdjustment') or {}).get('rate') or 1.0
+        scaled = _scale_alignment_timestamps(raw_aln, cur_audio, cur_raw, rate, body_text)
+        write(body_run / 'alignment-check.json', scaled)
+        return scaled, orig_chk / 'alignment-check.json'
+
+    try:
+        body_aln, body_evidence = _align_body_single_pass(body_raw, body_audio, timing)
+    except SpeechAlignmentError:
+        failed_path = (body_run / 'original-check' / 'alignment-check.json') if (body_audio != body_raw and (body_run / 'original-check' / 'alignment-check.json').is_file()) else (body_run / 'alignment-check.json')
+        failed_check = read(failed_path)
+        if (not os.environ.get('MONTAGE_WORKBENCH_DELIVERY') or s.get('task_id') or s.get('revisions', 0) or not failed_check.get('differences')):
+            raise
+        write(body_run / 'alignment-check-before-retry.json', failed_check)
+        r = engine(job, ['revise', body_run, '--skip-local-asr'])
+        if r.returncode not in (0, 3):
+            raise RuntimeError(r.stdout[-2200:] + r.stderr[-1000:])
+        s = read(body_run / 'run.json')
+        body_raw = Path(s['tts']['file'])
+        body_audio, timing = _fit_body_duration(body_raw, out, cfg, target, body_offset)
+        if 'durationAdjustmentRequired' in timing:
+            return timing
+        body_aln, body_evidence = _align_body_single_pass(body_raw, body_audio, timing)
+
+    if s.get('qa_status') not in ('passed', 'reviewed'):
+        r = engine(job, ['review', body_run, '--note', 'Body+CTA aligned via local medium Whisper with prebaked opening.', '--evidence', body_evidence])
+        if r.returncode:
+            raise RuntimeError(r.stdout)
+        r = engine(job, ['resume', body_run, '--audio-only', '--skip-local-asr'])
+        if r.returncode:
+            raise RuntimeError(r.stdout)
+
+    stitched_mp3, gain_db = _stitch_prebaked_opening_audio(
+        opening_voice,
+        body_audio,
+        out / 'narration.mp3',
+        pause_seconds=pause_sec,
+        opening_trim_seconds=opening_trim,
+    )
+    merged_segments = list(copy.deepcopy(opening_align.get('segments') or [])) + _shift_alignment_segments(body_aln.get('segments') or [], body_offset)
+    merged_warnings = list(opening_align.get('reviewWarnings') or []) + list(body_aln.get('reviewWarnings') or [])
+    merged_alignment = {
+        'sha256': sha(stitched_mp3),
+        'textSha256': digest(full_text),
+        'alignmentMode': body_aln.get('alignmentMode') or 'mandarin',
+        'expected': full_text,
+        'recognized': (str(opening_align.get('recognized') or '') + ' ' + str(body_aln.get('recognized') or '')).strip(),
+        'differences': [],
+        'passed': True,
+        'method': 'prebaked opening alignment stitched with body alignment (1.0x bit-identical opening)',
+        'humanListeningPerformed': False,
+        'prebakedOpening': {
+            'fingerprint': manifest['fingerprint'],
+            'openingDurationSeconds': round(opening_dur, 4),
+            'effectiveOpeningDurationSeconds': effective_open_dur,
+            'openingSpeechEndSeconds': opening_speech_end,
+            'pauseSeconds': pause_sec,
+            'bodyLoudnessMatchDb': gain_db,
+        },
+        'segments': merged_segments,
+    }
+    if merged_warnings:
+        merged_alignment['reviewWarnings'] = merged_warnings
+    from alignment import character_map
+    character_map(merged_alignment, full_text, clean, phonemes)
+    merged_alignment['numericMapping'] = {'passed': True, 'method': 'stitched prebaked opening + body character map'}
+    write(out / 'alignment-check.json', merged_alignment)
+
+    prebaked_meta = {
+        'fingerprint': manifest['fingerprint'],
+        'assetDir': str(asset_dir),
+        'openingDuration': round(opening_dur, 4),
+        'effectiveOpeningDuration': effective_open_dur,
+        'openingSpeechEnd': opening_speech_end,
+        'videoDuration': float(manifest.get('durationSeconds') or opening_dur),
+        'pauseSeconds': pause_sec,
+        'bodyLoudnessMatchDb': gain_db,
+    }
+    voice_record = {
+        'audio': str(stitched_mp3),
+        'sha256': sha(stitched_mp3),
+        'duration': decoded_duration(stitched_mp3),
+        'alignment': str(out / 'alignment-check.json'),
+        'textSha256': digest(full_text),
+        'cacheKey': key,
+        'prebakedOpening': prebaked_meta,
+        **timing,
+    }
+    if merged_warnings:
+        voice_record['reviewWarnings'] = merged_warnings
+    write(job / 'voice.json', voice_record)
+    from shared_cache import SharedCache
+    shared = SharedCache(project_root())
+    write(cache, {'audio': str(stitched_mp3), 'sha256': sha(stitched_mp3), 'alignment': str(out / 'alignment-check.json'), 'prebakedOpening': prebaked_meta, **timing})
+    shared.store_files('voice', key, {'audio': stitched_mp3, 'alignment': out / 'alignment-check.json'}, {'textSha256': digest(full_text), 'prebakedOpening': prebaked_meta, **timing}, owner=job)
+    state(job, phase='voice_ready', next='build')
+    return read(job / 'voice.json')
+
+
 def voice_align(job, reuse=None):
     """Local Whisper alignment + single-pass atempo scaling + engine review (runs inside heavy_slot)."""
     plan, cfg, text, out, target, key, cache = _voice_cache_context(job, reuse=reuse)
     restored = _try_restore_voice_cache(job, text, out, key, cache, reuse=reuse)
     if restored is not None:
         return restored
+    prebaked = _resolve_prebaked_opening(job, plan, cfg) if not reuse else None
+    if prebaked is not None:
+        asset_dir, manifest = prebaked
+        return _voice_align_with_prebaked_opening(job, plan, cfg, text, out, target, key, cache, asset_dir, manifest)
     if not (out/'run.json').is_file():
         tts_res = voice_tts(job, reuse=reuse)
         if tts_res.get('cached'):

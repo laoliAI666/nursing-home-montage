@@ -561,11 +561,16 @@ class Pipeline:
             slot.release()
 
     def _avatars_cached_locally(self, job):
-        """Return True when every entry in avatars.json already has a hash-verified local video."""
+        """Return True when every entry in avatars.json already has a hash-verified local video (or avatars is empty)."""
         try:
-            avatars = self.read(job / 'avatars.json', [])
-            if not isinstance(avatars, list) or not avatars:
+            avatars_path = job / 'avatars.json'
+            if not avatars_path.is_file():
                 return False
+            avatars = self.read(avatars_path, None)
+            if not isinstance(avatars, list):
+                return False
+            if not avatars:
+                return True
             for avatar in avatars:
                 if not isinstance(avatar, dict) or not avatar.get('id'):
                     return False
@@ -578,6 +583,37 @@ class Pipeline:
                     return False
                 video = Path(raw_video)
                 if not video.is_file() or fingerprint(video) != expected_sha:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _cutouts_cached_locally(self, job):
+        """Return True when avatars is empty or every avatar cutout & composed HTML are already hash-verified."""
+        try:
+            avatars_path = job / 'avatars.json'
+            if not avatars_path.is_file() or not (job / 'index.html').is_file():
+                return False
+            avatars = self.read(avatars_path, None)
+            if not isinstance(avatars, list):
+                return False
+            if not avatars:
+                return True
+            if not self._avatars_cached_locally(job):
+                return False
+            for avatar in avatars:
+                if not isinstance(avatar, dict) or not avatar.get('id') or not avatar.get('video'):
+                    return False
+                target = job / str(avatar['video'])
+                if not target.is_file():
+                    return False
+                cut_rec = self.read(target.parent / 'cutout-source.json', {})
+                if not isinstance(cut_rec, dict) or not cut_rec.get('sha256'):
+                    return False
+                if fingerprint(target) != str(cut_rec['sha256']):
+                    return False
+                stability = cut_rec.get('stability') or {}
+                if isinstance(stability, dict) and stability and not stability.get('passed', True):
                     return False
             return True
         except Exception:
@@ -883,7 +919,22 @@ class Pipeline:
                 if not self.gate(job,step):
                     self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
                     return {'state':'needs_review','gate':step,'job':str(job),'phase':PHASE[step]}
+            elif step == 'avatars' and not self.invoke_override and self._avatars_cached_locally(job):
+                avatars_list = self.read(job / 'avatars.json', [])
+                note = '已关闭开场数字人，跳过数字人生成' if not avatars_list else '复用预渲染开场数字人，跳过云端生成'
+                self.app.queue.report(ident, lease, PHASE[step], 'running', note)
+                self.write(job / 'state.json', {**self.read(job / 'state.json', {}), 'phase': 'avatars_ready', 'pending': []})
+            elif step == 'cutouts' and not self.invoke_override and self._cutouts_cached_locally(job):
+                avatars_list = self.read(job / 'avatars.json', [])
+                note = '无数字人图层，跳过抠像处理' if not avatars_list else '复用预渲染开场抠像，跳过本地抠像'
+                self.app.queue.report(ident, lease, PHASE[step], 'running', note)
+                self.write(job / 'state.json', {**self.read(job / 'state.json', {}), 'phase': 'composed'})
             else:
+                if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
+                    pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
+                    if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):
+                        self.app.queue.report(ident, lease, PHASE[step], 'running', '检查并等待数字人开场预渲染视频就绪')
+                        self.app.opening_prebake.wait_until_ready(str(pre_cfg['personId']), str(pre_cfg['fingerprint']), timeout=900)
                 avatar_slot = (
                     None
                     if (step != 'avatars' or self._avatars_cached_locally(job))
@@ -919,6 +970,18 @@ class Pipeline:
                             t_carve = threading.Thread(target=_run_carve_prep, name=f"prep-carve-{row['id'][:8]}", daemon=True)
                             t_carve.start()
                             pre_threads.append(t_carve)
+                elif step == 'cover' and not self.invoke_override and os.environ.get('MONTAGE_DISABLE_PARALLEL_PREP') != '1':
+                    if 'carve' not in journal['steps'] and (job / 'index.html').is_file() and (job / 'bgm-timeline.json').is_file():
+                        def _run_carve_during_cover():
+                            try:
+                                k_code, _ = self.invoke(row, lease, 'carve', job=job, lock_suffix='carve')
+                                if k_code == 0:
+                                    pre_done['carve'] = True
+                            except Exception:
+                                pass
+                        t_carve = threading.Thread(target=_run_carve_during_cover, name=f"prep-carve-{row['id'][:8]}", daemon=True)
+                        t_carve.start()
+                        pre_threads.append(t_carve)
                 try:
                     with self._hold_slot(row, lease, avatar_slot, '等待数字人并发槽位（另一条视频正在生成）', phase=PHASE[step]):
                         self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)

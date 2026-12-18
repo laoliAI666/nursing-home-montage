@@ -157,6 +157,7 @@ class BatchPlanning:
             )
         person_id = (task.get('videoSpecs') or [{'person': task.get('person')}])[min(index, max(0, len(task.get('videoSpecs') or [1]) - 1))].get('person')
         has_bound_hook = bool(respect_hook and (task.get('personClosingHooks') or {}).get(person_id))
+        has_person_opening = bool((task.get('personOpeningHooks') or {}).get(person_id))
         lines = [row.get('text','') for row in plan.get('sentences', [])]
         if budget is not None:
             effective_budget = dict(budget)
@@ -171,7 +172,7 @@ class BatchPlanning:
             rules=rules,
             skip_banned_last=has_bound_hook,
             institution=task.get('institutionName', ''),
-            skip_first=use_opening_lib,
+            skip_first=(use_opening_lib or has_person_opening),
             skip_last=has_bound_hook,
         ).values())
         if size or issues:

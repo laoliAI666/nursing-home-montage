@@ -1369,8 +1369,249 @@ function formatTrackDuration(seconds) {
   const n = Math.round(seconds || 0), h = Math.floor(n / 3600), m = Math.floor(n / 60) % 60;
   return (h ? h + ':' : '') + String(m).padStart(h ? 2 : 1, '0') + ':' + String(n % 60).padStart(2, '0');
 }
+let openingPrebakePollTimer = null;
+function personOpeningHooksList() {
+  return Array.isArray(state.config?.personOpeningHooks) ? state.config.personOpeningHooks : [];
+}
+function personClosingHooksList() {
+  return Array.isArray(state.config?.personClosingHooks) ? state.config.personClosingHooks : [];
+}
+function renderPersonHookText(template, personName = '') {
+  const raw = String(template || '').replace(/[\r\n\s]+/g, ' ').trim();
+  if (!raw) return '';
+  const name = String(personName || '').replace(/（[^（）]*）|\([^()]*\)/g, '').trim();
+  let out = raw;
+  if (name) {
+    out = out.replace(/\{\{人物\}\}|\{人物\}/g, name);
+  } else {
+    out = out.replace(/我是\{\{人物\}\}，|我是\{人物\}，/g, '')
+      .replace(/今天\{\{人物\}\}先|今天\{人物\}先/g, '今天我先')
+      .replace(/今天\{\{人物\}\}|今天\{人物\}/g, '今天我')
+      .replace(/\{\{人物\}\}|\{人物\}/g, '我');
+  }
+  out = out.replace(/（[^（）]*）|\([^()]*\)/g, '').replace(/\s+/g, ' ').trim();
+  if (out && !/[。！？!?]$/.test(out)) out += '。';
+  return out;
+}
+function estimateOpeningCost(template, personName, person, speechRate) {
+  const text = renderPersonHookText(template, personName);
+  const chars = (text.match(/[\u3400-\u9fffA-Za-z0-9]/g) || []).length;
+  const costPerSecond = Number(state.config?.openingAvatarCostPerSecond) || 0.5;
+  if (!chars) return { text: '', chars: 0, seconds: 0, costPerSecond, costYuan: 0 };
+  const ref = person?.narrationReference || null;
+  let cps = (ref && typeof ref.characters_per_second === 'number' && ref.characters_per_second >= 2 && ref.characters_per_second <= 6.5)
+    ? ref.characters_per_second : 4.0;
+  const rateNum = Math.max(-50, Math.min(100, Number(speechRate ?? person?.speech_rate ?? 0) || 0));
+  if (!ref || Number(ref.speech_rate ?? 0) !== rateNum) {
+    const factor = Math.max(0.65, Math.min(1.5, 1 + rateNum / 100));
+    cps = cps * factor;
+  }
+  const seconds = Math.max(4.0, Math.round((chars / Math.max(2.2, cps) + 0.35) * 10) / 10);
+  const costYuan = Math.round(seconds * costPerSecond * 100) / 100;
+  return { text, chars, seconds, costPerSecond, costYuan };
+}
+function openingStatusBadge(p) {
+  const enabled = p?.opening_avatar_enabled !== false;
+  if (!enabled) return '<span class="person-opening-pill is-off">无开场数字人</span>';
+  const oa = p?.openingAsset || {};
+  if (oa.status === 'ready') return '<span class="person-opening-pill is-ready">开场视频就绪</span>';
+  if (oa.status === 'pending' || oa.status === 'rendering') return '<span class="person-opening-pill is-rendering">开场渲染中…</span>';
+  if (oa.status === 'failed') return '<span class="person-opening-pill is-failed">开场渲染失败</span>';
+  if (oa.status === 'no_hook') return '<span class="person-opening-pill is-global">跟随全局开头</span>';
+  return '';
+}
+function scheduleOpeningPrebakePoll() {
+  if (openingPrebakePollTimer) {
+    clearTimeout(openingPrebakePollTimer);
+    openingPrebakePollTimer = null;
+  }
+  const hasRendering = (state.config?.people || []).some(p => ['pending', 'rendering'].includes(p.openingAsset?.status));
+  if (!hasRendering) return;
+  openingPrebakePollTimer = setTimeout(async () => {
+    openingPrebakePollTimer = null;
+    try {
+      await refresh(false, true);
+      if (route === 'people') {
+        document.querySelectorAll('[data-person-opening-badge]').forEach(el => {
+          const p = (state.config?.people || []).find(x => x.id === el.dataset.personOpeningBadge);
+          if (p) el.innerHTML = openingStatusBadge(p);
+        });
+      }
+      if (editPerson && personEditorDialog?.isConnected) {
+        const form = personEditorDialog.querySelector('#person-form');
+        const p = (state.config?.people || []).find(x => x.id === editPerson);
+        if (form && p && typeof form._refreshOpeningPreview === 'function') form._refreshOpeningPreview(p);
+      }
+    } catch (_) {}
+    scheduleOpeningPrebakePoll();
+  }, 4000);
+}
+function confirmOpeningRenderCost({ reason, hookText, seconds, costPerSecond, costYuan }) {
+  return new Promise(resolve => {
+    const dlg = document.createElement('dialog');
+    dlg.className = 'style-dialog opening-cost-dialog';
+    const done = ok => { dlg.close(); dlg.remove(); resolve(ok); };
+    dlg.innerHTML = `
+      <div class="style-dialog-head">
+        <div>
+          <h2>确认后台渲染开场数字人视频</h2>
+          <p class="style-dialog-sub">${E(reason)}</p>
+        </div>
+        <button type="button" data-cost-cancel aria-label="取消">${icon('close')}</button>
+      </div>
+      <div class="opening-cost-body">
+        <div class="opening-cost-summary">
+          <div class="opening-cost-metric"><span>计费参考</span><strong>约 ${E(costPerSecond)} 元 / 秒</strong></div>
+          <div class="opening-cost-metric"><span>当前钩子预计时长</span><strong>约 ${E(seconds.toFixed(1))} 秒</strong></div>
+          <div class="opening-cost-metric is-accent"><span>本次预计花费</span><strong>约 ¥${E(costYuan.toFixed(2))} 元</strong></div>
+        </div>
+        <div class="opening-cost-quote">
+          <small>将用于渲染的开场钩子：</small>
+          <p>「${E(hookText)}」</p>
+        </div>
+        <p class="form-help">保存后将在后台自动完成语音合成、云端数字人生成与透明抠像并永久缓存；后续同钩子出片直接复用（0 秒、不重复扣费），关闭开场数字人后再重新开启也会直接复用已保存的视频。</p>
+      </div>
+      <div class="person-modal-foot">
+        <div class="person-save-messages"></div>
+        <div class="person-modal-foot-actions">
+          <button type="button" class="secondary" data-cost-cancel>取消</button>
+          <button type="button" class="primary" data-cost-confirm>${icon('spark')} 确认保存并开始渲染</button>
+        </div>
+      </div>`;
+    dlg.querySelectorAll('[data-cost-cancel]').forEach(b => b.addEventListener('click', () => done(false)));
+    dlg.querySelector('[data-cost-confirm]')?.addEventListener('click', () => done(true));
+    dlg.addEventListener('cancel', e => { e.preventDefault(); done(false); });
+    document.body.append(dlg);
+    dlg.showModal();
+  });
+}
+function openPersonHooksManagerModal(initialTab = 'opening') {
+  let tab = initialTab === 'closing' ? 'closing' : 'opening';
+  let openingDraft = personOpeningHooksList().map(x => ({ ...x }));
+  let closingDraft = personClosingHooksList().map(x => ({ ...x }));
+  const dlg = document.createElement('dialog');
+  dlg.className = 'style-dialog ts-modal-dialog ts-opening-hooks-dialog';
+  const close = () => { dlg.close(); dlg.remove(); };
+  function paint() {
+    const items = tab === 'opening' ? openingDraft : closingDraft;
+    const isOpening = tab === 'opening';
+    dlg.innerHTML = `
+      <div class="style-dialog-head">
+        <div>
+          <h2>管理数字人片头 / 片尾钩子库</h2>
+          <p class="style-dialog-sub">片头钩子用于跨养老院预渲染复用（默认 10 条，不含具体院名）；片尾钩子用于固定收口引导（默认 10 条，含「留言养老院」）。</p>
+        </div>
+        <button type="button" data-close aria-label="关闭">${icon('close')}</button>
+      </div>
+      <div class="ts-oh-body">
+        <div class="filter-tabs" style="margin-bottom:12px">
+          <button type="button" class="${isOpening ? 'active' : ''}" data-hook-tab="opening">片头钩子库（${openingDraft.length} 条）</button>
+          <button type="button" class="${!isOpening ? 'active' : ''}" data-hook-tab="closing">片尾钩子库（${closingDraft.length} 条）</button>
+        </div>
+        <div class="ts-sec-card">
+          <div class="ts-tag-input-row">
+            <input class="input" id="phm-new-input" maxlength="120" placeholder="${isOpening ? '输入新片头钩子（可用 {人物} 占位，不要用 {养老院} 和括号）' : '输入新片尾钩子（建议包含「留言养老院」，可用 {人物} 占位，不要含括号）'}">
+            <button type="button" class="secondary ts-btn-sm" id="phm-add-btn">添加钩子</button>
+          </div>
+        </div>
+        <div class="ts-sec-card">
+          <div class="ts-oh-list">
+            ${items.map((row, idx) => `
+              <div class="ts-oh-row">
+                <span class="ts-oh-idx">${idx + 1}</span>
+                <div class="ts-oh-fields">
+                  <input class="input ts-oh-input" data-phm-edit="${idx}" maxlength="120" value="${E(row.text)}">
+                  <small class="ts-oh-preview" data-phm-preview="${idx}">预览：${E(renderPersonHookText(row.text, '梅子'))}</small>
+                </div>
+                <button type="button" class="text-button ts-btn-danger" data-phm-rm="${idx}" ${items.length <= 1 ? 'disabled' : ''}>删除</button>
+              </div>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="ts-modal-foot">
+        <div class="ts-modal-foot-left">
+          <button type="button" class="secondary ts-btn-sm ts-btn-warn" id="phm-reset-btn">恢复默认 10 条</button>
+          <span class="inline-error" id="phm-error" role="alert"></span>
+        </div>
+        <div class="ts-modal-foot-right">
+          <button type="button" class="secondary" data-close>取消</button>
+          <button type="button" class="primary" id="phm-save-btn">保存当前钩子库</button>
+        </div>
+      </div>`;
+    dlg.querySelectorAll('[data-close]').forEach(b => { b.onclick = close; });
+    dlg.querySelectorAll('[data-hook-tab]').forEach(b => {
+      b.onclick = () => { tab = b.dataset.hookTab; paint(); };
+    });
+    const addItem = () => {
+      const inp = dlg.querySelector('#phm-new-input');
+      const val = (inp?.value || '').trim();
+      const errEl = dlg.querySelector('#phm-error');
+      if (errEl) errEl.textContent = '';
+      if (!val) return;
+      if (/[（()）]/.test(val)) { if (errEl) errEl.textContent = '钩子请不要包含括号'; return; }
+      if (isOpening && /\{\{?养老院\}\}?/.test(val)) { if (errEl) errEl.textContent = '数字人片头钩子用于跨养老院复用，请不要使用 {养老院}'; return; }
+      if (!items.some(x => x.text === val)) items.push({ id: '', text: val, builtin: false });
+      paint();
+    };
+    dlg.querySelector('#phm-add-btn')?.addEventListener('click', addItem);
+    dlg.querySelector('#phm-new-input')?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addItem(); } });
+    dlg.querySelectorAll('[data-phm-edit]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const i = Number(inp.dataset.phmEdit);
+        items[i].text = inp.value;
+        const pv = dlg.querySelector(`[data-phm-preview="${i}"]`);
+        if (pv) pv.textContent = '预览：' + renderPersonHookText(inp.value, '梅子');
+      });
+    });
+    dlg.querySelectorAll('[data-phm-rm]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (items.length <= 1) return;
+        items.splice(Number(btn.dataset.phmRm), 1);
+        paint();
+      });
+    });
+    dlg.querySelector('#phm-reset-btn')?.addEventListener('click', async e => {
+      const errEl = dlg.querySelector('#phm-error');
+      if (errEl) errEl.textContent = '';
+      await busy(e.currentTarget, async () => {
+        try {
+          const endpoint = isOpening ? '/api/people/opening-hooks' : '/api/people/closing-hooks';
+          const res = await api(endpoint, { resetDefault: true });
+          if (res.config) state.config = res.config;
+          if (isOpening) openingDraft = personOpeningHooksList().map(x => ({ ...x }));
+          else closingDraft = personClosingHooksList().map(x => ({ ...x }));
+          paint();
+          notify(`已恢复默认 10 条${isOpening ? '片头' : '片尾'}钩子`);
+        } catch (err) {
+          if (errEl) errEl.textContent = err.message;
+        }
+      });
+    });
+    dlg.querySelector('#phm-save-btn')?.addEventListener('click', async e => {
+      const errEl = dlg.querySelector('#phm-error');
+      if (errEl) errEl.textContent = '';
+      const cleaned = items.map(x => ({ ...x, text: String(x.text || '').trim() })).filter(x => x.text);
+      if (!cleaned.length) { if (errEl) errEl.textContent = '至少保留 1 条钩子模板'; return; }
+      await busy(e.currentTarget, async () => {
+        try {
+          const endpoint = isOpening ? '/api/people/opening-hooks' : '/api/people/closing-hooks';
+          const res = await api(endpoint, { items: cleaned });
+          if (res.config) state.config = res.config;
+          notify(`已保存${isOpening ? '片头' : '片尾'}钩子库（共 ${cleaned.length} 条）`);
+          close();
+        } catch (err) {
+          if (errEl) errEl.textContent = err.message;
+        }
+      });
+    });
+  }
+  document.body.append(dlg);
+  dlg.showModal();
+  dlg.addEventListener('click', e => { if (e.target === dlg) close(); });
+  paint();
+}
 function renderPeople() {
-  main.innerHTML = `${heading('每条视频，都有自己的主角。','照片、音色、配乐、视频风格、片尾钩子与分发账号统一归档在人物资料中，选好人物即可制作。',`<button class="secondary" data-action="add-person">${icon('plus')} 添加数字人</button>`)}<div class="people-grid">${state.config.people.map(p => {
+  main.innerHTML = `${heading('每条视频，都有自己的主角。','照片、音色、配乐、视频风格、片头/片尾钩子与分发账号统一归档在人物资料中，选好人物即可制作。',`<div class="people-head-actions"><button class="secondary" data-action="manage-person-hooks">${icon('spark')} 管理片头/片尾钩子库</button><button class="secondary" data-action="add-person">${icon('plus')} 添加数字人</button></div>`)}<div class="people-grid">${state.config.people.map(p => {
     const covers = state.styles?.covers || [];
     const videos = state.styles?.videos || [];
     const defCover = covers.find(x => x.id === state.styles?.defaultCoverId) || covers[0];
@@ -1389,8 +1630,9 @@ function renderPeople() {
       styleLine = `封面：${cName} · 视频：${vName}`;
     }
     const dialectPrefix = p.voice_dialect ? `方言：${dialectLabel(p.voice_dialect, true)} · ` : '';
-    return `<article class="person-card"><div class="portrait-area">${p.hasPortrait ? `<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片">` : ''}${p.isDefault ? badge('默认出镜') : ''}</div><div class="person-card-content"><h2>${E(p.name)} <span data-person-ready="${E(p.id)}">${personReadiness(p)}</span></h2><p class="person-card-styles">${E(dialectPrefix + styleLine)}</p><button class="secondary" data-action="edit-person" data-id="${E(p.id)}">编辑人物资料 ${icon('arrow-right')}</button></div></article>`;
+    return `<article class="person-card"><div class="portrait-area">${p.hasPortrait ? `<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片">` : ''}${p.isDefault ? badge('默认出镜') : ''}</div><div class="person-card-content"><h2>${E(p.name)} <span data-person-ready="${E(p.id)}">${personReadiness(p)}</span></h2><div class="person-card-opening" data-person-opening-badge="${E(p.id)}">${openingStatusBadge(p)}</div><p class="person-card-styles">${E(dialectPrefix + styleLine)}</p><button class="secondary" data-action="edit-person" data-id="${E(p.id)}">编辑人物资料 ${icon('arrow-right')}</button></div></article>`;
   }).join('')}<button class="add-person" data-action="add-person">${icon('plus')}<strong>添加一位新数字人</strong><small>形象、声音、风格、配乐与平台账号<br>一次绑好，做片直接复用。</small></button></div>`;
+  scheduleOpeningPrebakePoll();
   if (editPerson !== undefined && (!personEditorDialog || !personEditorDialog.isConnected)) {
     openPersonEditor(editPerson);
   }
@@ -1461,7 +1703,34 @@ function personEditor() {
   const p = state.config.people.find(person=>person.id===editPerson);
   const provider=p?personVoicePlatform(p):state.config.voice.provider;
   const boundMusicId = p?.music_track_id || '';
-  const closingHook = p?.closing_hook || '';
+  const openingHooks = personOpeningHooksList();
+  const closingHooks = personClosingHooksList();
+  const openingAvatarEnabled = p ? (p.opening_avatar_enabled !== false) : true;
+  let initOpeningId = p?.opening_hook_id || '';
+  let initOpeningText = p?.opening_hook_text || '';
+  let initClosingId = p?.closing_hook_id || '';
+  let closingHook = p?.closing_hook || '';
+  if (!p) {
+    if (openingHooks.length) {
+      const pickedOpen = openingHooks[Math.floor(Math.random() * openingHooks.length)];
+      initOpeningId = pickedOpen.id;
+      initOpeningText = pickedOpen.text;
+    }
+    if (closingHooks.length) {
+      const pickedClose = closingHooks[Math.floor(Math.random() * closingHooks.length)];
+      initClosingId = pickedClose.id;
+      closingHook = pickedClose.text;
+    }
+  } else {
+    if (!initOpeningId && initOpeningText) {
+      const matchOpen = openingHooks.find(x => x.text === initOpeningText);
+      if (matchOpen) initOpeningId = matchOpen.id;
+    }
+    if (!initClosingId && closingHook) {
+      const matchClose = closingHooks.find(x => x.text === closingHook);
+      if (matchClose) initClosingId = matchClose.id;
+    }
+  }
   const xhsId = p?.xiaohongshu_account_id ?? p?.platform_accounts?.xiaohongshu ?? '';
   const dyId = p?.douyin_account_id ?? p?.platform_accounts?.douyin ?? '';
   const channelsId = p?.channels_account_id ?? p?.platform_accounts?.channels ?? '';
@@ -1554,16 +1823,63 @@ function personEditor() {
             </section>
 
             <section class="person-module" id="person-module-narration" data-module="narration">
-              <div class="person-module-head"><span class="person-module-icon">${icon('text')}</span><div><h3>口播内容</h3><p>固定该数字人的片尾收口话术与表达偏好。</p></div></div>
-              <div class="form-group">
+              <div class="person-module-head"><span class="person-module-icon">${icon('text')}</span><div><h3>口播内容</h3><p>集中管理该数字人的开场数字人开关、片头钩子（预渲染复用）与片尾钩子。</p></div></div>
+              <div class="switch-row person-opening-switch-row">
+                <label for="person-opening-avatar-enabled">
+                  <strong>使用开场数字人</strong>
+                  <small class="ts-sw-desc">默认开启；关闭后该数字人制作的视频开场不出现数字人（纯实拍 + 字幕），也不产生数字人渲染费用。关闭后再次开启将直接复用已保存的开场视频。</small>
+                </label>
+                <input class="switch" type="checkbox" id="person-opening-avatar-enabled" name="opening_avatar_enabled" ${openingAvatarEnabled ? 'checked' : ''}>
+              </div>
+
+              <div class="form-group person-hook-card" id="person-opening-hook-card">
                 <div class="label-row">
-                  <label class="field-label" for="person-closing-hook" style="margin:0">片尾钩子（口播最后一句话）<span class="optional">选填</span></label>
+                  <label class="field-label" for="person-opening-hook-select" style="margin:0">片头钩子（开场第一句话）<span class="optional">可取消，取消后走全局文本风格</span></label>
+                  <div class="person-hook-actions">
+                    <button type="button" class="text-button" id="btn-random-opening-hook">随机换一条</button>
+                    <button type="button" class="text-button" id="btn-clear-opening-hook">取消选择</button>
+                    <button type="button" class="text-button" id="btn-toggle-add-opening-hook">${icon('plus')} 新增片头钩子</button>
+                  </div>
+                </div>
+                <select id="person-opening-hook-select" name="opening_hook_id" data-native-select>
+                  <option value="">不使用片头钩子（跟随全局文本风格配置）</option>
+                  ${openingHooks.map(h => `<option value="${E(h.id)}" ${h.id === initOpeningId ? 'selected' : ''}>${E(h.text)}</option>`).join('')}
+                  ${(!initOpeningId && initOpeningText) ? `<option value="__custom__" selected>${E(initOpeningText)}（当前自定义）</option>` : ''}
+                </select>
+                <input type="hidden" id="person-opening-hook-text" name="opening_hook_text" value="${E(initOpeningText)}">
+                <div class="person-hook-add-row" id="person-opening-hook-add-row" hidden>
+                  <input class="input" id="person-opening-hook-new-input" maxlength="120" placeholder="输入新片头钩子（支持 {人物}，勿用 {养老院} 和括号）">
+                  <button type="button" class="secondary ts-btn-sm" id="btn-save-new-opening-hook">添加并选用</button>
+                </div>
+                <p id="person-opening-hook-add-err" class="inline-error" role="alert"></p>
+                <div id="person-opening-hook-preview" class="person-opening-preview-box"></div>
+              </div>
+
+              <div class="form-group person-hook-card" id="person-closing-hook-card">
+                <div class="label-row">
+                  <label class="field-label" for="person-closing-hook-select" style="margin:0">片尾钩子（口播最后一句话）<span class="optional">选填，可取消或微调</span></label>
+                  <div class="person-hook-actions">
+                    <button type="button" class="text-button" id="btn-random-closing-hook">随机换一条</button>
+                    <button type="button" class="text-button" id="btn-clear-closing-hook">取消选择</button>
+                    <button type="button" class="text-button" id="btn-toggle-add-closing-hook">${icon('plus')} 新增片尾钩子</button>
+                  </div>
+                </div>
+                <select id="person-closing-hook-select" name="closing_hook_id" data-native-select>
+                  <option value="">不使用固定片尾钩子（由 AI 按文本风格生成）</option>
+                  ${closingHooks.map(h => `<option value="${E(h.id)}" ${h.id === initClosingId ? 'selected' : ''}>${E(h.text)}</option>`).join('')}
+                </select>
+                <div class="person-hook-add-row" id="person-closing-hook-add-row" hidden>
+                  <input class="input" id="person-closing-hook-new-input" maxlength="120" placeholder="输入新片尾钩子（建议包含「留言养老院」，勿含括号）">
+                  <button type="button" class="secondary ts-btn-sm" id="btn-save-new-closing-hook">添加并选用</button>
+                </div>
+                <p id="person-closing-hook-add-err" class="inline-error" role="alert"></p>
+                <div class="label-row" style="margin-top:8px">
+                  <label class="form-help" for="person-closing-hook" style="margin:0">当前片尾实际文案（可直接微调，清空即取消片尾钩子）</label>
                   <span id="person-hook-count" class="person-hook-count">${closingHook.length} / 120 字</span>
                 </div>
-                <textarea id="person-closing-hook" name="closing_hook" rows="3" maxlength="120" placeholder="例如：养老这件事，交给懂的人。我是税嘉，在重庆替你看100家养老院。想实地参观的，评论区扣参观，我安排。">${E(closingHook)}</textarea>
-                <p class="form-help">留空则由 AI 按默认咨询引导生成。填写后，该数字人每条口播最后一句将固定原样念出这段话（请不要包含括号）。</p>
+                <textarea id="person-closing-hook" name="closing_hook" rows="3" maxlength="120" placeholder="例如：想了解这家养老院收费和房型的，评论区留言养老院，我发你详细资料。">${E(closingHook)}</textarea>
+                <p class="form-help">支持 <code>{人物}</code> 自动替换为当前数字人称呼；留空则由 AI 按全局文本风格的咨询引导生成（请不要包含括号）。</p>
               </div>
-              <div class="module-roadmap"><span>规划中</span><p>口播语气风格将在后续版本加入本模块，与片尾钩子统一管理。</p></div>
             </section>
 
             <section class="person-module" id="person-module-visual" data-module="visual">
@@ -1854,6 +2170,17 @@ function bindPerson() {
       if (portraitStatus) portraitStatus.textContent = '';
       const current = editing();
       if (!current) return;
+      if (current.opening_avatar_enabled !== false && current.opening_hook_text && current.speaker) {
+        const est = estimateOpeningCost(current.opening_hook_text, current.name, current, current.speech_rate);
+        const ok = await confirmOpeningRenderCost({
+          reason: '更换人物图片后，系统将基于新图片在后台重新渲染该数字人的默认开场视频。',
+          hookText: est.text,
+          seconds: est.seconds,
+          costPerSecond: est.costPerSecond,
+          costYuan: est.costYuan,
+        });
+        if (!ok) return;
+      }
       const ext = (file.name.match(/\.[^.]+$/)?.[0] || '').toLowerCase();
       if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext) || !file.size || file.size > 20 * 1024 * 1024) {
         if (portraitError) portraitError.textContent = '请选择不超过 20 MB 的 JPG、PNG 或 WebP 图片。';
@@ -1951,8 +2278,205 @@ function bindPerson() {
       });
     }
   }
+  const openingAvatarToggle = $('#person-opening-avatar-enabled');
+  const openingHookSelect = $('#person-opening-hook-select');
+  const openingHookTextInput = $('#person-opening-hook-text');
+  const openingHookPreview = $('#person-opening-hook-preview');
+  const openingAddRow = $('#person-opening-hook-add-row');
+  const openingNewInput = $('#person-opening-hook-new-input');
+  const openingAddErr = $('#person-opening-hook-add-err');
+  const closingHookSelect = $('#person-closing-hook-select');
+  const closingAddRow = $('#person-closing-hook-add-row');
+  const closingNewInput = $('#person-closing-hook-new-input');
+  const closingAddErr = $('#person-closing-hook-add-err');
   const hookInput = $('#person-closing-hook');
   const hookCount = $('#person-hook-count');
+
+  const evaluateOpeningRenderNeed = (overridePerson = null) => {
+    const p = overridePerson || editing();
+    const enabled = Boolean(openingAvatarToggle ? openingAvatarToggle.checked : true);
+    const rawTemplate = String(openingHookTextInput?.value || '').trim();
+    const personName = String(form.elements.name?.value || p?.name || '').trim();
+    const speechRate = Number(form.elements.speech_rate?.value ?? p?.speech_rate ?? 0) || 0;
+    const est = estimateOpeningCost(rawTemplate, personName, p, speechRate);
+    if (!enabled) return { enabled: false, hasHook: Boolean(rawTemplate), willRender: false, willReuse: false, est, reason: '' };
+    if (!rawTemplate) return { enabled: true, hasHook: false, willRender: false, willReuse: false, est, reason: '' };
+    const provider = form.elements.person_voice_provider?.value || (p ? personVoicePlatform(p) : state.config.voice.provider);
+    const activeSpeakerField = form.querySelector(`[data-person-platform="${provider}"] input[name="speaker"]`);
+    const formSpeaker = String(activeSpeakerField?.value || '').trim();
+    const hasVoice = Boolean(formSpeaker || p?.speaker || draft.results.size > 0);
+    if (!hasVoice) return { enabled: true, hasHook: true, hasVoice: false, willRender: false, willReuse: false, est, reason: '' };
+    if (p) {
+      const oa = p.openingAsset || {};
+      const curDialect = String(form.elements.voice_dialect?.value || '').trim();
+      const prevDialect = String(p.voice_dialect || '').trim();
+      const curProvider = String(provider || 'volcengine');
+      const prevProvider = String(p.voice_provider || 'volcengine');
+      const curModel = curProvider === 'aliyun' ? String(form.elements.person_aliyun_model?.value || '') : curProvider === 'volcengine' ? String(form.elements.person_volcengine_model?.value || '') : '';
+      const prevModel = prevProvider === 'aliyun' ? String(p.aliyun_model || state.config.voice.aliyunModel || '') : prevProvider === 'volcengine' ? String(personVolcengineModel(p) || '') : '';
+      const sameVoice = (
+        draft.results.size === 0
+        && curProvider === prevProvider
+        && curModel === prevModel
+        && (!formSpeaker || formSpeaker === (p.speaker || ''))
+        && curDialect === prevDialect
+        && speechRate === Number(p.speech_rate ?? 0)
+      );
+      const sameHook = est.text === String(oa.hookText || '');
+      if (sameVoice && sameHook && oa.cachedReady) {
+        return { enabled: true, hasHook: true, hasVoice: true, willRender: false, willReuse: true, est, reason: '' };
+      }
+      if (sameVoice && sameHook && ['pending', 'rendering'].includes(oa.status)) {
+        return { enabled: true, hasHook: true, hasVoice: true, willRender: false, willReuse: false, isRendering: true, est, reason: '' };
+      }
+      let reason = '已开启开场数字人，保存后将开始后台渲染默认开场视频。';
+      if (p.opening_avatar_enabled === false) {
+        reason = '已重新开启开场数字人（尚无匹配当前钩子的已保存视频），保存后将开始后台渲染。';
+      } else if (rawTemplate !== String(p.opening_hook_text || '')) {
+        reason = '更换了开场钩子，保存后将在后台重新渲染对应的开场数字人视频。';
+      } else if (!sameVoice) {
+        reason = '修改了音色、方言或语速，保存后将在后台重新渲染开场数字人视频以保证口型一致。';
+      }
+      return { enabled: true, hasHook: true, hasVoice: true, willRender: true, willReuse: false, est, reason };
+    }
+    return {
+      enabled: true,
+      hasHook: true,
+      hasVoice: true,
+      willRender: true,
+      willReuse: false,
+      est,
+      reason: '首次创建数字人并开启了开场数字人，保存后将开始后台渲染默认开场视频。',
+    };
+  };
+
+  const renderOpeningPreviewBox = (overridePerson = null) => {
+    if (!openingHookPreview) return;
+    const p = overridePerson || editing();
+    const plan = evaluateOpeningRenderNeed(p);
+    const oa = p?.openingAsset || {};
+    if (!plan.hasHook) {
+      openingHookPreview.innerHTML = `<p class="form-help" style="margin:0">${plan.enabled
+        ? '当前未绑定专属片头钩子：制作时将使用「风格库 → 文本风格」中的全局开头配置，并按单条视频实时生成开场数字人。'
+        : '当前已关闭开场数字人且未绑定片头钩子：开场文案将按全局文本风格生成，画面仅展示实拍与字幕。'}</p>`;
+      return;
+    }
+    const previewLine = `<div class="person-opening-quote"><span>开场预览：</span><strong>「${E(plan.est.text)}」</strong><small>约 ${E(plan.est.seconds.toFixed(1))} 秒 · 按 ${E(plan.est.costPerSecond)} 元/秒预计约 ¥${E(plan.est.costYuan.toFixed(2))} 元</small></div>`;
+    let statusHtml = '';
+    if (!plan.enabled) {
+      statusHtml = `<p class="form-help" style="margin:6px 0 0">已关闭开场数字人：开场将仅由声音播报该钩子并配实拍画面，不生成数字人画面、不产生数字人费用。${oa.cachedReady ? '（本地仍保留此前已生成的开场数字人视频，再次开启可直接复用。）' : ''}</p>`;
+    } else if (plan.willReuse) {
+      const previewUrl = `/media/person/${encodeURIComponent(p.id)}/opening-preview?v=${encodeURIComponent(oa.fingerprint || '')}`;
+      statusHtml = `<div class="person-opening-ready-bar"><span class="person-opening-pill is-ready">已保存匹配开场视频</span><small>直接复用（0 秒出片、不重复计费）${oa.spokenText && oa.spokenText !== oa.subtitleText ? ` · 粤语口播：「${E(oa.spokenText)}」` : ''}</small><button type="button" class="text-button" data-action="retry-opening-render" data-force="1">重新渲染</button></div>${oa.hasPreview ? `<video class="person-opening-video" controls preload="metadata" src="${E(previewUrl)}"></video>` : ''}`;
+    } else if (plan.isRendering) {
+      statusHtml = `<div class="person-opening-ready-bar"><span class="person-opening-pill is-rendering">后台正在渲染开场数字人视频…</span><small>完成后自动显示预览，可直接关闭窗口继续其他操作。</small></div>`;
+    } else if (p && oa.status === 'failed' && plan.est.text === String(oa.hookText || '')) {
+      statusHtml = `<div class="person-opening-ready-bar"><span class="person-opening-pill is-failed">上次渲染失败</span><small>${E(oa.error || '请检查凭据或稍后重试')}</small><button type="button" class="secondary ts-btn-sm" data-action="retry-opening-render">重试渲染</button></div>`;
+    } else if (!plan.hasVoice) {
+      statusHtml = `<p class="form-help" style="margin:6px 0 0">请先完成音色复刻（或保存后补充音色），音色就绪后保存将自动在后台渲染开场数字人视频。</p>`;
+    } else {
+      statusHtml = `<p class="form-help" style="margin:6px 0 0">点击下方「保存人物资料」确认后，将在后台自动渲染该开场数字人视频（预计约 ¥${E(plan.est.costYuan.toFixed(2))} 元），后续所有视频直接 0 秒复用。</p>`;
+    }
+    openingHookPreview.innerHTML = previewLine + statusHtml;
+    openingHookPreview.querySelector('[data-action="retry-opening-render"]')?.addEventListener('click', async ev => {
+      const force = ev.currentTarget.dataset.force === '1';
+      if (!p) return;
+      const ok = await confirmOpeningRenderCost({
+        reason: force ? '确认重新渲染该数字人的开场数字人视频（将覆盖当前缓存）。' : '重新触发该数字人的开场数字人视频渲染。',
+        hookText: plan.est.text,
+        seconds: plan.est.seconds,
+        costPerSecond: plan.est.costPerSecond,
+        costYuan: plan.est.costYuan,
+      });
+      if (!ok) return;
+      await busy(ev.currentTarget, async () => {
+        const res = await api(`/api/people/${encodeURIComponent(p.id)}/opening-render`, { force });
+        if (res.config) state.config = res.config;
+        const fresh = (state.config?.people || []).find(x => x.id === p.id);
+        renderOpeningPreviewBox(fresh);
+        scheduleOpeningPrebakePoll();
+        notify('已开始在后台渲染开场数字人视频');
+      });
+    });
+  };
+  form._refreshOpeningPreview = renderOpeningPreviewBox;
+
+  const rebuildOpeningSelect = (selectedId = '', customText = '') => {
+    if (!openingHookSelect) return;
+    const list = personOpeningHooksList();
+    openingHookSelect.innerHTML = `<option value="">不使用片头钩子（跟随全局文本风格配置）</option>`
+      + list.map(h => `<option value="${E(h.id)}" ${h.id === selectedId ? 'selected' : ''}>${E(h.text)}</option>`).join('')
+      + (!selectedId && customText ? `<option value="__custom__" selected>${E(customText)}（当前自定义）</option>` : '');
+    if (selectedId) openingHookSelect.value = selectedId;
+    else if (customText) openingHookSelect.value = '__custom__';
+    else openingHookSelect.value = '';
+  };
+  const rebuildClosingSelect = (selectedId = '') => {
+    if (!closingHookSelect) return;
+    const list = personClosingHooksList();
+    closingHookSelect.innerHTML = `<option value="">不使用固定片尾钩子（由 AI 按文本风格生成）</option>`
+      + list.map(h => `<option value="${E(h.id)}" ${h.id === selectedId ? 'selected' : ''}>${E(h.text)}</option>`).join('');
+    closingHookSelect.value = selectedId || '';
+  };
+
+  openingAvatarToggle?.addEventListener('change', () => renderOpeningPreviewBox());
+  openingHookSelect?.addEventListener('change', () => {
+    const val = openingHookSelect.value;
+    if (!val) {
+      if (openingHookTextInput) openingHookTextInput.value = '';
+    } else if (val !== '__custom__') {
+      const found = personOpeningHooksList().find(x => x.id === val);
+      if (openingHookTextInput) openingHookTextInput.value = found ? found.text : '';
+    }
+    renderOpeningPreviewBox();
+  });
+  form.querySelector('#btn-random-opening-hook')?.addEventListener('click', () => {
+    const list = personOpeningHooksList();
+    if (!list.length) return;
+    const cur = openingHookSelect?.value;
+    const pool = list.length > 1 ? list.filter(x => x.id !== cur) : list;
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    if (openingHookSelect) openingHookSelect.value = picked.id;
+    if (openingHookTextInput) openingHookTextInput.value = picked.text;
+    renderOpeningPreviewBox();
+  });
+  form.querySelector('#btn-clear-opening-hook')?.addEventListener('click', () => {
+    if (openingHookSelect) openingHookSelect.value = '';
+    if (openingHookTextInput) openingHookTextInput.value = '';
+    renderOpeningPreviewBox();
+  });
+  form.querySelector('#btn-toggle-add-opening-hook')?.addEventListener('click', () => {
+    if (!openingAddRow) return;
+    openingAddRow.hidden = !openingAddRow.hidden;
+    if (openingAddErr) openingAddErr.textContent = '';
+    if (!openingAddRow.hidden) openingNewInput?.focus();
+  });
+  const saveNewOpeningHook = async () => {
+    const val = (openingNewInput?.value || '').trim();
+    if (openingAddErr) openingAddErr.textContent = '';
+    if (!val) return;
+    if (/[（()）]/.test(val)) { if (openingAddErr) openingAddErr.textContent = '片头钩子请不要包含括号'; return; }
+    if (/\{\{?养老院\}\}?/.test(val)) { if (openingAddErr) openingAddErr.textContent = '数字人片头钩子用于跨养老院复用，请不要使用 {养老院}'; return; }
+    const btn = form.querySelector('#btn-save-new-opening-hook');
+    await busy(btn, async () => {
+      try {
+        const res = await api('/api/people/opening-hooks', { addText: val });
+        if (res.config) state.config = res.config;
+        const added = personOpeningHooksList().find(x => x.text === val) || personOpeningHooksList().slice(-1)[0];
+        rebuildOpeningSelect(added?.id || '', added?.text || val);
+        if (openingHookTextInput) openingHookTextInput.value = added?.text || val;
+        if (openingNewInput) openingNewInput.value = '';
+        if (openingAddRow) openingAddRow.hidden = true;
+        renderOpeningPreviewBox();
+        notify('已添加新片头钩子并选中');
+      } catch (err) {
+        if (openingAddErr) openingAddErr.textContent = err.message;
+      }
+    });
+  };
+  form.querySelector('#btn-save-new-opening-hook')?.addEventListener('click', saveNewOpeningHook);
+  openingNewInput?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveNewOpeningHook(); } });
+
   if (hookInput && hookCount) {
     const syncHookCount = () => {
       const val = hookInput.value.replace(/[\r\n]+/g, ' ').trim();
@@ -1962,10 +2486,74 @@ function bindPerson() {
       } else {
         hookInput.setCustomValidity('');
       }
+      if (closingHookSelect) {
+        const matched = personClosingHooksList().find(x => x.text === val);
+        closingHookSelect.value = matched ? matched.id : '';
+      }
     };
     hookInput.addEventListener('input', syncHookCount);
+    closingHookSelect?.addEventListener('change', () => {
+      const val = closingHookSelect.value;
+      if (!val) {
+        hookInput.value = '';
+      } else {
+        const found = personClosingHooksList().find(x => x.id === val);
+        if (found) hookInput.value = found.text;
+      }
+      syncHookCount();
+    });
+    form.querySelector('#btn-random-closing-hook')?.addEventListener('click', () => {
+      const list = personClosingHooksList();
+      if (!list.length) return;
+      const cur = closingHookSelect?.value;
+      const pool = list.length > 1 ? list.filter(x => x.id !== cur) : list;
+      const picked = pool[Math.floor(Math.random() * pool.length)];
+      if (closingHookSelect) closingHookSelect.value = picked.id;
+      hookInput.value = picked.text;
+      syncHookCount();
+    });
+    form.querySelector('#btn-clear-closing-hook')?.addEventListener('click', () => {
+      if (closingHookSelect) closingHookSelect.value = '';
+      hookInput.value = '';
+      syncHookCount();
+    });
+    form.querySelector('#btn-toggle-add-closing-hook')?.addEventListener('click', () => {
+      if (!closingAddRow) return;
+      closingAddRow.hidden = !closingAddRow.hidden;
+      if (closingAddErr) closingAddErr.textContent = '';
+      if (!closingAddRow.hidden) closingNewInput?.focus();
+    });
+    const saveNewClosingHook = async () => {
+      const val = (closingNewInput?.value || '').trim();
+      if (closingAddErr) closingAddErr.textContent = '';
+      if (!val) return;
+      if (/[（()）]/.test(val)) { if (closingAddErr) closingAddErr.textContent = '片尾钩子请不要包含括号'; return; }
+      const btn = form.querySelector('#btn-save-new-closing-hook');
+      await busy(btn, async () => {
+        try {
+          const res = await api('/api/people/closing-hooks', { addText: val });
+          if (res.config) state.config = res.config;
+          const added = personClosingHooksList().find(x => x.text === val) || personClosingHooksList().slice(-1)[0];
+          rebuildClosingSelect(added?.id || '');
+          hookInput.value = added?.text || val;
+          if (closingNewInput) closingNewInput.value = '';
+          if (closingAddRow) closingAddRow.hidden = true;
+          syncHookCount();
+          notify('已添加新片尾钩子并选中');
+        } catch (err) {
+          if (closingAddErr) closingAddErr.textContent = err.message;
+        }
+      });
+    };
+    form.querySelector('#btn-save-new-closing-hook')?.addEventListener('click', saveNewClosingHook);
+    closingNewInput?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveNewClosingHook(); } });
     syncHookCount();
   }
+  ['name', 'speech_rate', 'voice_dialect', 'person_voice_provider', 'person_aliyun_model', 'person_volcengine_model'].forEach(fname => {
+    form.elements[fname]?.addEventListener('input', () => renderOpeningPreviewBox());
+    form.elements[fname]?.addEventListener('change', () => renderOpeningPreviewBox());
+  });
+  renderOpeningPreviewBox();
   window.mountPersonStyleSelectors?.(form);
   window.mountPersonPublishBindings?.(form, editing());
   form.addEventListener('submit', async event => {
@@ -1984,22 +2572,53 @@ function bindPerson() {
       musicSelect.focus();
       return;
     }
+    const renderPlan = evaluateOpeningRenderNeed();
+    if (renderPlan.willRender) {
+      const ok = await confirmOpeningRenderCost({
+        reason: renderPlan.reason,
+        hookText: renderPlan.est.text,
+        seconds: renderPlan.est.seconds,
+        costPerSecond: renderPlan.est.costPerSecond,
+        costYuan: renderPlan.est.costYuan,
+      });
+      if (!ok) return;
+    }
     try {
       await busy(button, async () => {
         const data = new FormData(form);
         data.set('voice_drafts', JSON.stringify([...draft.results.values()].map(result => result.id)));
+        const openingEnabledVal = openingAvatarToggle ? openingAvatarToggle.checked : true;
+        const openingHookIdVal = openingHookSelect && openingHookSelect.value !== '__custom__' ? openingHookSelect.value : '';
+        const openingHookTextVal = openingHookTextInput ? openingHookTextInput.value : '';
+        data.set('opening_avatar_enabled', openingEnabledVal ? 'true' : 'false');
+        data.set('opening_hook_id', openingHookIdVal);
+        data.set('opening_hook_text', openingHookTextVal);
         draft.saving = true;
         paintPersonVoice(form);
+        let saveRes;
         if (data.has('id')) {
-          await api('/api/people', {...Object.fromEntries(data), default:form.elements.default.checked});
+          saveRes = await api('/api/people', {
+            ...Object.fromEntries(data),
+            default: form.elements.default.checked,
+            opening_avatar_enabled: openingEnabledVal,
+            opening_hook_id: openingHookIdVal,
+            opening_hook_text: openingHookTextVal,
+          });
         } else {
           if (croppedNewPhotoFile) data.set('photo', croppedNewPhotoFile, croppedNewPhotoFile.name);
-          await api('/api/people', undefined, {method:'POST', body:data});
+          saveRes = await api('/api/people', undefined, {method:'POST', body:data});
         }
         if (form.isConnected) closePersonEditor(true);
         await refresh(false, true);
         if (route === 'people') renderPeople();
-        notify('人物资料已保存');
+        scheduleOpeningPrebakePoll();
+        if (saveRes?.openingAsset?.enqueued) {
+          notify('人物资料已保存，正在后台渲染默认开场视频');
+        } else if (saveRes?.openingAsset?.reused) {
+          notify('人物资料已保存，已直接复用此前缓存的开场数字人视频');
+        } else {
+          notify('人物资料已保存');
+        }
       });
     } catch (error) {
       if (form.isConnected) errorSlot.textContent = error.message;
@@ -2113,6 +2732,7 @@ document.addEventListener('click', async e=>{
     if(action==='copy-agent'){await navigator.clipboard.writeText(state.config.agent.instruction);notify('已复制，在 Agent 中粘贴并发送即可');}
     if(action==='preview')setRoute('preview/'+(button.dataset.reference?'reference':button.dataset.id+'/'+button.dataset.index));
     if(action==='add-person'){openPersonEditor(null,button);}
+    if(action==='manage-person-hooks'){openPersonHooksManagerModal('opening');}
     if(action==='edit-person'){openPersonEditor(button.dataset.id,button);}
     if(action==='close-editor'){closePersonEditor(true);}
     if(action==='pick-voice-sample')$('#person-voice-file')?.click();

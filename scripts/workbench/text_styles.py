@@ -782,6 +782,8 @@ def build_narration_system_prompt(
     *,
     dialect: str | None = None,
     bound_opening: str | None = None,
+    opening_has_institution: bool = True,
+    opening_verbatim: bool = False,
 ) -> str:
     """Dynamically build the narration drafting system prompt from a frozen rules snapshot."""
     rules, banned = extract_rules(snapshot)
@@ -807,14 +809,26 @@ def build_narration_system_prompt(
     first_limit = int(opening["firstSentenceMaxChars"])
     soft_hi = max(18, min(first_limit - 8, 26))
     if bound_opening:
-        if adapt_hook:
-            open_constraints = [
-                f"第 1 段只写 1 句短句（即数字人出场句）：必须以「固定开头钩子」为蓝本，严格保留人物称呼、机构口播名与原意，自然转为地道广东话（粤语）口语（禁括号）；第 2 段直接承接介绍机构核心特点，正文和结尾不重复报院名。",
-            ]
+        if adapt_hook and not opening_verbatim:
+            if opening_has_institution:
+                open_constraints = [
+                    "第 1 段只写 1 句短句（即数字人出场句）：必须以「固定开头钩子」为蓝本，严格保留人物称呼、机构口播名与原意，自然转为地道广东话（粤语）口语（禁括号）；第 2 段直接承接介绍机构核心特点，正文和结尾不重复报院名。",
+                ]
+            else:
+                once_tail = "，第 3 段及后续正文和结尾不再重复报院名" if opening["institutionMentionOnce"] else ""
+                open_constraints = [
+                    f"第 1 段只写 1 句短句（即数字人出场句）：必须以「固定开头钩子」为蓝本，严格保留人物称呼与原意，自然转为地道广东话（粤语）口语（禁括号）；因第 1 段为通用开场未报具体院名，第 2 段（正文开头）必须自然说出输入中的「机构口播名」（原样使用，禁括号）再展开介绍{once_tail}。",
+                ]
         else:
-            open_constraints = [
-                "第 1 段只写 1 句短句（即数字人出场句）：必须原样使用输入中的「固定开头钩子」，一字不改；第 2 段直接自然承接介绍这家机构的核心特点，正文和结尾不重复报院名。",
-            ]
+            if opening_has_institution:
+                open_constraints = [
+                    "第 1 段只写 1 句短句（即数字人出场句）：必须原样使用输入中的「固定开头钩子」，一字不改；第 2 段直接自然承接介绍这家机构的核心特点，正文和结尾不重复报院名。",
+                ]
+            else:
+                once_tail = "，第 3 段及后续正文和结尾不再重复报院名" if opening["institutionMentionOnce"] else ""
+                open_constraints = [
+                    f"第 1 段只写 1 句短句（即数字人出场句）：必须原样使用输入中的「固定开头钩子」，一字不改；因第 1 段为通用开场未报具体院名，第 2 段（正文开头）必须自然说出输入中的「机构口播名」（原样使用，禁括号，不要把地名插进院名中间）再展开介绍{once_tail}。",
+                ]
     else:
         rhythm_example = (
             "参考节奏（约 22 字，勿照抄原句，须按「本条变化参数」灵活起句）：「今日带大家睇下康宁老年公寓，呢度专做失智照护。」"
@@ -880,6 +894,8 @@ def build_narration_repair_prompt(
     *,
     dialect: str | None = None,
     bound_opening: str | None = None,
+    opening_has_institution: bool = True,
+    opening_verbatim: bool = False,
 ) -> str:
     """Dynamically build the local repair system prompt aligned with the frozen rules snapshot."""
     rules, banned = extract_rules(snapshot)
@@ -903,11 +919,16 @@ def build_narration_repair_prompt(
     first_limit = int(opening["firstSentenceMaxChars"])
     soft_hi = max(18, min(first_limit - 8, 26))
     if bound_opening:
-        open_notes = [
-            "第 1 段绑定了固定开头钩子，须保留人物称呼、机构口播名与原意并保持地道广东话（粤语）口语"
-            if adapt_hook
-            else "第 1 段为固定开头钩子，原样保留不得改写"
-        ]
+        if adapt_hook and not opening_verbatim:
+            open_notes = [
+                "第 1 段绑定了固定开头钩子，须保留人物称呼与原意并保持地道广东话（粤语）口语"
+                + ("（含机构口播名）" if opening_has_institution else "")
+            ]
+        else:
+            open_notes = ["第 1 段为固定开头钩子，原样保留不得改写"]
+        if not opening_has_institution:
+            once_tail = "，后续段落不重复报院名" if opening["institutionMentionOnce"] else ""
+            open_notes.append(f"第 2 段（正文开头）须自然说出机构口播名（省略括号及括号内文字）{once_tail}")
     else:
         open_notes = [
             (

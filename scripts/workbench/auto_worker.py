@@ -555,12 +555,75 @@ class Production:
                 pass
         return ''
 
-    def opening_hook_for(self, task, index, institution_name=''):
+    def _person_id_for(self, task, index):
+        specs = task.get('videoSpecs') or [{'person': task['person']}] * task['count']
+        return specs[index]['person'] if 0 <= index < len(specs) else task.get('person')
+
+    def opening_hook_context_for(self, task, index, institution_name=''):
+        """Resolve opening hook with precedence: person's bound opening hook > global text-style opening hooks."""
         if task.get('revisedNarration'):
-            return ''
+            return {'text': '', 'source': 'none', 'subtitleText': '', 'prebaked': None, 'verbatim': False}
+        person_id = self._person_id_for(task, index)
+        person_hooks = task.get('personOpeningHooks') or {}
+        av_flags = task.get('personOpeningAvatarEnabled') or {}
+        opening_avatar_on = av_flags.get(person_id, True) if person_id else True
+        if person_id and person_id in person_hooks and str(person_hooks[person_id] or '').strip():
+            raw_text = str(person_hooks[person_id]).strip()
+            prebaked_info = (task.get('personOpeningAssets') or {}).get(person_id) if opening_avatar_on else None
+            spoken_text = raw_text
+            subtitle_text = raw_text
+            verbatim = False
+            prebaked_payload = None
+            if isinstance(prebaked_info, dict) and prebaked_info.get('fingerprint'):
+                from person_hooks import read_verified_opening_manifest
+                adir = Path(str(prebaked_info.get('dir') or ''))
+                manifest = read_verified_opening_manifest(adir, prebaked_info['fingerprint']) if adir else None
+                if manifest is None and hasattr(self.app, 'opening_prebake'):
+                    # For Cantonese with pending prebake, wait for prebaked spokenText so narration locks exact audio.
+                    bound_dialect = self.voice_dialect_for(task, index)
+                    from voice_dialects import adapts_closing_hook_for_dialect
+                    if bound_dialect and adapts_closing_hook_for_dialect(bound_dialect):
+                        try:
+                            waited = self.app.opening_prebake.wait_until_ready(person_id, prebaked_info['fingerprint'], timeout=600)
+                            if waited:
+                                manifest = waited.get('manifest')
+                                adir = Path(waited['dir'])
+                        except Exception:
+                            manifest = None
+                if manifest is not None:
+                    spoken_text = str(manifest.get('spokenText') or raw_text).strip()
+                    subtitle_text = str(manifest.get('subtitleText') or raw_text).strip()
+                    verbatim = True
+                    prebaked_payload = {
+                        'personId': person_id,
+                        'fingerprint': prebaked_info['fingerprint'],
+                        'assetDir': str(adir.resolve()),
+                        'spokenText': spoken_text,
+                        'subtitleText': subtitle_text,
+                        'durationSeconds': manifest.get('durationSeconds'),
+                    }
+                else:
+                    # Asset still rendering or will be awaited before voice step.
+                    prebaked_payload = {
+                        'personId': person_id,
+                        'fingerprint': prebaked_info['fingerprint'],
+                        'assetDir': str(adir),
+                        'spokenText': str(prebaked_info.get('spokenText') or raw_text).strip(),
+                        'subtitleText': str(prebaked_info.get('subtitleText') or raw_text).strip(),
+                    }
+                    if not (self.voice_dialect_for(task, index) and str(self.voice_dialect_for(task, index)).lower() == 'yue'):
+                        verbatim = True
+            return {
+                'text': spoken_text,
+                'source': 'person',
+                'subtitleText': subtitle_text,
+                'prebaked': prebaked_payload,
+                'verbatim': verbatim,
+            }
+
         rules = task.get('narrationRules')
         if not isinstance(rules, dict):
-            return ''
+            return {'text': '', 'source': 'none', 'subtitleText': '', 'prebaked': None, 'verbatim': False}
         from text_styles import (
             extract_opening_hooks,
             extract_rules,
@@ -569,16 +632,20 @@ class Production:
         )
         style_rules, _ = extract_rules(rules)
         if not style_rules['opening'].get('useOpeningHookLibrary', True):
-            return ''
+            return {'text': '', 'source': 'none', 'subtitleText': '', 'prebaked': None, 'verbatim': False}
         opening_hooks = extract_opening_hooks(rules)
         if not opening_hooks.get('enabled') or not opening_hooks.get('templates'):
-            return ''
+            return {'text': '', 'source': 'none', 'subtitleText': '', 'prebaked': None, 'verbatim': False}
         tpl = select_opening_hook_template(opening_hooks['templates'], str(task.get('id') or ''), index)
         if not tpl:
-            return ''
+            return {'text': '', 'source': 'none', 'subtitleText': '', 'prebaked': None, 'verbatim': False}
         inst = str(institution_name or task.get('institutionName') or '').strip()
         person_name = self.person_spoken_name_for(task, index)
-        return render_opening_hook(tpl, inst, person_name)
+        rendered = render_opening_hook(tpl, inst, person_name)
+        return {'text': rendered, 'source': 'global', 'subtitleText': rendered, 'prebaked': None, 'verbatim': False}
+
+    def opening_hook_for(self, task, index, institution_name=''):
+        return self.opening_hook_context_for(task, index, institution_name)['text']
 
     def voice_dialect_for(self, task, index):
         specs = task.get('videoSpecs') or [{'person': task['person']}] * task['count']
@@ -601,7 +668,12 @@ class Production:
         rules = task.get('narrationRules')
         draft_budget = draft_budget_window(budget, rules=rules)
         bound_hook = self.closing_hook_for(task, index)
-        bound_opening = self.opening_hook_for(task, index, context.get('institutionName') or task.get('institutionName') or '')
+        inst_name_ctx = context.get('institutionName') or task.get('institutionName') or ''
+        opening_ctx = self.opening_hook_context_for(task, index, inst_name_ctx)
+        bound_opening = opening_ctx['text']
+        opening_subtitle = opening_ctx['subtitleText']
+        opening_prebaked = opening_ctx['prebaked']
+        opening_verbatim = bool(opening_ctx['verbatim'])
         person_spoken_name = self.person_spoken_name_for(task, index)
         bound_dialect = self.voice_dialect_for(task, index)
         from voice_dialects import (
@@ -610,7 +682,12 @@ class Production:
             cantonese_opening_adaptation_issue,
         )
         adapt_hook = bool(bound_hook and adapts_closing_hook_for_dialect(bound_dialect))
-        adapt_opening = bool(bound_opening and adapts_closing_hook_for_dialect(bound_dialect))
+        adapt_opening = bool(bound_opening and adapts_closing_hook_for_dialect(bound_dialect) and not opening_verbatim)
+        inst_clean_name = spoken_characters(inst_name_ctx) if inst_name_ctx else ''
+        opening_has_institution = True if not bound_opening else (
+            bool(inst_clean_name and inst_clean_name in spoken_characters(bound_opening))
+            if opening_ctx['source'] == 'person' else True
+        )
         prior = [paragraphs(self.read(folder/item['plan'])) for item in items]
         receipt = (folder or self.job)/f'narration-draft-{index + 1:04d}.json'
         log = self.read(receipt, {'firstReturn':None,'repairs':0})
@@ -665,6 +742,8 @@ class Production:
             prompt_options['closing_hook'] = bound_hook
         if bound_opening:
             prompt_options['opening_hook'] = bound_opening
+            prompt_options['opening_has_institution'] = opening_has_institution
+            prompt_options['opening_verbatim'] = opening_verbatim
         if person_spoken_name:
             prompt_options['person_name'] = person_spoken_name
         if bound_dialect:
@@ -732,14 +811,25 @@ class Production:
             if complete and name:
                 body_parts = parts[:-1] if bound_hook and len(parts) > 1 else parts
                 mentions = [index for index, part in enumerate(body_parts) if name in spoken_characters(part)]
-                if req_open_name and not lock_open and (not mentions or mentions[0] != 0):
-                    notes.append(f'开头第 1 段须直接说出机构口播名「{spoken_inst}」（不要带括号，也不要把括号内的地名插在机构名中间）。')
-                    positions.add(0)
-                if mention_once and sum(spoken_characters(part).count(name) for part in body_parts) > 1:
-                    notes.append('机构名称只说一次，保留开头的介绍。')
-                    positions.update(index for index in mentions[1:])
-                    if not lock_open and len(mentions) == 1 and mentions[0] == 0:
+                if bound_opening and not opening_has_institution:
+                    # Generic person opening hook does not contain institution name: body start (paragraph 2) MUST announce it.
+                    if len(body_parts) > 1 and (not mentions or mentions[0] != 1):
+                        notes.append(f'第 1 段为通用片头钩子（不含机构名），第 2 段（正文开头）须直接自然说出机构口播名「{spoken_inst}」（不要带括号，也不要把括号内的地名插在机构名中间）。')
+                        positions.add(1)
+                    if mention_once and sum(spoken_characters(part).count(name) for part in body_parts) > 1:
+                        notes.append('机构名称只说一次，保留第 2 段的首次介绍。')
+                        positions.update(idx for idx in mentions if idx != 1)
+                        if len(mentions) == 1 and mentions[0] == 1:
+                            positions.add(1)
+                else:
+                    if req_open_name and not lock_open and (not mentions or mentions[0] != 0):
+                        notes.append(f'开头第 1 段须直接说出机构口播名「{spoken_inst}」（不要带括号，也不要把括号内的地名插在机构名中间）。')
                         positions.add(0)
+                    if mention_once and sum(spoken_characters(part).count(name) for part in body_parts) > 1:
+                        notes.append('机构名称只说一次，保留开头的介绍。')
+                        positions.update(index for index in mentions[1:])
+                        if not lock_open and len(mentions) == 1 and mentions[0] == 0:
+                            positions.add(0)
             if complete and parts and not lock_open:
                 first_sent = re.split(r'[。！？!?]', parts[0], maxsplit=1)[0]
                 first_sent_chars = len(spoken_characters(first_sent))
@@ -908,7 +998,9 @@ class Production:
                             spoken, sentence_to_para = build_spoken_segments(parts)
                             plan, angles = self.editor.plan(task,index,context,facts,[],feedback,
                                                             evidence=evidence,candidate=candidate,spoken=spoken,
-                                                            opening_hook=bound_opening)
+                                                            opening_hook=bound_opening,
+                                                            opening_subtitle=opening_subtitle,
+                                                            prebaked_opening=opening_prebaked)
                             candidate = {'plan':plan,**angles}
 
                             def review(job):
@@ -989,7 +1081,10 @@ class Production:
                 if 'media' not in context:
                     context['media'] = self.editor.media(folder or self.job, self.read((folder or self.job)/'inventory.json'))
                 spoken, _ = build_spoken_segments(fallback_parts)
-                plan, angles = self.editor.plan(task, index, context, facts, [], '', evidence=evidence, spoken=spoken, opening_hook=bound_opening)
+                plan, angles = self.editor.plan(task, index, context, facts, [], '', evidence=evidence, spoken=spoken,
+                                                opening_hook=bound_opening,
+                                                opening_subtitle=opening_subtitle,
+                                                prebaked_opening=opening_prebaked)
 
                 def review_best_effort(job):
                     self.invoke('validate-plan', job=job)

@@ -783,6 +783,8 @@ class Editor:
         remember=None,
         closing_hook=None,
         opening_hook=None,
+        opening_has_institution=True,
+        opening_verbatim=False,
         person_name=None,
         rules=None,
         dialect=None,
@@ -796,7 +798,13 @@ class Editor:
         if variation is not None:
             from text_styles import build_narration_system_prompt
             if isinstance(rules, dict):
-                system_prompt = build_narration_system_prompt(rules, dialect=dialect, bound_opening=opening_hook)
+                system_prompt = build_narration_system_prompt(
+                    rules,
+                    dialect=dialect,
+                    bound_opening=opening_hook,
+                    opening_has_institution=opening_has_institution,
+                    opening_verbatim=opening_verbatim,
+                )
             else:
                 system_prompt = NARRATION_SYSTEM + ('\n\n' + dialect_note if dialect_note else '')
             user = user_prompt(
@@ -808,6 +816,8 @@ class Editor:
                 feedback,
                 closing_hook=closing_hook,
                 opening_hook=opening_hook,
+                opening_has_institution=opening_has_institution,
+                opening_verbatim=opening_verbatim,
                 person_name=person_name,
                 rules=rules,
                 dialect=dialect,
@@ -870,6 +880,8 @@ class Editor:
         remember=None,
         closing_hook=None,
         opening_hook=None,
+        opening_has_institution=True,
+        opening_verbatim=False,
         person_name=None,
         rules=None,
         dialect=None,
@@ -883,7 +895,13 @@ class Editor:
         if variation is not None:
             from text_styles import build_narration_repair_prompt, extract_rules
             if isinstance(rules, dict):
-                repair_prompt = build_narration_repair_prompt(rules, dialect=dialect, bound_opening=opening_hook)
+                repair_prompt = build_narration_repair_prompt(
+                    rules,
+                    dialect=dialect,
+                    bound_opening=opening_hook,
+                    opening_has_institution=opening_has_institution,
+                    opening_verbatim=opening_verbatim,
+                )
             else:
                 repair_prompt = NARRATION_REPAIR_SYSTEM + ('\n' + dialect_note if dialect_note else '')
             style_rules, _ = extract_rules(rules) if isinstance(rules, dict) else (None, None)
@@ -897,6 +915,8 @@ class Editor:
                 '',
                 closing_hook=closing_hook,
                 opening_hook=opening_hook,
+                opening_has_institution=opening_has_institution,
+                opening_verbatim=opening_verbatim,
                 person_name=person_name,
                 rules=rules,
                 dialect=dialect,
@@ -907,10 +927,14 @@ class Editor:
             req_open_name = True if not style_rules else bool(style_rules['opening'].get('requireInstitutionInOpening', True))
             mention_once = True if not style_rules else bool(style_rules['opening'].get('institutionMentionOnce', True))
             if opening_hook:
-                if adapt_hook:
-                    protected.append(f'第 1 段基于固定开头钩子「{opening_hook}」，须严格保留人物称呼、机构口播名与原意，并转为地道广东话（粤语）口语（禁括号）。')
+                if adapt_hook and not opening_verbatim:
+                    protected.append(f'第 1 段基于固定开头钩子「{opening_hook}」，须严格保留人物称呼{"、机构口播名" if opening_has_institution else ""}与原意，并转为地道广东话（粤语）口语（禁括号）。')
                 else:
                     protected.append(f'第 1 段为固定开头钩子，必须原样保留：{opening_hook}')
+                if not opening_has_institution and 1 in targets and req_open_name and (name := user.get('机构口播名') or user.get('机构名称') or context.get('institutionName')):
+                    spoken_name = strip_parenthetical(name).strip() or name
+                    once_note = '，全文只说一次。' if mention_once else '。'
+                    protected.append(f'因第 1 段为通用片头钩子，第 2 段（正文开头）须直接自然说出机构口播名「{spoken_name}」（严禁带括号，也不要把括号内的地名插在机构名中间）{once_note}')
             elif 0 in targets and req_open_name and (name := user.get('机构口播名') or user.get('机构名称') or context.get('institutionName')):
                 spoken_name = strip_parenthetical(name).strip() or name
                 once_note = '，全文只说一次。' if mention_once else '。'
@@ -1048,7 +1072,7 @@ class Editor:
         return updated
 
     def plan(self, task, index, context, facts, previous, feedback='', *, evidence=None, candidate=None,
-             reference_plan=None, spoken=None, opening_hook=None):
+             reference_plan=None, spoken=None, opening_hook=None, opening_subtitle=None, prebaked_opening=None):
         prefs = (task.get('videoPreferences') or [''] * task['count'])[index]
         person = (task.get('videoSpecs') or [{'person': task['person']}] * task['count'])[index]['person']
         revised = task.get('revisedNarration', '')
@@ -1156,6 +1180,12 @@ class Editor:
             plan['settings']['music']['resource'] = track['resource']
         if bound_hook and not adapt_hook:
             plan['settings']['closing_hook'] = {'text': bound_hook}
+        av_flags = task.get('personOpeningAvatarEnabled') or {}
+        opening_avatar_on = av_flags.get(person, True)
+        if not opening_avatar_on:
+            plan['settings']['avatar'] = {'mode': 'off'}
+        elif isinstance(prebaked_opening, dict) and prebaked_opening.get('fingerprint') and not revised:
+            plan['settings']['prebaked_opening'] = dict(prebaked_opening)
         visual_style = (task.get('personVisualStyles') or {}).get(person) or {}
         if visual_style.get('coverTemplateId'):
             plan['settings'].setdefault('cover', {})['template'] = visual_style['coverTemplateId']
@@ -1208,11 +1238,12 @@ class Editor:
         if bound_dialect:
             from voice_dialects import uses_mandarin_subtitles_for_dialect
             if uses_mandarin_subtitles_for_dialect(bound_dialect):
+                effective_open_sub = str(opening_subtitle or (bound_opening if adapt_opening else '') or '').strip()
                 self.populate_mandarin_subtitles(
                     plan,
                     bound_dialect,
                     bound_hook=bound_hook if adapt_hook else '',
-                    bound_opening=bound_opening if adapt_opening else '',
+                    bound_opening=effective_open_sub,
                 )
         if revised:
             text = ''.join(s['text'] for s in sentences)
