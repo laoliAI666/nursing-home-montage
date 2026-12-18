@@ -1075,8 +1075,24 @@ def _numeral_token_matches_recognized(exp_tok, rec_text, *, dialect=''):
     return False
 
 
+def _locate_numeral_subspan_in_clean_sentence(s_clean, exp_nums):
+    """Find minimal [start_idx, end_idx) inside s_clean covering all expected numeral tokens (with small context)."""
+    lo = None
+    hi = None
+    for tok in exp_nums:
+        if not tok:
+            continue
+        idx = s_clean.find(tok)
+        if idx >= 0:
+            lo = idx if lo is None else min(lo, idx)
+            hi = (idx + len(tok)) if hi is None else max(hi, idx + len(tok))
+    if lo is None or hi is None:
+        return 0, len(s_clean)
+    return max(0, lo - 4), min(len(s_clean), hi + 4)
+
+
 def verify_critical_numeral_snippets(audio, text, segments, cfg, out, *, only_sentences=None):
-    """Crop only 3-6s audio slices around critical-numeral sentences and verify spoken digits via targeted local ASR."""
+    """Crop focused 3-6s audio slices centered on critical numerals and verify spoken digits via targeted local ASR."""
     if os.environ.get('MONTAGE_SKIP_NUMERAL_SENTINEL') == '1':
         return True, []
     critical = extract_critical_numeral_sentences(text)
@@ -1102,15 +1118,22 @@ def verify_critical_numeral_snippets(audio, text, segments, cfg, out, *, only_se
         pos = full_clean.find(s_clean)
         if pos < 0 or pos + len(s_clean) > len(chars):
             continue
-        t0 = max(0.0, float(chars[pos]['start']) - 0.35)
-        t1 = min(audio_dur, float(chars[pos + len(s_clean) - 1]['end']) + 0.45)
-        if t1 - t0 < 0.35:
+        sub_lo, sub_hi = _locate_numeral_subspan_in_clean_sentence(s_clean, exp_nums)
+        abs_lo = pos + sub_lo
+        abs_hi = max(abs_lo + 1, pos + sub_hi)
+        t0 = max(0.0, float(chars[abs_lo]['start']) - 0.55)
+        t1 = min(audio_dur, float(chars[min(len(chars) - 1, abs_hi - 1)]['end']) + 0.65)
+        span_dur = t1 - t0
+        if span_dur < 0.35:
             continue
+        # Never truncate before the numeral span ends; cap only runaway pathological spans at 18s.
+        clip_dur = min(18.0, span_dur)
         clip_path = snippet_dir / f'num-{idx:02d}.wav'
-        run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{t0:.3f}', '-t', f'{min(6.5, t1 - t0):.3f}',
+        run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{t0:.3f}', '-t', f'{clip_dur:.3f}',
              '-i', str(audio), '-vn', '-ar', '16000', '-ac', '1', str(clip_path)])
         try:
-            recognized = _transcribe_snippet_for_numeral_check(clip_path, sent, cfg)
+            prompt_hint = s_clean[sub_lo:sub_hi][:40] or sent[:40]
+            recognized = _transcribe_snippet_for_numeral_check(clip_path, prompt_hint, cfg)
             _, act_tokens, act_raw = _extract_numeral_tokens(recognized)
             missing = [n for n in exp_nums if not _numeral_token_matches_recognized(n, recognized, dialect=dialect)]
             if missing:
@@ -1120,7 +1143,7 @@ def verify_critical_numeral_snippets(audio, text, segments, cfg, out, *, only_se
                     'recognized': recognized,
                     'recognizedNumerals': list(dict.fromkeys([*act_tokens, *act_raw])),
                     'missing': missing,
-                    'window': [round(t0, 2), round(t1, 2)],
+                    'window': [round(t0, 2), round(t0 + clip_dur, 2)],
                 })
         except Exception as exc:
             # Infrastructure/model unavailability on sentinel should let caller fall back cleanly rather than false-blocking.
