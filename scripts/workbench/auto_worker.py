@@ -311,6 +311,11 @@ class Production:
         if (folder / 'approved.json').is_file():
             self.app.planning.verify(task)
             return
+        # Warm heavy resident worker (ONNX + Whisper + overlay daemon) asynchronously during LLM planning window.
+        try:
+            self.pipe.prewarm_heavy_worker()
+        except Exception:
+            pass
         planning_started = time.time()
         self.inventory(task, folder)
         complete = task.get('narrationPolicy') == COMPLETE_NARRATION_POLICY
@@ -1383,15 +1388,18 @@ class Production:
             plan_path.write_text(orig_plan_text, encoding='utf-8')
             return False
 
-        # Rewind build-onward steps in pipeline journal so build/cover/check/render/verify/review re-run cleanly once.
+        # Rewind only build-onward steps in pipeline journal (audio/avatars/cutouts/cover/carve stay intact).
         journal_path = self.job / 'pipeline.json'
         journal = self.read(journal_path, {})
-        keep_before = {'content-review', 'voice'}
+        keep_before = {
+            'validate-plan', 'setup', 'content-review', 'preflight',
+            'voice', 'avatars', 'provider-review', 'cutouts', 'cover', 'carve',
+        }
         journal['steps'] = [s for s in journal.get('steps', []) if s in keep_before]
         journal['plan'] = fingerprint(plan_path)
         journal.pop('waiting', None)
         self.write(journal_path, journal)
-        for stale in ('layout-review.json', 'verification.json', 'check.json'):
+        for stale in ('layout-review.json', 'verification.json', 'check.json', 'speculative-render.json'):
             (self.job / stale).unlink(missing_ok=True)
         self.write(repair_path, {
             'attempts': int(state.get('attempts') or 0) + 1,
@@ -1453,34 +1461,82 @@ class Production:
                 frames = list(vdoc['renderedReviewFrames'])
             instructions = '核查所有实际成片帧，包括封面首帧、正文次帧、切镜、角标与字幕。发现黑屏、破图、错人、错挂具体场所角标或严重裁切遮挡应记为 blocking。' + dialect_vision_note
         review_ctx = {**answer, 'voiceDialect': runtime_dialect} if (runtime_dialect and isinstance(answer, dict)) else answer
+        spec_thread = None
+        spec_state = {'fp': None, 'ok': False}
+        if (
+            name == 'layout'
+            and not getattr(self.pipe, 'invoke_override', None)
+            and hasattr(self.pipe, 'render_input_fingerprint')
+            and os.environ.get('MONTAGE_DISABLE_SPECULATIVE_RENDER') != '1'
+            and (self.job / 'index.html').is_file()
+        ):
+            spec_state['fp'] = self.pipe.render_input_fingerprint(self.job)
+
+            def _run_speculative_render():
+                try:
+                    rc, _ = self.pipe.invoke(self.row, self.lease, 'render', job=self.job, lock_suffix='spec-render')
+                    if rc == 0 and (self.job / 'renders/final.mp4').is_file():
+                        spec_state['ok'] = True
+                except Exception:
+                    spec_state['ok'] = False
+
+            spec_thread = threading.Thread(
+                target=_run_speculative_render,
+                name=f"spec-render-{self.row['id'][:8]}",
+                daemon=True,
+            )
+            spec_thread.start()
+
         findings = []
         blocking = []
         last_exc = None
         evidence = note = None
-        for attempt in range(3):
-            findings.clear()
-            blocking.clear()
-            try:
-                evidence, note = self.editor.review_frames(self.job, frames, instructions, review_ctx, findings=findings, blocking=blocking)
-                last_exc = None
-                break
-            except (OSError, ValueError, ModelResponseError) as exc:
-                last_exc = exc
-                self.checkpoint()
-                if attempt < 2:
-                    wait_s = min(3 * (attempt + 1), self.time_budget(10))
-                    self.progress(f'视觉复核服务临时不可用，正在重试（{attempt + 1}/2）')
-                    time.sleep(wait_s)
+        try:
+            for attempt in range(3):
+                findings.clear()
+                blocking.clear()
+                try:
+                    evidence, note = self.editor.review_frames(self.job, frames, instructions, review_ctx, findings=findings, blocking=blocking)
+                    last_exc = None
+                    break
+                except (OSError, ValueError, ModelResponseError) as exc:
+                    last_exc = exc
+                    self.checkpoint()
+                    if attempt < 2:
+                        wait_s = min(3 * (attempt + 1), self.time_budget(10))
+                        self.progress(f'视觉复核服务临时不可用，正在重试（{attempt + 1}/2）')
+                        time.sleep(wait_s)
+        finally:
+            if spec_thread is not None:
+                spec_thread.join(timeout=300)
+
+        def _finalize_speculative(*, adopt: bool) -> None:
+            if spec_thread is None:
+                return
+            out_mp4 = self.job / 'renders/final.mp4'
+            spec_marker = self.job / 'speculative-render.json'
+            if adopt and spec_state.get('ok') and out_mp4.is_file() and spec_state.get('fp') == self.pipe.render_input_fingerprint(self.job):
+                self.write(spec_marker, {
+                    'inputFingerprint': spec_state['fp'],
+                    'outputSha256': fingerprint(out_mp4),
+                    'at': time.time(),
+                })
+            else:
+                spec_marker.unlink(missing_ok=True)
+
         if last_exc is not None:
+            _finalize_speculative(adopt=True)
             # Exhausted retries: fall back so the video still finishes, with explicit manual-check flagging (never silent pass).
             self.pipe.visual_advice(self.item, self.lease, name, findings,
                                     unavailable=self.app.redact(str(last_exc))[:600])
             return
         repaired_before = int(self.read(self.job / 'visual-repair.json', {}).get('attempts') or 0) > 0
         if blocking and name in ('layout', 'final') and not repaired_before:
+            _finalize_speculative(adopt=False)
             if self._auto_repair_visual_blocking(name, blocking):
                 return
             repaired_before = False
+        _finalize_speculative(adopt=True)
         if blocking:
             summary = '；'.join(b.get('reason', '') for b in blocking[:3])[:300]
             self.app.event(

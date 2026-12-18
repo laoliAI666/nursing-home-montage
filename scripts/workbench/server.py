@@ -344,9 +344,11 @@ class App:
         ensure_dir(self.data)
         self.lock = threading.RLock()
         self.lifecycle = threading.Lock()
-        from job_queue import avatar_concurrency_limit, heavy_concurrency_limit
+        from job_queue import heavy_concurrency_limit
+        from avatar_pool import AvatarCredentialPool
         self.heavy_slot = threading.Semaphore(heavy_concurrency_limit())
-        self.avatar_slot = threading.Semaphore(avatar_concurrency_limit())
+        self.avatar_pool = AvatarCredentialPool(self.pc)
+        self.avatar_slot = self.avatar_pool
         from pipeline import _EngineWorkerPool
         self.worker_pool = _EngineWorkerPool()
         self.active_requests = 0
@@ -498,10 +500,9 @@ class App:
     def redact(self, text):
         try: cfg = self.pc.load()
         except Exception: return '本地运行通道不可用，请恢复宿主服务后重试'
-        for c in cfg["connections"].values():
-            for value in self.pc.connection_keys(c):
-                if value and len(value) > 5:
-                    text = text.replace(value, "[凭据已隐藏]")
+        for value in self.pc.all_connection_secrets(cfg):
+            if value and len(value) > 5:
+                text = text.replace(value, "[凭据已隐藏]")
         if hasattr(self, "publish"):
             for value in self.publish.secret_values():
                 if value and len(value) > 5:
@@ -615,6 +616,28 @@ class App:
         from text_styles import load_text_styles_state
         from person_hooks import load_person_closing_hooks, load_person_opening_hooks
         ts_state = load_text_styles_state(cfg)
+        pool_snapshot = self.avatar_pool.snapshot() if hasattr(self, "avatar_pool") else {"totalSlots": 1, "accounts": []}
+        pool_status_by_id = {item["id"]: item for item in (pool_snapshot.get("accounts") or [])}
+        raw_pool = self.pc.avatar_account_pool(c)
+        avatar_accounts_public = []
+        if can_settings:
+            for item in raw_pool:
+                st = pool_status_by_id.get(item["id"]) or {}
+                avatar_accounts_public.append({
+                    "id": item["id"],
+                    "label": item["label"],
+                    "isPrimary": bool(item["is_primary"]),
+                    "concurrency": int(item["concurrency"]),
+                    "enabled": bool(item["enabled"]),
+                    "ak": bool(item["ak"]),
+                    "sk": bool(item["sk"]),
+                    "configured": bool(item["configured"]),
+                    "status": st.get("status", "healthy" if item["configured"] else "unconfigured"),
+                    "statusLabel": st.get("statusLabel", "健康" if item["configured"] else "未配置"),
+                    "inUse": int(st.get("inUse", 0)),
+                    "cooldownSeconds": float(st.get("cooldownSeconds", 0.0)),
+                    "disabledSeconds": float(st.get("disabledSeconds", 0.0)),
+                })
         return {
             "project": str(self.project) if (can_settings and self.deploy_mode == 'local') else "",
             "workspace": str(self.workspace()) if (can_settings and self.deploy_mode == 'local') else "",
@@ -625,7 +648,18 @@ class App:
             "people": people,
             "defaultPerson": cfg.get("default_person"),
             "voice": voice_public,
-            "connection": {"speech": bool(keys[0]), "ak": bool(keys[1]), "sk": bool(keys[2]), "storage": storage, "cloneMode": c.get("clone_mode") or self.voice_training.default_mode, "speakerPool": c.get("speaker_pool", []) if can_settings else []},
+            "connection": {
+                "speech": bool(keys[0]),
+                "ak": bool(keys[1]),
+                "sk": bool(keys[2]),
+                "avatarConcurrency": int(raw_pool[0]["concurrency"]) if raw_pool else 1,
+                "avatarAccounts": avatar_accounts_public,
+                "totalAvatarConcurrency": int(pool_snapshot.get("totalSlots") or 1),
+                "avatarPoolStatus": {k: pool_snapshot.get(k) for k in ("totalSlots", "configuredSlots", "healthySlots", "inUse")} if can_settings else {"totalSlots": int(pool_snapshot.get("totalSlots") or 1)},
+                "storage": storage,
+                "cloneMode": c.get("clone_mode") or self.voice_training.default_mode,
+                "speakerPool": c.get("speaker_pool", []) if can_settings else [],
+            },
             "preferences": {"music": cfg.get("settings", {}).get("music", {}).get("enabled", True), "coverHeader": cfg.get("settings", {}).get("cover", {}).get("header_text") or "养老院探访", "coverTemplate": default_cover, "videoStyle": default_video, "textStyle": ts_state["defaultTextStyleId"]},
             "globalBannedWords": ts_state["globalBannedWords"] if can_settings else {"enabled": ts_state["globalBannedWords"]["enabled"], "action": ts_state["globalBannedWords"]["action"], "count": len(ts_state["globalBannedWords"]["words"])},
             "bannedWordPacks": ts_state["bannedWordPacks"] if can_settings else [],
@@ -1002,6 +1036,16 @@ class App:
                 if "speaker_pool" in conn:
                     cfg["connections"]["main"]["speaker_pool"] = [s.strip() for s in str(conn["speaker_pool"]).replace("，", ",").split(",") if s.strip()]
                 self.pc.write(self.pc.directory() / "project.json", cfg)
+                pool_primary_conc = conn.get("avatar_concurrency")
+                pool_accounts = conn.get("avatar_accounts")
+                if pool_primary_conc not in (None, "") or pool_accounts is not None:
+                    self.pc.store_avatar_pool(
+                        "main",
+                        primary_concurrency=pool_primary_conc if pool_primary_conc not in (None, "") else None,
+                        accounts=pool_accounts if isinstance(pool_accounts, list) else None,
+                    )
+                if hasattr(self, "avatar_pool"):
+                    self.avatar_pool.reload(reset_health=True)
             preferences = values.get("preferences", {})
             patch = {"settings": {}}
             if "music" in preferences:

@@ -15,8 +15,89 @@ FG_W, FG_H = OUT_W - 2 * PAD, OUT_H - 2 * PAD
 _U2NET_INPUT_SIZE = 320
 _U2NET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
 _U2NET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+_MODNET_INPUT_SIZE = 512
+_RVM_MODEL_FILENAME = 'rvm_mobilenetv3_fp32.onnx'
+_RVM_MODEL_SHA256 = '88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828'
+_RVM_MODEL_URLS = (
+    'https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx',
+)
 _ORT_SESSION_LOCK = threading.Lock()
 _ORT_SESSION_POOL = {}
+
+
+def _project_models_dir():
+    proj = os.environ.get('MONTAGE_PROJECT_ROOT', '').strip()
+    if proj:
+        return Path(proj) / '.montage/models'
+    return None
+
+
+def find_rvm_model(*, auto_download=False):
+    """Locate cached RobustVideoMatting MobileNetV3 ONNX model (~14.3MB)."""
+    env_path = os.environ.get('MONTAGE_RVM_MODEL', '').strip()
+    candidates = []
+    if env_path:
+        candidates.append(Path(env_path))
+    proj_dir = _project_models_dir()
+    if proj_dir is not None:
+        candidates.append(proj_dir / _RVM_MODEL_FILENAME)
+    candidates.append(Path.home() / '.cache/montage/models' / _RVM_MODEL_FILENAME)
+    for p in candidates:
+        if p.is_file() and p.stat().st_size > 5_000_000:
+            return p
+    if auto_download and os.environ.get('MONTAGE_MATTE_AUTO_DOWNLOAD', '1').strip() != '0':
+        target = Path.home() / '.cache/montage/models' / _RVM_MODEL_FILENAME
+        if _download_model_verified(_RVM_MODEL_URLS, target, _RVM_MODEL_SHA256):
+            return target
+    return None
+
+
+def find_modnet_model():
+    """Locate cached MODNet ONNX model (~25MB)."""
+    env_path = os.environ.get('MONTAGE_MODNET_MODEL', '').strip()
+    candidates = []
+    if env_path:
+        candidates.append(Path(env_path))
+    proj_dir = _project_models_dir()
+    if proj_dir is not None:
+        candidates.extend([
+            proj_dir / 'modnet_photographic_portrait_matting.onnx',
+            proj_dir / 'modnet.onnx',
+        ])
+    candidates.extend([
+        Path.home() / '.cache/montage/models/modnet_photographic_portrait_matting.onnx',
+        Path.home() / '.cache/montage/models/modnet.onnx',
+    ])
+    for p in candidates:
+        if p.is_file() and p.stat().st_size > 5_000_000:
+            return p
+    return None
+
+
+def _download_model_verified(urls, target: Path, expected_sha256: str) -> bool:
+    import hashlib
+    import urllib.request
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'nursing-home-montage/1.0'})
+            h = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=45) as resp, tmp.open('wb') as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+            if expected_sha256 and h.hexdigest().lower() != expected_sha256.lower():
+                tmp.unlink(missing_ok=True)
+                continue
+            tmp.replace(target)
+            return True
+        except Exception:
+            tmp.unlink(missing_ok=True)
+    return False
 
 
 def find_u2net_human_seg_model():
@@ -33,6 +114,267 @@ def find_u2net_human_seg_model():
         if p.is_file() and p.stat().st_size > 10_000_000:
             return p
     return None
+
+
+def find_matting_model(backend=None, *, allow_download=False):
+    """Resolve active (backend_name, model_path) according to MONTAGE_MATTE_BACKEND.
+
+    Priority in 'auto' mode: RVM MobileNetV3 (14MB, stateful) -> MODNet (batched) -> u2net_human_seg (176MB).
+    """
+    choice = str(backend or os.environ.get('MONTAGE_MATTE_BACKEND') or 'auto').strip().lower()
+    if choice == 'u2net':
+        p = find_u2net_human_seg_model()
+        return ('u2net', p) if p is not None else (None, None)
+    if choice == 'rvm':
+        p = find_rvm_model(auto_download=allow_download)
+        return ('rvm', p) if p is not None else (None, None)
+    if choice == 'modnet':
+        p = find_modnet_model()
+        return ('modnet', p) if p is not None else (None, None)
+    if choice == 'bgdiff':
+        # bgdiff needs a neural fallback model in case stability gate fails.
+        p = find_rvm_model(auto_download=allow_download) or find_modnet_model() or find_u2net_human_seg_model()
+        return ('bgdiff', p)
+    # auto
+    p = find_rvm_model(auto_download=allow_download)
+    if p is not None:
+        return ('rvm', p)
+    p = find_modnet_model()
+    if p is not None:
+        return ('modnet', p)
+    p = find_u2net_human_seg_model()
+    if p is not None:
+        return ('u2net', p)
+    return (None, None)
+
+
+def active_matte_tag():
+    """Return stable cache identifier for the active matting engine."""
+    choice = str(os.environ.get('MONTAGE_MATTE_BACKEND') or 'auto').strip().lower()
+    backend, _ = find_matting_model(choice, allow_download=False)
+    if choice == 'bgdiff':
+        return 'bgdiff-v1'
+    if backend == 'rvm':
+        return 'rvm_mobilenetv3_v1'
+    if backend == 'modnet':
+        return 'modnet_v1'
+    return 'u2net_human_seg'
+
+
+def _get_rvm_session(model_path):
+    """Return cached single onnxruntime session for RVM MobileNetV3 (~20MB RAM, sequential stateful)."""
+    import onnxruntime as ort
+
+    key = 'rvm:' + str(Path(model_path).resolve())
+    with _ORT_SESSION_LOCK:
+        cached = _ORT_SESSION_POOL.get(key)
+        if cached is not None:
+            return cached
+        avail = set(ort.get_available_providers())
+        sess = None
+        provider_label = 'CPU'
+        if 'CUDAExecutionProvider' in avail:
+            try:
+                so = ort.SessionOptions()
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                sess = ort.InferenceSession(str(Path(model_path).resolve()), sess_options=so, providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
+                provider_label = 'CUDA'
+            except Exception:
+                sess = None
+        if sess is None:
+            cpus = max(2, os.cpu_count() or 4)
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            so.intra_op_num_threads = max(2, min(6, cpus))
+            so.inter_op_num_threads = 1
+            sess = ort.InferenceSession(str(Path(model_path).resolve()), sess_options=so, providers=['CPUExecutionProvider'])
+            provider_label = f'CPU({so.intra_op_num_threads}t)'
+        entry = (sess, provider_label)
+        _ORT_SESSION_POOL[key] = entry
+        return entry
+
+
+def _infer_rvm_alpha(rgb_frames, model_path, *, stateful=True):
+    """Run RobustVideoMatting MobileNetV3 ONNX inference on (H, W, 3) uint8 RGB frames.
+
+    Maintains recurrent hidden states (r1..r4) across contiguous 30fps frames when stateful=True,
+    eliminating inter-frame flicker at ~10-20ms/frame on pure CPU with ~20MB RAM footprint.
+    """
+    sess, provider_label = _get_rvm_session(model_path)
+    n_frames = len(rgb_frames)
+    if n_frames == 0:
+        return np.empty((0, 1, 1), dtype=np.uint8), provider_label
+    th, tw = rgb_frames[0].shape[:2]
+    max_side = max(th, tw)
+    # RVM recommends downsample_ratio so internal feature map is <= 512px.
+    ds = np.array([min(1.0, 512.0 / float(max_side)) if max_side > 512 else 1.0], dtype=np.float32)
+    zero_state = lambda: [np.zeros([1, 1, 1, 1], dtype=np.float32) for _ in range(4)]
+    rec = zero_state()
+    out_names = ['pha', 'r1o', 'r2o', 'r3o', 'r4o']
+    alphas = np.empty((n_frames, th, tw), dtype=np.uint8)
+    for i in range(n_frames):
+        if not stateful:
+            rec = zero_state()
+        rgb = rgb_frames[i]
+        # RVM expects float32 NCHW in [0, 1].
+        src = np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None, ...], dtype=np.float32) * (1.0 / 255.0)
+        pha, r1o, r2o, r3o, r4o = sess.run(
+            out_names,
+            {
+                'src': src,
+                'r1i': rec[0],
+                'r2i': rec[1],
+                'r3i': rec[2],
+                'r4i': rec[3],
+                'downsample_ratio': ds,
+            },
+        )
+        if stateful:
+            rec = [r1o, r2o, r3o, r4o]
+        matte = np.squeeze(pha)
+        alphas[i] = np.clip(np.rint(matte * 255.0), 0, 255).astype(np.uint8)
+    return alphas, f'RVM-{provider_label}'
+
+
+def _get_modnet_session(model_path):
+    """Return cached onnxruntime session for MODNet supporting true batched tensor inference."""
+    import onnxruntime as ort
+
+    key = 'modnet:' + str(Path(model_path).resolve())
+    with _ORT_SESSION_LOCK:
+        cached = _ORT_SESSION_POOL.get(key)
+        if cached is not None:
+            return cached
+        avail = set(ort.get_available_providers())
+        providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if 'CUDAExecutionProvider' in avail else ['CPUExecutionProvider']
+        cpus = max(2, os.cpu_count() or 4)
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.intra_op_num_threads = max(2, min(8, cpus))
+        so.inter_op_num_threads = 1
+        sess = ort.InferenceSession(str(Path(model_path).resolve()), sess_options=so, providers=providers)
+        label = 'CUDA' if 'CUDAExecutionProvider' in providers else f'CPU({so.intra_op_num_threads}t)'
+        entry = (sess, label)
+        _ORT_SESSION_POOL[key] = entry
+        return entry
+
+
+def _infer_modnet_alpha(rgb_frames, model_path, *, batch_size=8):
+    """Run batched MODNet ONNX inference on (H, W, 3) uint8 RGB frames."""
+    sess, provider_label = _get_modnet_session(model_path)
+    n_frames = len(rgb_frames)
+    if n_frames == 0:
+        return np.empty((0, 1, 1), dtype=np.uint8), provider_label
+    th, tw = rgb_frames[0].shape[:2]
+    inp_name = sess.get_inputs()[0].name
+    out_name = sess.get_outputs()[0].name
+    bs = max(1, min(16, int(os.environ.get('MONTAGE_MODNET_BATCH', str(batch_size)) or batch_size)))
+    alphas = np.empty((n_frames, th, tw), dtype=np.uint8)
+    for start in range(0, n_frames, bs):
+        end = min(n_frames, start + bs)
+        batch_arr = np.empty((end - start, 3, _MODNET_INPUT_SIZE, _MODNET_INPUT_SIZE), dtype=np.float32)
+        for bi, fi in enumerate(range(start, end)):
+            resized = cv2.resize(rgb_frames[fi], (_MODNET_INPUT_SIZE, _MODNET_INPUT_SIZE), interpolation=cv2.INTER_LINEAR)
+            batch_arr[bi] = (np.transpose(resized, (2, 0, 1)).astype(np.float32) - 127.5) / 127.5
+        out = sess.run([out_name], {inp_name: batch_arr})[0]
+        for bi, fi in enumerate(range(start, end)):
+            matte = np.squeeze(out[bi]).astype(np.float32)
+            mask = np.clip(np.rint(matte * 255.0), 0, 255).astype(np.uint8)
+            alphas[fi] = cv2.resize(mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+    return alphas, f'MODNet-{provider_label}-b{bs}'
+
+
+def detect_solid_studio_background(rgb_frames):
+    """Detect whether presenter frames have a clean uniform solid studio background.
+
+    Returns (is_solid, bg_lab_median) when border strips are highly uniform and distinct from center subject.
+    """
+    if not rgb_frames:
+        return False, None
+    step = max(1, len(rgb_frames) // 9)
+    samples = rgb_frames[::step][:9]
+    border_labs = []
+    center_labs = []
+    for rgb in samples:
+        h, w = rgb.shape[:2]
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        bw = max(6, int(w * 0.06))
+        bh = max(6, int(h * 0.06))
+        top = lab[:bh, :, :].reshape(-1, 3)
+        left = lab[:int(h * 0.65), :bw, :].reshape(-1, 3)
+        right = lab[:int(h * 0.65), w - bw:, :].reshape(-1, 3)
+        border = np.concatenate([top, left, right], axis=0)
+        border_labs.append(border)
+        center = lab[int(h * 0.25):int(h * 0.75), int(w * 0.30):int(w * 0.70), :].reshape(-1, 3)
+        center_labs.append(center)
+    all_border = np.concatenate(border_labs, axis=0)
+    per_frame_meds = np.stack([np.median(b, axis=0) for b in border_labs], axis=0)
+    bg_med = np.median(all_border, axis=0)
+    std_l = float(np.std(all_border[:, 0]))
+    std_ab = float(np.maximum(np.std(all_border[:, 1]), np.std(all_border[:, 2])))
+    temporal_drift = float(np.max(np.linalg.norm(per_frame_meds - bg_med, axis=1)))
+    all_center = np.concatenate(center_labs, axis=0)
+    center_dist = float(np.median(np.linalg.norm(all_center - bg_med, axis=1)))
+    is_solid = (std_l < 6.0 and std_ab < 5.0 and temporal_drift < 3.5 and center_dist > 16.0)
+    return is_solid, bg_med
+
+
+def _infer_bgdiff_alpha(rgb_frames, bg_lab_med):
+    """Ultra-fast (<2s) CIELAB background difference matting for clean solid-color studio backdrops."""
+    n_frames = len(rgb_frames)
+    if n_frames == 0:
+        return np.empty((0, 1, 1), dtype=np.uint8), 'BGDIFF-CPU'
+    th, tw = rgb_frames[0].shape[:2]
+    alphas = np.empty((n_frames, th, tw), dtype=np.uint8)
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    bg_vec = bg_lab_med.reshape(1, 1, 3).astype(np.float32)
+    for i, rgb in enumerate(rgb_frames):
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        diff = lab - bg_vec
+        # Slightly emphasize chromatic distance (a,b) while keeping luminance sensitive.
+        dist = np.sqrt(0.75 * diff[:, :, 0] ** 2 + 1.35 * (diff[:, :, 1] ** 2 + diff[:, :, 2] ** 2))
+        soft = np.clip((dist - 10.5) / 11.5, 0.0, 1.0)
+        mask_u8 = np.rint(soft * 255.0).astype(np.uint8)
+        bin_m = (mask_u8 > 96).astype(np.uint8) * 255
+        bin_m = cv2.morphologyEx(bin_m, cv2.MORPH_OPEN, k_open)
+        bin_m = cv2.morphologyEx(bin_m, cv2.MORPH_CLOSE, k_close)
+        # Keep only the primary foreground component (center-weighted).
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
+        if num > 1:
+            best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            main_fg = (labels == best_lbl).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(main_fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            filled = np.zeros_like(main_fg)
+            if contours:
+                cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
+            eroded = cv2.erode(filled, k_open, iterations=1)
+            dilated = cv2.dilate(filled, k_open, iterations=2)
+            band = (dilated > 0) & (eroded == 0)
+            out_a = filled.copy()
+            out_a[band] = mask_u8[band]
+            out_a = cv2.GaussianBlur(out_a, (3, 3), 0.7)
+            alphas[i] = out_a
+        else:
+            alphas[i] = mask_u8
+    return alphas, 'BGDIFF-CPU'
+
+
+def warmup_matting_backend():
+    """Preload the active matting ONNX session into _ORT_SESSION_POOL (for resident worker warmup)."""
+    backend, model_path = find_matting_model(allow_download=False)
+    if model_path is None:
+        return {'warmed': False, 'backend': backend, 'reason': 'model_not_found'}
+    if backend == 'rvm':
+        _, prov = _get_rvm_session(model_path)
+        return {'warmed': True, 'backend': 'rvm', 'provider': prov, 'model': str(model_path)}
+    if backend == 'modnet':
+        _, prov = _get_modnet_session(model_path)
+        return {'warmed': True, 'backend': 'modnet', 'provider': prov, 'model': str(model_path)}
+    if backend == 'u2net':
+        _, prov = _get_u2net_sessions(model_path)
+        return {'warmed': True, 'backend': 'u2net', 'provider': prov, 'model': str(model_path)}
+    return {'warmed': False, 'backend': backend}
 
 
 def _get_u2net_sessions(model_path):
@@ -779,15 +1121,35 @@ def _encode_outlined_webm(out, rgb_frames, stable_alphas, outline_masks):
     return alpha_stats
 
 
+def _infer_matting_alpha(rgb_frames, backend, model_path, *, stateful=True):
+    """Dispatch matting inference to RVM / MODNet / bgdiff / u2net_human_seg."""
+    if backend == 'bgdiff':
+        is_solid, bg_med = detect_solid_studio_background(rgb_frames)
+        if is_solid and bg_med is not None:
+            return _infer_bgdiff_alpha(rgb_frames, bg_med), 'bgdiff'
+        # Fall back to neural model if background is not uniform solid studio.
+        fb_backend, fb_path = find_matting_model('auto', allow_download=False)
+        if fb_backend and fb_path is not None:
+            backend, model_path = fb_backend, fb_path
+    if backend == 'rvm' and model_path is not None:
+        return _infer_rvm_alpha(rgb_frames, model_path, stateful=stateful), 'rvm'
+    if backend == 'modnet' and model_path is not None:
+        return _infer_modnet_alpha(rgb_frames, model_path), 'modnet'
+    if model_path is not None:
+        return _infer_u2net_alpha(rgb_frames, model_path), 'u2net'
+    raise FileNotFoundError('No ONNX matting model (RVM / MODNet / u2net_human_seg) found in local cache')
+
+
 def process_presenter_direct(project_dir, source_video, duration, asset_dir='assets/avatar-opening', min_seconds=6.0, strict_stability=True):
     """Fast direct Python ONNX cutout pipeline:
       1. Sample 9 full-frame RGBs -> infer 9 alphas -> compute_smart_crop safe upper-body box;
       2. Single FFmpeg decode+crop+scale to FG_W x FG_H (300x420) for all frames (skip ffv1 & ProRes);
-      3. Parallel Python onnxruntime u2net_human_seg inference -> temporal stabilize -> dashed outline -> VP9 WebM.
+      3. Lightweight RVM MobileNetV3 / batched MODNet / solid-bgdiff / u2net fallback -> temporal stabilize -> dashed outline -> VP9 WebM.
     """
-    model_path = find_u2net_human_seg_model()
-    if model_path is None:
-        raise FileNotFoundError('u2net_human_seg.onnx model not found in local cache')
+    requested_backend = str(os.environ.get('MONTAGE_MATTE_BACKEND') or 'auto').strip().lower()
+    backend, model_path = find_matting_model(requested_backend, allow_download=True)
+    if backend is None or (backend != 'bgdiff' and model_path is None):
+        raise FileNotFoundError('No matting model (rvm_mobilenetv3 / modnet / u2net_human_seg) found in local cache')
     root = Path(project_dir).resolve()
     out = root / asset_dir
     out.mkdir(parents=True, exist_ok=True)
@@ -817,7 +1179,10 @@ def process_presenter_direct(project_dir, source_video, duration, asset_dir='ass
         np.frombuffer(sample_raw[i * s_bytes:(i + 1) * s_bytes], np.uint8).reshape(ih, iw, 3).copy()
         for i in range(n_s)
     ]
-    alpha_sample_stack, _ = _infer_u2net_alpha(rgb_samples, model_path) if rgb_samples else (np.empty((0, ih, iw), dtype=np.uint8), 'none')
+    if rgb_samples:
+        (alpha_sample_stack, _), _ = _infer_matting_alpha(rgb_samples, backend, model_path, stateful=False)
+    else:
+        alpha_sample_stack = np.empty((0, ih, iw), dtype=np.uint8)
     alpha_samples = [alpha_sample_stack[i] for i in range(len(alpha_sample_stack))]
 
     cx, cy, cw, ch, crop_mode, detected_face = compute_smart_crop(iw, ih, rgb_samples, alpha_samples, FG_W, FG_H)
@@ -846,11 +1211,25 @@ def process_presenter_direct(project_dir, source_video, duration, asset_dir='ass
     rgb_stack = np.frombuffer(p1.stdout[:n_frames * frame_bytes], np.uint8).reshape(n_frames, FG_H, FG_W, 3)
     rgb_frames = [rgb_stack[i] for i in range(n_frames)]
 
-    # Step 3: Parallel Python ONNX inference on cropped frames + exact temporal stabilization + dashed outline.
-    raw_alphas, provider_label = _infer_u2net_alpha(rgb_frames, model_path)
+    # Step 3: Optional studio solid-background fast path when enabled, else lightweight neural matting.
+    eff_backend = backend
+    if requested_backend == 'auto' and os.environ.get('MONTAGE_ENABLE_BGDIFF_AUTO') == '1':
+        is_solid, _ = detect_solid_studio_background(rgb_frames)
+        if is_solid:
+            eff_backend = 'bgdiff'
+
+    (raw_alphas, provider_label), used_backend = _infer_matting_alpha(rgb_frames, eff_backend, model_path, stateful=True)
     stable_alphas, repair_stats = stabilize_alpha_sequence(raw_alphas, face_in_crop=face_in_crop)
     outline_masks = build_stable_outline_masks(stable_alphas)
     stability = evaluate_cutout_stability(raw_alphas, stable_alphas, repair_stats=repair_stats)
+    # If fast bgdiff mode ever misses stability gate, seamlessly fall back to neural model.
+    if used_backend == 'bgdiff' and not stability['passed'] and model_path is not None:
+        fb_backend, fb_path = find_matting_model('auto', allow_download=False)
+        if fb_backend and fb_path is not None:
+            (raw_alphas, provider_label), used_backend = _infer_matting_alpha(rgb_frames, fb_backend, fb_path, stateful=True)
+            stable_alphas, repair_stats = stabilize_alpha_sequence(raw_alphas, face_in_crop=face_in_crop)
+            outline_masks = build_stable_outline_masks(stable_alphas)
+            stability = evaluate_cutout_stability(raw_alphas, stable_alphas, repair_stats=repair_stats)
     alpha_stats = _encode_outlined_webm(out, rgb_frames, stable_alphas, outline_masks)
 
     report = {
@@ -865,12 +1244,14 @@ def process_presenter_direct(project_dir, source_video, duration, asset_dir='ass
         'detectedFace': detected_face,
         'alphaCoverageRange': [min(alpha_stats), max(alpha_stats)],
         'stability': stability,
+        'matteBackend': used_backend,
+        'matteModel': str(model_path) if model_path is not None else '',
         'onnxProvider': provider_label,
-        'pipeline': 'direct-python-onnx',
+        'pipeline': f'direct-python-{used_backend}',
         'method': (
-            'direct Python onnxruntime u2net_human_seg (9-frame smart-crop -> cropped batch matte -> '
+            f'direct Python {used_backend} matting ({provider_label}) -> '
             'temporally stabilized alpha with global-envelope + center-spine anti-dropout repair, '
-            'edge-only purple spill suppression, stabilized offset dashed white contour and smooth bottom fade)'
+            'edge-only purple spill suppression, stabilized offset dashed white contour and smooth bottom fade'
         ),
     }
     (out / 'outline-verification.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

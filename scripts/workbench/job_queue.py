@@ -23,9 +23,15 @@ def avatar_concurrency_limit() -> int:
     raw = str(os.environ.get('MONTAGE_AVATAR_CONCURRENCY') or '').strip()
     if raw:
         try:
-            return max(1, min(12, int(raw)))
+            return max(1, min(24, int(raw)))
         except ValueError:
             pass
+    try:
+        import project_config as _pc
+        if _pc.directory().is_dir() and (_pc.directory() / 'project.json').is_file():
+            return max(1, min(24, int(_pc.avatar_pool_concurrency())))
+    except Exception:
+        pass
     return 1
 
 

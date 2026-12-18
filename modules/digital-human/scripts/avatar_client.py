@@ -31,7 +31,26 @@ from file_transfer import (
 )
 
 RETRYABLE_SUBMIT_CODES = frozenset({50429, 50430, 50500, 50501})
+BILLING_OR_AUTH_SUBMIT_CODES = frozenset({50400, 50401, 50403, 50411, 50412, 50413, 100009, 100010, 100013})
 MAX_SUBMIT_RATE_RETRIES = 4
+
+
+def _is_billing_or_auth_response(code, response) -> bool:
+    if code in BILLING_OR_AUTH_SUBMIT_CODES:
+        return True
+    text = json.dumps(response, ensure_ascii=False).lower() if isinstance(response, dict) else str(response or "").lower()
+    return any(
+        tok in text
+        for tok in (
+            "insufficientbalance",
+            "accountarrears",
+            "余额不足",
+            "欠费",
+            "signaturedoesnotmatch",
+            "invalidaccesskey",
+            "accessdenied",
+        )
+    )
 
 
 @contextlib.contextmanager
@@ -94,10 +113,16 @@ class AvatarClient:
     def query(self, task_id):
         return self.call("cv_sync2async_get_result", {"req_key": self.cfg["avatar"]["req_key"], "task_id": task_id})
 
+    def _tos_credentials(self):
+        ak = os.environ.get("TOS_ACCESS_KEY_ID", "").strip() or self.ak
+        sk = os.environ.get("TOS_SECRET_ACCESS_KEY", "").strip() or self.sk
+        return ak, sk
+
     def storage_client(self):
         import tos
         settings = storage_settings(self.cfg.get("storage"))
-        return tos.TosClientV2(self.ak, self.sk, settings["endpoint"], settings["region"])
+        tos_ak, tos_sk = self._tos_credentials()
+        return tos.TosClientV2(tos_ak, tos_sk, settings["endpoint"], settings["region"])
 
     def cleanup(self, directory, state):
         entry = state.get("upload")
@@ -127,7 +152,8 @@ class AvatarClient:
             entry["deleted"] = True
             entry.pop("cleanup_error", None)
         except Exception as error:
-            entry["cleanup_error"] = sanitized(str(error), (self.ak, self.sk))
+            tos_ak, tos_sk = self._tos_credentials()
+            entry["cleanup_error"] = sanitized(str(error), (self.ak, self.sk, tos_ak, tos_sk))
         save_state(directory, state)
 
     def _upload_tos(self, directory, state, settings, *, fallback_from=None):
@@ -158,7 +184,8 @@ class AvatarClient:
                 last_error = error
                 if attempt < 2:
                     time.sleep(1 + 2 * attempt)
-        raise RuntimeError("TOS 音频上传失败：" + sanitized(str(last_error), (self.ak, self.sk))) from None
+        tos_ak, tos_sk = self._tos_credentials()
+        raise RuntimeError("TOS 音频上传失败：" + sanitized(str(last_error), (self.ak, self.sk, tos_ak, tos_sk))) from None
 
     def _upload_oss(self, directory, state, settings, *, fallback_from=None):
         oss_ak, oss_sk = _oss_credentials(self.cfg)
@@ -253,7 +280,8 @@ class AvatarClient:
                         time.sleep(1 + 2 * attempt)
             if url is None:
                 raw_storage = self.cfg.get("storage") or {}
-                if raw_storage.get("bucket") and self.ak and self.sk:
+                tos_ak, tos_sk = self._tos_credentials()
+                if raw_storage.get("bucket") and tos_ak and tos_sk:
                     tos_cfg = storage_settings({**raw_storage, "provider": "tos"})
                     url = self._upload_tos(directory, state, tos_cfg, fallback_from="tmpfile")
                 else:
@@ -266,10 +294,15 @@ class AvatarClient:
         body = {"req_key": avatar["req_key"], "binary_data_base64": [base64.b64encode(
                     Path(state["image"]).read_bytes()).decode()], "audio_url": url,
                 "prompt": avatar["prompt"], "enable_watermark": avatar["enable_watermark"]}
+        account_id = os.environ.get("MONTAGE_AVATAR_ACCOUNT_ID", "").strip() or "main"
+        pool_failover = os.environ.get("MONTAGE_AVATAR_POOL_FAILOVER", "").strip() == "1"
+        max_retries = 1 if pool_failover else MAX_SUBMIT_RATE_RETRIES
+        state["avatar_account_id"] = account_id
         response = None
-        for attempt in range(MAX_SUBMIT_RATE_RETRIES + 1):
+        for attempt in range(max_retries + 1):
             with _defer_sigterm():
                 state["phase"] = "submitting"
+                state["avatar_account_id"] = account_id
                 save_state(directory, state)
                 try:
                     response = self.call("cv_sync2async_submit_task", body)
@@ -283,11 +316,11 @@ class AvatarClient:
                 code = response.get("code")
                 task_id = (response.get("data") or {}).get("task_id")
                 if code == 10000 and task_id:
-                    state.update(task_id=task_id, phase="generating")
+                    state.update(task_id=task_id, phase="generating", avatar_account_id=account_id)
                     state.pop("error", None)
                     save_state(directory, state)
                     return
-                if code in RETRYABLE_SUBMIT_CODES and not task_id and attempt < MAX_SUBMIT_RATE_RETRIES:
+                if code in RETRYABLE_SUBMIT_CODES and not task_id and attempt < max_retries:
                     # Explicit transient rate-limit/gateway refusal without creating a task: safe to retry.
                     state["phase"] = "audio_ready"
                     state["submit_retries"] = attempt + 1
@@ -296,10 +329,15 @@ class AvatarClient:
                     state["phase"] = "submit_rejected"
                     save_state(directory, state)
                     self.cleanup(directory, state)
-                    raise RuntimeError("提交被拒绝：" + json.dumps(state["submit_response"], ensure_ascii=False))
+                    detail_json = json.dumps(state["submit_response"], ensure_ascii=False)
+                    if code in (50429, 50430) and not task_id:
+                        raise RuntimeError(f"[AVATAR_RATE_LIMITED code={code} account={account_id}] 提交限流：{detail_json}")
+                    if _is_billing_or_auth_response(code, state["submit_response"]) and not task_id:
+                        raise RuntimeError(f"[AVATAR_BILLING_ERROR code={code} account={account_id}] 账号异常或余额不足：{detail_json}")
+                    raise RuntimeError("提交被拒绝：" + detail_json)
             if code == 50430:
                 # Account-level concurrent task cap reached: wait calmly instead of hammering SubmitTask.
-                delay = min(45.0, 10.0 * (attempt + 1)) + random.uniform(0.5, 2.0)
+                delay = (4.0 if pool_failover else min(45.0, 10.0 * (attempt + 1))) + random.uniform(0.5, 1.5)
             else:
                 delay = min(30.0, (2.0 ** (attempt + 1))) + random.uniform(0.2, 0.8)
             time.sleep(delay)

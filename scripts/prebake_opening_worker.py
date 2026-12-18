@@ -150,9 +150,18 @@ def step_tts_align(work_dir: Path) -> dict:
     wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(voice_wav)])
 
     duration = wf.decoded_duration(driver_wav)
+
+    def _align_opening(run_state):
+        native_words = (run_state.get("tts") or {}).get("wordTimestamps")
+        if native_words and os.environ.get("MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS") != "1":
+            nat = wf.align_from_native_timestamps(driver_wav, spoken_text, native_words, voice_dir, cfg)
+            if nat is not None:
+                return nat
+        return wf.align_audio(driver_wav, spoken_text, voice_dir, cfg, str(spec.get("personName") or ""))
+
     # Run alignment (allow 1 auto-revise on SpeechAlignmentError, matching main pipeline).
     try:
-        alignment = wf.align_audio(driver_wav, spoken_text, voice_dir, cfg, str(spec.get("personName") or ""))
+        alignment = _align_opening(s)
     except wf.SpeechAlignmentError:
         r_rev = _run_dh_engine(work_dir, ["revise", str(voice_dir), "--skip-local-asr"])
         if r_rev.returncode not in (0, 3):
@@ -162,7 +171,7 @@ def step_tts_align(work_dir: Path) -> dict:
         wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(driver_wav)])
         wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(voice_wav)])
         duration = wf.decoded_duration(driver_wav)
-        alignment = wf.align_audio(driver_wav, spoken_text, voice_dir, cfg, str(spec.get("personName") or ""))
+        alignment = _align_opening(s)
 
     if s.get("qa_status") not in ("passed", "reviewed"):
         _run_dh_engine(
@@ -281,8 +290,9 @@ def step_cutout_pack(work_dir: Path) -> dict:
     target_webm = cutout_folder / "avatar-outlined.webm"
 
     import outline_presenter as _op
-    if _op.find_u2net_human_seg_model() is None:
-        raise RuntimeError("本地抠像模型 u2net_human_seg 未就绪")
+    b_name, b_path = _op.find_matting_model(allow_download=True)
+    if b_name is None or (b_name != "bgdiff" and b_path is None):
+        raise RuntimeError("本地抠像模型（RVM / MODNet / u2net_human_seg）未就绪")
     _op.process_presenter_direct(
         work_dir,
         str(raw_video),

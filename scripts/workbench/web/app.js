@@ -420,11 +420,29 @@ function productionServiceSettings(config) {
     <section class="settings-service" aria-labelledby="avatar-settings-title">
       <div class="settings-service-heading">
         <h3 id="avatar-settings-title">数字人视频 · 火山 OmniHuman 2.0</h3>
+        <span class="badge ${conn.ak && conn.sk ? 'ok' : 'warn'}" id="avatar-pool-summary">总并发 ${Number(conn.totalAvatarConcurrency || 1)} 路</span>
       </div>
-      <p class="form-help form-group">生成数字人视频时，配音可以来自任一语音平台，视频仍由火山生成。</p>
-      <div class="form-row">${credentialField('ak','Access Key ID',conn.ak,'填写 Access Key ID')}${credentialField('sk','Secret Access Key',conn.sk,'填写 Secret Access Key')}</div>
-      <p class="form-help form-group">${credentialLink('https://console.volcengine.com/iam/keymanage/','获取火山 Access Key ID 和 Secret Access Key')}</p>
-      ${serviceTestControl('avatar','测试数字人连接','只验证任务查询权限。')}
+      <p class="form-help form-group">生成数字人视频时，配音可以来自任一语音平台，视频仍由火山生成。支持单账号提额或配置多组独立火山主账号并池并发。</p>
+      <div class="form-row">${credentialField('ak','主账号 Access Key ID',conn.ak,'填写 Access Key ID')}${credentialField('sk','主账号 Secret Access Key',conn.sk,'填写 Secret Access Key')}</div>
+      <div class="form-row">
+        <div class="form-group"><label class="field-label" for="avatar-concurrency">主账号并发上限（路）</label>
+          <input class="input" type="number" min="1" max="12" step="1" name="avatar_concurrency" id="avatar-concurrency" value="${Number(conn.avatarConcurrency || 1)}">
+        </div>
+        <div class="form-group" style="display:flex;align-items:flex-end;padding-bottom:4px">
+          <p class="form-help" style="margin:0">${credentialLink('https://console.volcengine.com/iam/keymanage/','获取火山 Access Key ID 和 Secret Access Key')}</p>
+        </div>
+      </div>
+      ${serviceTestControl('avatar','测试主账号连接','只验证任务查询权限。')}
+      <div class="avatar-pool-panel" style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--line)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+          <strong style="font-size:13px">多账号并发池（可选）</strong>
+          <button type="button" class="secondary" id="add-avatar-account-btn">+ 添加备用火山账号</button>
+        </div>
+        <p class="form-help" style="margin-top:0">多组独立火山主账号自动负载均衡与限流切号；中转存储统一复用下方 OSS 或主账号 TOS 预签名直链。</p>
+        <div id="avatar-accounts-list" style="display:grid;gap:10px;margin-top:8px">
+          ${(conn.avatarAccounts || []).filter(a => !a.isPrimary).map((acc, idx) => avatarAccountCardHtml(acc, idx)).join('')}
+        </div>
+      </div>
     </section>
     <section class="settings-service" aria-labelledby="storage-settings-title">
       <div class="settings-service-heading"><h3 id="storage-settings-title">数字人音频中转</h3></div>
@@ -458,6 +476,41 @@ function productionServiceSettings(config) {
       </fieldset>
     </section>
   </section>`;
+}
+function avatarAccountCardHtml(acc = {}, idx = 0) {
+  const id = acc.id || '';
+  const label = acc.label || `备用账号 ${idx + 1}`;
+  const conc = Number(acc.concurrency || 1);
+  const enabled = acc.enabled !== false;
+  const statusClass = acc.status === 'healthy' ? 'ok' : (acc.status === 'cooling' || acc.status === 'circuit_open' ? 'warn' : '');
+  const statusText = acc.statusLabel || (acc.configured ? '已配置' : '待填写');
+  return `<div class="avatar-pool-row" data-avatar-account-id="${E(id)}" style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft,rgba(0,0,0,.02))">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:8px">
+        <input class="input" data-pool-field="label" value="${E(label)}" placeholder="账号备注" style="width:150px;padding:6px 8px">
+        <span class="badge ${statusClass}">${E(statusText)}${acc.inUse ? ` · 占用 ${acc.inUse}/${conc}` : ''}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px">并发 <input class="input" type="number" min="1" max="12" step="1" data-pool-field="concurrency" value="${conc}" style="width:62px;padding:5px 6px"></label>
+        <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px"><input type="checkbox" data-pool-field="enabled" ${enabled ? 'checked' : ''}> 启用</label>
+        <button type="button" class="text-button" data-action="remove-avatar-account" style="color:var(--danger,#b42318)">移除</button>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group" style="margin-bottom:0"><label class="field-label">Access Key ID ${acc.ak ? '<span class="saved-mark">已保存</span>' : ''}</label><input class="input" type="password" autocomplete="off" data-pool-field="ak" placeholder="${acc.ak ? '已配置 · 留空保留原值' : '填写备用 Access Key ID'}"></div>
+      <div class="form-group" style="margin-bottom:0"><label class="field-label">Secret Access Key ${acc.sk ? '<span class="saved-mark">已保存</span>' : ''}</label><input class="input" type="password" autocomplete="off" data-pool-field="sk" placeholder="${acc.sk ? '已配置 · 留空保留原值' : '填写备用 Secret Access Key'}"></div>
+    </div>
+  </div>`;
+}
+function collectAvatarAccounts(form) {
+  return [...form.querySelectorAll('#avatar-accounts-list .avatar-pool-row')].map(row => ({
+    id: row.dataset.avatarAccountId || '',
+    label: row.querySelector('[data-pool-field="label"]')?.value?.trim() || '',
+    concurrency: Number(row.querySelector('[data-pool-field="concurrency"]')?.value || 1),
+    enabled: Boolean(row.querySelector('[data-pool-field="enabled"]')?.checked),
+    ak: row.querySelector('[data-pool-field="ak"]')?.value?.trim() || '',
+    sk: row.querySelector('[data-pool-field="sk"]')?.value?.trim() || '',
+  }));
 }
 function modelFields(form) {
   return {provider:form.elements.model_provider.value,model:form.elements.model_id.value,
@@ -549,6 +602,22 @@ function bindServiceSettings(form) {
     $('#tmpfile-note').hidden=isPriv;
     $('#test-storage-result').textContent='';
   });
+  const addPoolBtn = form.querySelector('#add-avatar-account-btn');
+  const poolList = form.querySelector('#avatar-accounts-list');
+  if (addPoolBtn && poolList) {
+    addPoolBtn.addEventListener('click', () => {
+      const idx = poolList.querySelectorAll('.avatar-pool-row').length;
+      poolList.insertAdjacentHTML('beforeend', avatarAccountCardHtml({}, idx));
+      form.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+    poolList.addEventListener('click', e => {
+      const rm = e.target.closest('[data-action="remove-avatar-account"]');
+      if (rm) {
+        rm.closest('.avatar-pool-row')?.remove();
+        form.dispatchEvent(new Event('input', {bubbles: true}));
+      }
+    });
+  }
   form.querySelectorAll('[data-test-service]').forEach(button=>button.addEventListener('click',()=>{
     const kind=button.dataset.testService,status=$('#test-'+kind+'-result');
     const speechFields={volcengine:['api_key'],minimax:['minimax_api_key','minimax_model'],
@@ -958,6 +1027,7 @@ function renderSettings() {
   $('#settings-form').addEventListener('submit', async e => {
     e.preventDefault(); const next = e.submitter?.dataset.next; const form = e.target, data = Object.fromEntries(new FormData(form)); $('#settings-error').textContent = '';
     if (form.elements.tmpfile_risk_confirmed) data.tmpfile_risk_confirmed = form.elements.tmpfile_risk_confirmed.checked;
+    if (form.querySelector('#avatar-accounts-list')) data.avatar_accounts = collectAvatarAccounts(form);
     await busy(e.submitter || form.querySelector('.sticky-actions .primary[type=submit]'), async () => {
       try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, brand:{name:data.workbenchName, description:data.workbenchDescription}, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify('设置已保存到本地项目'); }
       catch (err) { $('#settings-error').textContent = err.message; }

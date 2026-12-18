@@ -26,6 +26,10 @@ def check(app, values):
     cfg = app.pc.load()
     connection = cfg['connections'].get('main', {})
     saved = app.pc.connection_keys(connection)
+    account_id = str(values.get('accountId') or '').strip()
+    if kind == 'avatar' and account_id and account_id != 'main':
+        _, acc_ak, acc_sk = app.pc.resolve_avatar_credentials(connection, account_id)
+        saved = (saved[0], acc_ak, acc_sk)
     fields = values.get('connection', {})
     if not isinstance(fields, dict):
         raise ValueError('连接配置格式不正确。')

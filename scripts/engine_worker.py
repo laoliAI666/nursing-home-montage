@@ -34,7 +34,62 @@ _MANAGED_ENV_KEYS = (
     'MONTAGE_RENDER_ENGINE',
     'MONTAGE_VLM_REVIEW_MODE',
     'MONTAGE_ASR_BACKEND',
+    'MONTAGE_MATTE_BACKEND',
+    'MONTAGE_RVM_MODEL',
+    'MONTAGE_MODNET_MODEL',
+    'MONTAGE_U2NET_MODEL',
+    'MONTAGE_ENABLE_BGDIFF_AUTO',
+    'MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS',
+    'MONTAGE_SKIP_NUMERAL_SENTINEL',
+    'MONTAGE_MEZZANINE_HEAVY_ONLY',
 )
+
+
+def _execute_warmup(req: dict) -> dict:
+    import time
+    targets = list(req.get('targets') or ['onnx'])
+    env_patch = req.get('env') or {}
+    saved_env = {k: os.environ.get(k) for k in env_patch.keys()}
+    report = {}
+    t0 = time.monotonic()
+    try:
+        for k, v in env_patch.items():
+            if v is not None:
+                os.environ[str(k)] = str(v)
+        if 'onnx' in targets:
+            t_s = time.monotonic()
+            try:
+                import outline_presenter as _op
+                res = _op.warmup_matting_backend()
+                report['onnx'] = {**res, 'seconds': round(time.monotonic() - t_s, 3)}
+            except Exception as exc:
+                report['onnx'] = {'warmed': False, 'error': str(exc)[:180]}
+        if 'whisper' in targets:
+            t_s = time.monotonic()
+            try:
+                import project_config as _pc
+                import workflow as _wf
+                cfg = _pc.merge(_wf.read(_wf.SKILL / 'preset.json'), _pc.load().get('settings', {}))
+                _wf._get_cached_whisper_model(cfg)
+                report['whisper'] = {'warmed': True, 'seconds': round(time.monotonic() - t_s, 3)}
+            except Exception as exc:
+                report['whisper'] = {'warmed': False, 'error': str(exc)[:180]}
+        if 'overlay_daemon' in targets:
+            t_s = time.monotonic()
+            try:
+                import native_render as _nr
+                res = _nr.warmup_overlay_daemon()
+                report['overlay_daemon'] = {**res, 'seconds': round(time.monotonic() - t_s, 3)}
+            except Exception as exc:
+                report['overlay_daemon'] = {'warmed': False, 'error': str(exc)[:180]}
+    finally:
+        for k, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+    report['totalSeconds'] = round(time.monotonic() - t0, 3)
+    return report
 
 
 def _execute_request(req: dict) -> tuple[int, dict]:
@@ -125,6 +180,11 @@ def serve() -> None:
             break
         if req.get('cmd') == 'ping':
             proto_out.write(json.dumps({'done': True, 'pong': True, 'pid': os.getpid()}) + '\n')
+            proto_out.flush()
+            continue
+        if req.get('cmd') == 'warmup':
+            w_res = _execute_warmup(req)
+            proto_out.write(json.dumps({'done': True, 'returncode': 0, 'result': w_res}, ensure_ascii=False) + '\n')
             proto_out.flush()
             continue
         rc, result = _execute_request(req)

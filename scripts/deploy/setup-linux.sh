@@ -190,11 +190,14 @@ if [[ -d "$SKILL_DIR" ]]; then
 fi
 
 if [[ "$PREFETCH_WHISPER" == "1" && -d "$SKILL_DIR" ]]; then
-  echo "==> [6/8] 预下载 faster-whisper medium/base 模型 (HF_ENDPOINT=${HF_ENDPOINT})..."
+  echo "==> [6/8] 预下载 faster-whisper medium/base 与轻量 RVM MobileNetV3 抠像模型 (HF_ENDPOINT=${HF_ENDPOINT})..."
   sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
     HF_ENDPOINT="$HF_ENDPOINT" \
     MONTAGE_PROJECT_ROOT="$PROJECT_DIR" \
     python3 -c "import sys; sys.path.insert(0, '$SKILL_DIR/scripts'); from pathlib import Path; import runtime_env, subprocess; py = runtime_env.ensure_shared_venv(Path('$SKILL_DIR/scripts/montage.py'), project_root=Path('$PROJECT_DIR')); subprocess.run([str(py), '-c', 'from faster_whisper import WhisperModel; WhisperModel(\"base\", device=\"cpu\", compute_type=\"int8\"); WhisperModel(\"medium\", device=\"cpu\", compute_type=\"int8\")'], check=True)"
+  sudo -u "$SERVICE_USER" -H env PATH="/usr/local/bin:/usr/bin:/bin" \
+    MONTAGE_PROJECT_ROOT="$PROJECT_DIR" \
+    python3 -c "import sys; sys.path.insert(0, '$SKILL_DIR/scripts'); import outline_presenter as op; p = op.find_rvm_model(auto_download=True); print('RVM model:', p)" || true
 else
   echo "==> [6/8] 跳过 Whisper 预下载 (PREFETCH_WHISPER=${PREFETCH_WHISPER})。"
 fi

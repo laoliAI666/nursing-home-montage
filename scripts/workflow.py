@@ -10,14 +10,59 @@ def read(p):return json.loads(Path(p).read_text(encoding='utf-8'))
 def write(p,value):
     p=Path(p);p.parent.mkdir(parents=True,exist_ok=True)
     tmp=p.with_name(p.name+'.'+uuid.uuid4().hex[:8]+'.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n', encoding='utf-8');tmp.replace(p)
-def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+_SHA_CACHE = {}
+_PROBE_CACHE = {}
+
+
+def _stat_cache_key(p):
+    rp = Path(p).resolve()
+    st = rp.stat()
+    return (str(rp), st.st_mtime_ns, st.st_size)
+
+
+def sha(p):
+    try:
+        key = _stat_cache_key(p)
+        cached = _SHA_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        key = None
+    h = hashlib.sha256()
+    with Path(p).open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    value = h.hexdigest()
+    if key is not None:
+        if len(_SHA_CACHE) > 2048:
+            _SHA_CACHE.clear()
+        _SHA_CACHE[key] = value
+    return value
+
+
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 def project_root():return pc.root()
 def run(args,cwd=None,check=True,binary=False,env=None):
     result=subprocess.run(list(map(str,args)),cwd=cwd,capture_output=True,text=not binary,encoding=None if binary else "utf-8",env=env)
     if check and result.returncode:raise RuntimeError(str(result.stderr)[-3500:]+'\n'+str(result.stdout)[-1500:])
     return result
-def probe(path):return json.loads(run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',path]).stdout)
+def probe(path):
+    try:
+        key = _stat_cache_key(path)
+        cached = _PROBE_CACHE.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+    except OSError:
+        key = None
+    data = json.loads(run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',path]).stdout)
+    if key is not None:
+        if len(_PROBE_CACHE) > 2048:
+            _PROBE_CACHE.clear()
+        _PROBE_CACHE[key] = copy.deepcopy(data)
+    return data
 def decoded_duration(path):
     return len(run(['ffmpeg','-v','error','-i',path,'-vn','-ac','1','-ar','24000','-f','s16le','-'],binary=True).stdout)/48000
 def pcm_sha(path):return hashlib.sha256(run(['ffmpeg','-v','error','-i',path,'-vn','-ac','1','-ar','24000','-f','s16le','-'],binary=True).stdout).hexdigest()
@@ -938,15 +983,106 @@ def extract_critical_numeral_sentences(text):
         has_num = bool(_NUMERAL_HINT_RE.search(sent))
         has_ctx = bool(_CRITICAL_CONTEXT_RE.search(sent)) or bool(re.search(r'[0-9０-９]', sent))
         if has_num and has_ctx:
-            nums = _extract_numeral_tokens(sent)
-            if nums:
-                found.append((sent, nums))
+            arabic_spoken, tokens, _ = _extract_numeral_tokens(sent)
+            merged = list(dict.fromkeys([t for t in [*arabic_spoken, *tokens] if t]))
+            if merged:
+                found.append((sent, merged))
     return found
 
 
-def verify_critical_numeral_snippets(audio, text, segments, cfg, out):
-    """Crop only 3-5s audio slices around critical-numeral sentences and verify spoken digits via local ASR."""
+def _get_cached_whisper_model(cfg):
+    from faster_whisper import WhisperModel
+    cache_dir = Path.home() / cfg['alignment']['local_cache']
+    model_path = str(cache_dir) if cache_dir.exists() else cfg['alignment']['model']
+    threads = int(cfg['alignment']['threads'])
+    use_shared_asr = isinstance(WhisperModel, type) and getattr(WhisperModel, '__module__', '').startswith('faster_whisper')
+    device, compute_type = _select_whisper_device() if use_shared_asr else ('cpu', 'int8')
+    model_key = (id(WhisperModel), model_path, device, compute_type, threads)
+    model = _WHISPER_MODEL_CACHE.get(model_key)
+    if model is None:
+        def _load(dev, ct):
+            kwargs = {'device': dev, 'compute_type': ct}
+            if dev == 'cpu':
+                kwargs['cpu_threads'] = threads
+            try:
+                return WhisperModel(model_path, local_files_only=True, **kwargs)
+            except Exception:
+                return WhisperModel(model_path, **kwargs)
+        try:
+            model = _load(device, compute_type)
+        except Exception:
+            if device != 'cpu':
+                device, compute_type = 'cpu', 'int8'
+                model = _load(device, compute_type)
+            else:
+                raise
+        _WHISPER_MODEL_CACHE[(id(WhisperModel), model_path, device, compute_type, threads)] = model
+    return model
+
+
+def _transcribe_snippet_for_numeral_check(clip_path, sent, cfg):
+    """Fast targeted ASR transcription on a 3-6s clip with strong contextual prompt."""
+    from opencc import OpenCC
+    cc = OpenCC('t2s')
+    model = _get_cached_whisper_model(cfg)
+    parts, _ = model.transcribe(
+        str(clip_path),
+        language='zh',
+        beam_size=5,
+        word_timestamps=False,
+        vad_filter=False,
+        initial_prompt=sent[:40] or None,
+    )
+    return ''.join(cc.convert(s.text) for s in parts)
+
+
+def _numeral_token_matches_recognized(exp_tok, rec_text, *, dialect=''):
+    """Check whether expected spoken numeral token appears in recognized snippet (with dialect phonetic tolerance)."""
+    arabic_act, act_tokens, act_raw = _extract_numeral_tokens(rec_text)
+    all_act = list(dict.fromkeys([*arabic_act, *act_tokens, *act_raw]))
+    if exp_tok in all_act:
+        return True
+    # Substring match handles adjacent unit words merged with numerals (e.g. '三百张' vs '三百').
+    joined_act = ' '.join(all_act)
+    if exp_tok in joined_act:
+        return True
+    rec_clean = clean(rec_text)
+    if exp_tok in rec_clean:
+        return True
+    if dialect:
+        # Dialect phonetic tolerance: verify each numeral character matches an allowed dialect homophone in order.
+        rec_ph = []
+        for ch in rec_clean:
+            ph = phonemes(ch)
+            rec_ph.append(ph[0] if ph else ch)
+        pos = 0
+        matched_all = True
+        for ch in exp_tok:
+            allowed = _DIALECT_NUMERAL_PHONEMES.get(ch)
+            if not allowed:
+                continue
+            found_idx = -1
+            for j in range(pos, len(rec_ph)):
+                if rec_ph[j] in allowed or rec_clean[j] == ch:
+                    found_idx = j
+                    break
+            if found_idx < 0:
+                matched_all = False
+                break
+            pos = found_idx + 1
+        if matched_all and exp_tok:
+            return True
+    return False
+
+
+def verify_critical_numeral_snippets(audio, text, segments, cfg, out, *, only_sentences=None):
+    """Crop only 3-6s audio slices around critical-numeral sentences and verify spoken digits via targeted local ASR."""
+    if os.environ.get('MONTAGE_SKIP_NUMERAL_SENTINEL') == '1':
+        return True, []
     critical = extract_critical_numeral_sentences(text)
+    if only_sentences is not None:
+        wanted = set(only_sentences)
+        critical = [(s, nums) for s, nums in critical if s in wanted]
     if not critical:
         return True, []
     from alignment import character_map
@@ -955,6 +1091,7 @@ def verify_critical_numeral_snippets(audio, text, segments, cfg, out):
     except Exception:
         return False, [{'reason': 'character_map_failed_before_numeral_sentinel'}]
 
+    dialect = str((cfg or {}).get('voice', {}).get('dialect') or '').strip().lower()
     full_clean = clean(text)
     audio_dur = decoded_duration(audio)
     issues = []
@@ -967,27 +1104,27 @@ def verify_critical_numeral_snippets(audio, text, segments, cfg, out):
             continue
         t0 = max(0.0, float(chars[pos]['start']) - 0.35)
         t1 = min(audio_dur, float(chars[pos + len(s_clean) - 1]['end']) + 0.45)
-        if t1 - t0 < 0.4:
+        if t1 - t0 < 0.35:
             continue
         clip_path = snippet_dir / f'num-{idx:02d}.wav'
-        run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{t0:.3f}', '-t', f'{min(6.0, t1 - t0):.3f}',
+        run(['ffmpeg', '-y', '-v', 'error', '-ss', f'{t0:.3f}', '-t', f'{min(6.5, t1 - t0):.3f}',
              '-i', str(audio), '-vn', '-ar', '16000', '-ac', '1', str(clip_path)])
         try:
-            sub_dir = snippet_dir / f'check-{idx:02d}'
-            sub_dir.mkdir(exist_ok=True)
-            sub_aln = align_audio(clip_path, sent, sub_dir, cfg, prompt=sent[:20])
-            act_nums = _extract_numeral_tokens(sub_aln.get('recognized', ''))
-            missing = [n for n in exp_nums if n not in act_nums]
+            recognized = _transcribe_snippet_for_numeral_check(clip_path, sent, cfg)
+            _, act_tokens, act_raw = _extract_numeral_tokens(recognized)
+            missing = [n for n in exp_nums if not _numeral_token_matches_recognized(n, recognized, dialect=dialect)]
             if missing:
                 issues.append({
                     'sentence': sent,
                     'expectedNumerals': exp_nums,
-                    'recognizedNumerals': act_nums,
+                    'recognized': recognized,
+                    'recognizedNumerals': list(dict.fromkeys([*act_tokens, *act_raw])),
                     'missing': missing,
                     'window': [round(t0, 2), round(t1, 2)],
                 })
         except Exception as exc:
-            issues.append({'sentence': sent, 'expectedNumerals': exp_nums, 'error': str(exc)[:200]})
+            # Infrastructure/model unavailability on sentinel should let caller fall back cleanly rather than false-blocking.
+            issues.append({'sentence': sent, 'expectedNumerals': exp_nums, 'error': str(exc)[:200], 'infraError': True})
     return len(issues) == 0, issues
 
 
@@ -1020,7 +1157,28 @@ def align_from_native_timestamps(audio, text, native_words, out, cfg):
         return None
     num_ok, num_issues = verify_critical_numeral_snippets(audio, text, segments, cfg, out)
     if not num_ok:
-        return None
+        # If the sentinel hit an infrastructure error (e.g. no Whisper model / ffmpeg failure), fall back to standard align_audio.
+        if any(it.get('infraError') or it.get('reason') for it in num_issues):
+            return None
+        # Confirmed critical factual numeral mismatch: persist evidence and raise SpeechAlignmentError (triggers 1 auto-revise, then blocks).
+        failed_result = {
+            'sha256': sha(audio),
+            'textSha256': digest(text),
+            'dialect': str((cfg or {}).get('voice', {}).get('dialect') or '').strip().lower(),
+            'alignmentMode': 'native-tts-timestamps',
+            'expected': text,
+            'recognized': recognized,
+            'differences': [],
+            'passed': False,
+            'criticalNumeralIssues': num_issues,
+            'numeralSentinel': {'passed': False, 'checkedSentences': len(extract_critical_numeral_sentences(text)), 'issues': num_issues},
+            'numericMapping': {'passed': False, 'method': 'native TTS word timestamps + 3-5s critical numeral sentinel'},
+            'method': 'TTS provider native word timestamps verified by targeted local ASR numeral sentinel',
+            'humanListeningPerformed': False,
+            'segments': segments,
+        }
+        write(Path(out) / 'alignment-check.json', failed_result)
+        raise SpeechAlignmentError('Speech content or numeric timing needs review; see ' + str(Path(out) / 'alignment-check.json'))
     result = {
         'sha256': sha(audio),
         'textSha256': digest(text),
@@ -1200,6 +1358,33 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
                 character_map(result,text,clean,phonemes);result['numericMapping']={'passed':True,'method':'dialect anchor mapping with strict numeral group intervals'}
             except ValueError as error:
                 result['numericMapping']={'passed':False,'error':str(error)};result['passed']=False
+        # P1-6: Never silently deliver confirmed critical factual numeral errors in dialect mode.
+        if result['passed'] and dialect_report and not dialect_report.get('numeralsPassed'):
+            failed_exp_nums = {
+                str(d.get('expected') or '').strip()
+                for d in (dialect_report.get('numeralDetails') or [])
+                if not d.get('passed')
+            }
+            critical_sents = extract_critical_numeral_sentences(text)
+            suspect_sents = [
+                sent for sent, exp_nums in critical_sents
+                if any(n in failed_exp_nums for n in exp_nums)
+            ]
+            if suspect_sents and use_shared_asr:
+                num_ok, num_issues = verify_critical_numeral_snippets(
+                    audio, text, rows, cfg, out, only_sentences=suspect_sents
+                )
+                result['numeralSentinel'] = {
+                    'passed': num_ok,
+                    'checkedSentences': len(suspect_sents),
+                    'issues': num_issues,
+                }
+                if not num_ok and not any(it.get('infraError') or it.get('reason') for it in num_issues):
+                    result['passed'] = False
+                    result['criticalNumeralIssues'] = num_issues
+                    result.setdefault('reviewWarnings', []).append(
+                        '关键事实数字（床位/价格/距离/线路号/医疗）经局部二次复核仍确认存在错读，已阻断自动发布，请人工抽听确认。'
+                    )
         write(cached,result)
         if not result['passed']:raise SpeechAlignmentError('Speech content or numeric timing needs review; see '+str(cached))
         return result
@@ -1657,7 +1842,8 @@ def _voice_align_with_prebaked_opening(job, plan, cfg, full_text, out, target, k
     except SpeechAlignmentError:
         failed_path = (body_run / 'original-check' / 'alignment-check.json') if (body_audio != body_raw and (body_run / 'original-check' / 'alignment-check.json').is_file()) else (body_run / 'alignment-check.json')
         failed_check = read(failed_path)
-        if (not os.environ.get('MONTAGE_WORKBENCH_DELIVERY') or s.get('task_id') or s.get('revisions', 0) or not failed_check.get('differences')):
+        if (not os.environ.get('MONTAGE_WORKBENCH_DELIVERY') or s.get('task_id') or s.get('revisions', 0)
+                or (not failed_check.get('differences') and not failed_check.get('criticalNumeralIssues'))):
             raise
         write(body_run / 'alignment-check-before-retry.json', failed_check)
         r = engine(job, ['revise', body_run, '--skip-local-asr'])
@@ -1804,7 +1990,7 @@ def voice_align(job, reuse=None):
         failed_check = read(failed_path)
         if (not os.environ.get('MONTAGE_WORKBENCH_DELIVERY') or reuse or s.get('task_id')
                 or s.get('revisions', 0) or s.get('tts', {}).get('reused_audio')
-                or not failed_check.get('differences')):
+                or (not failed_check.get('differences') and not failed_check.get('criticalNumeralIssues'))):
             raise
         write(out/'alignment-check-before-retry.json', failed_check)
         r=engine(job,['revise',out,'--skip-local-asr'])

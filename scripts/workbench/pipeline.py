@@ -383,6 +383,57 @@ class _EngineWorkerPool:
                 'idleTotal': sum(len(bucket) for bucket in self._idle.values()),
             }
 
+    def warmup_async(self, engine_dir, role, worker_cmd, cwd, env, targets=('onnx', 'whisper', 'overlay_daemon')):
+        """Asynchronously spin up and warm an idle resident worker if none exists for this role."""
+        eng_key = str(Path(engine_dir).resolve())
+        with self._lock:
+            if self._idle.get(role):
+                return False
+            if any(w.role == role and w.engine_dir == eng_key for w in self._active):
+                return False
+            if getattr(self, '_warming_roles', None) is None:
+                self._warming_roles = set()
+            warm_key = (role, eng_key)
+            if warm_key in self._warming_roles:
+                return False
+            self._warming_roles.add(warm_key)
+
+        def _do_warmup():
+            worker = None
+            healthy = False
+            try:
+                worker = self.borrow(engine_dir, role, worker_cmd, cwd, env)
+                req = {
+                    'cmd': 'warmup',
+                    'targets': list(targets),
+                    'env': {
+                        k: env.get(k)
+                        for k in (
+                            'MONTAGE_PROJECT_ROOT', 'MONTAGE_WORKBENCH_MODE', 'UV_CACHE_DIR',
+                            'MONTAGE_MATTE_BACKEND', 'MONTAGE_RVM_MODEL', 'MONTAGE_MODNET_MODEL',
+                            'MONTAGE_U2NET_MODEL', 'MONTAGE_ASR_BACKEND',
+                        )
+                        if k in env
+                    },
+                }
+                worker.proc.stdin.write(json.dumps(req, ensure_ascii=False) + '\n')
+                worker.proc.stdin.flush()
+                line = worker.proc.stdout.readline()
+                if line:
+                    resp = json.loads(line)
+                    healthy = bool(resp.get('done'))
+            except Exception:
+                healthy = False
+            finally:
+                if worker is not None:
+                    self.release(worker, healthy=healthy)
+                with self._lock:
+                    self._warming_roles.discard(warm_key)
+
+        t = threading.Thread(target=_do_warmup, name=f'worker-warmup-{role}', daemon=True)
+        t.start()
+        return True
+
     def shutdown_all(self):
         with self._lock:
             workers = list(self._active)
@@ -531,6 +582,67 @@ class Pipeline:
             return slot, '等待本地计算/渲染槽位（另一条视频正在占用）'
         return None, ''
 
+    def _bound_avatar_account_id(self, job):
+        """Return the Volcengine account_id bound to any in-flight avatar task_id in this job."""
+        runs_dir = Path(job) / 'runs'
+        if not runs_dir.is_dir():
+            return None
+        for run_file in sorted(runs_dir.glob('avatar-*/run.json')):
+            data = self.read(run_file, {})
+            if isinstance(data, dict) and data.get('task_id') and data.get('avatar_account_id'):
+                if data.get('phase') not in ('downloaded', 'failed', 'submit_rejected'):
+                    return str(data['avatar_account_id']).strip() or None
+        return None
+
+    def _has_inflight_avatar_task(self, job):
+        runs_dir = Path(job) / 'runs'
+        if not runs_dir.is_dir():
+            return False
+        for run_file in runs_dir.glob('avatar-*/run.json'):
+            data = self.read(run_file, {})
+            if isinstance(data, dict) and data.get('task_id') and data.get('phase') not in ('failed', 'submit_rejected'):
+                return True
+        return False
+
+    @contextlib.contextmanager
+    def _hold_avatar_lease(self, row, lease, pool, wait_label, *, preferred_account_id=None, excluded_ids=(), phase=0):
+        if pool is None:
+            yield None
+            return
+        if not hasattr(pool, 'acquire_lease'):
+            with self._hold_slot(row, lease, pool, wait_label, phase=phase):
+                yield None
+            return
+        av_lease = pool.acquire_lease(
+            preferred_account_id=preferred_account_id,
+            excluded_ids=excluded_ids,
+            blocking=False,
+        )
+        if av_lease is None:
+            last_report = time.monotonic()
+            self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
+            while av_lease is None:
+                av_lease = pool.acquire_lease(
+                    preferred_account_id=preferred_account_id,
+                    excluded_ids=excluded_ids,
+                    blocking=True,
+                    timeout=0.5,
+                )
+                if av_lease is not None:
+                    break
+                self.app.queue.expire_head()
+                current = self.app.queue.item(row['id'])
+                if current.get('lease') != lease or current['status'] != 'running' or getattr(self.app, 'exiting', False):
+                    raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
+                now_mono = time.monotonic()
+                if now_mono - last_report >= 60:
+                    self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
+                    last_report = now_mono
+        try:
+            yield av_lease
+        finally:
+            pool.release_lease(av_lease)
+
     @contextlib.contextmanager
     def _hold_slot(self, row, lease, slot, wait_label, *, phase=0):
         if slot is None:
@@ -668,6 +780,10 @@ class Pipeline:
                 'MONTAGE_TARGET_DURATION_SECONDS', 'MONTAGE_ALLOW_DURATION_OVERRUN',
                 'MONTAGE_WORKBENCH_DELIVERY', 'MONTAGE_RENDER_ENGINE',
                 'MONTAGE_VLM_REVIEW_MODE', 'MONTAGE_ASR_BACKEND',
+                'MONTAGE_MATTE_BACKEND', 'MONTAGE_RVM_MODEL', 'MONTAGE_MODNET_MODEL',
+                'MONTAGE_U2NET_MODEL', 'MONTAGE_ENABLE_BGDIFF_AUTO',
+                'MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS', 'MONTAGE_SKIP_NUMERAL_SENTINEL',
+                'MONTAGE_MEZZANINE_HEAVY_ONLY',
             )
             if k in env
         }
@@ -760,7 +876,7 @@ class Pipeline:
                 result = {'error': self.app.redact(stderr.read_text()[-1500:] or stdout.read_text()[-1500:])}
         return rc, result
 
-    def invoke(self, row, lease, action, extra=None, job=None, cli_args=None, *, lock_suffix=None):
+    def invoke(self, row, lease, action, extra=None, job=None, cli_args=None, *, lock_suffix=None, extra_env=None):
         if self.invoke_override: return self.invoke_override(row, lease, action, extra or [], job)
         job = Path(job or row['job'])
         if action == 'repair-audio-peak':
@@ -777,6 +893,12 @@ class Pipeline:
                'MONTAGE_WORKBENCH_MODE':getattr(self.app, 'deploy_mode', 'local'),
                'UV_CACHE_DIR':str(self.app.data / 'uv-cache'),
                'MONTAGE_QUEUE_ITEM':row['id'], 'MONTAGE_QUEUE_LEASE':lease}
+        if isinstance(extra_env, dict):
+            for ek, ev in extra_env.items():
+                if ev is None:
+                    env.pop(str(ek), None)
+                else:
+                    env[str(ek)] = str(ev)
         from workspace import delivery_folder
         task = self.app.task(row['taskId'])
         target = task.get('targetDurationSeconds')
@@ -887,6 +1009,67 @@ class Pipeline:
             return path.is_file() and fingerprint(path)==verify.get('sha256')
         return False
 
+    def prewarm_heavy_worker(self, job=None):
+        """Kick off background warmup of heavy resident worker (ONNX + Whisper + overlay daemon)."""
+        if self.invoke_override or os.environ.get('MONTAGE_DISABLE_ENGINE_WORKER') == '1' or os.environ.get('MONTAGE_DISABLE_PREWARM') == '1':
+            return False
+        try:
+            entry = self.engine(Path(job)) if job is not None else (self.app.skill / 'scripts/montage.py')
+            if not entry.is_file():
+                return False
+            worker_cmd = self._worker_command(entry)
+            if not worker_cmd:
+                return False
+            env = {
+                **os.environ,
+                'MONTAGE_PROJECT_ROOT': str(self.app.project),
+                'MONTAGE_WORKBENCH_MODE': getattr(self.app, 'deploy_mode', 'local'),
+                'UV_CACHE_DIR': str(self.app.data / 'uv-cache'),
+            }
+            return self._workers.warmup_async(
+                Path(entry).parents[1],
+                'heavy',
+                worker_cmd,
+                self.app.project,
+                env,
+                targets=('onnx', 'whisper', 'overlay_daemon'),
+            )
+        except Exception:
+            return False
+
+    def render_input_fingerprint(self, job):
+        """Stable fingerprint of all composition inputs to validate speculative renders safely."""
+        job = Path(job)
+        parts = {}
+        for rel in (
+            'index.html',
+            'shot-list.json',
+            'avatars.json',
+            'natural-timeline.json',
+            'bgm-timeline.json',
+            'compositions/orange-ui.html',
+            'compositions/orange-captions.html',
+            'cover.png',
+        ):
+            p = job / rel
+            if p.is_file():
+                parts[rel] = fingerprint(p)
+        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode('utf-8')).hexdigest()
+
+    def _speculative_render_valid(self, job):
+        job = Path(job)
+        spec_path = job / 'speculative-render.json'
+        out_mp4 = job / 'renders/final.mp4'
+        if not (spec_path.is_file() and out_mp4.is_file() and out_mp4.stat().st_size > 1024):
+            return False
+        meta = self.read(spec_path, {})
+        if not isinstance(meta, dict):
+            return False
+        return (
+            meta.get('inputFingerprint') == self.render_input_fingerprint(job)
+            and meta.get('outputSha256') == fingerprint(out_mp4)
+        )
+
     def advance(self, ident, lease, max_seconds=600):
         row=self.row(ident,lease)
         if row['kind']!='video': raise ValueError('策划任务不运行视频流水线')
@@ -929,6 +1112,10 @@ class Pipeline:
                 note = '无数字人图层，跳过抠像处理' if not avatars_list else '复用预渲染开场抠像，跳过本地抠像'
                 self.app.queue.report(ident, lease, PHASE[step], 'running', note)
                 self.write(job / 'state.json', {**self.read(job / 'state.json', {}), 'phase': 'composed'})
+            elif step == 'render' and not self.invoke_override and self._speculative_render_valid(job):
+                self.app.queue.report(ident, lease, PHASE[step], 'running', '采纳排版复核期间已完成的投机渲染成品')
+                self.write(job / 'state.json', {**self.read(job / 'state.json', {}), 'phase': 'rendered', 'next': 'Verify rendered frames and loudness'})
+                (job / 'speculative-render.json').unlink(missing_ok=True)
             else:
                 if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
                     pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
@@ -938,7 +1125,7 @@ class Pipeline:
                 avatar_slot = (
                     None
                     if (step != 'avatars' or self._avatars_cached_locally(job))
-                    else getattr(self.app, 'avatar_slot', None)
+                    else (getattr(self.app, 'avatar_pool', None) or getattr(self.app, 'avatar_slot', None))
                 )
                 pre_threads = []
                 pre_done = {}
@@ -983,62 +1170,111 @@ class Pipeline:
                         t_carve.start()
                         pre_threads.append(t_carve)
                 try:
-                    with self._hold_slot(row, lease, avatar_slot, '等待数字人并发槽位（另一条视频正在生成）', phase=PHASE[step]):
-                        self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)
-                        try:
-                            if step == 'voice' and not self.invoke_override:
-                                entry_path = self.engine(job)
-                                if self._engine_supports(entry_path, 'voice-tts') and self._engine_supports(entry_path, 'voice-align'):
-                                    t_code, t_result = self.invoke(row, lease, 'voice-tts')
-                                    if t_code:
-                                        code, result = t_code, t_result
-                                    elif isinstance(t_result, dict) and t_result.get('cached') and isinstance(t_result.get('voice'), dict):
-                                        code, result = 0, t_result['voice']
-                                    else:
-                                        code, result = self.invoke(row, lease, 'voice-align')
-                                else:
-                                    code, result = self.invoke(row, lease, step)
-                            else:
-                                code,result=self.invoke(row,lease,step)
-                        except StepTimeout as exc:
-                            return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                        if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
-                            return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
-                        if not code and step == 'voice':
-                            if tempo := result.get('tempoAdjustment'):
-                                self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
-                                               f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
-                            voice_warnings = (
-                                result.get('reviewWarnings')
-                                or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
-                                or []
-                            )
-                            if isinstance(voice_warnings, list) and voice_warnings:
-                                self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
-                                for note in voice_warnings:
-                                    if str(note).strip():
-                                        self.app.event(row['taskId'], str(note), 'warning')
-                            elif 'voice' in self.read(job / 'review-notices.json', {}):
-                                self.save_notices(job, 'voice', [])
-                            self.calibrate_person_pace(job)
-                        poll_deadline = (
-                            time.monotonic() + min(2400.0, max(60.0, float(current.get('deadline', float('inf')) - time.time())))
-                            if step == 'avatars'
-                            else deadline
-                        )
-                        is_pending = lambda c, res: bool(isinstance(res, dict) and res.get('pending'))
-                        while is_pending(code, result) and time.monotonic()+10<poll_deadline:
-                            # Poll the same registered provider task; no model round trip.
-                            time.sleep(max(0, min(5, current.get('deadline', float('inf')) - time.time())))
-                            current=self.row(ident,lease)
-                            if current['status']=='stopping':self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
+                    excluded_accounts = set()
+                    max_failovers = (
+                        max(1, min(6, len(avatar_slot.snapshot().get('accounts') or [])))
+                        if (step == 'avatars' and avatar_slot is not None and hasattr(avatar_slot, 'snapshot'))
+                        else 1
+                    )
+                    failover_attempt = 0
+                    while True:
+                        failover_attempt += 1
+                        preferred_account = self._bound_avatar_account_id(job) if step == 'avatars' else None
+                        with self._hold_avatar_lease(
+                            row,
+                            lease,
+                            avatar_slot,
+                            '等待数字人并发槽位（另一条视频正在生成）',
+                            preferred_account_id=preferred_account,
+                            excluded_ids=excluded_accounts,
+                            phase=PHASE[step],
+                        ) as av_lease:
+                            step_env = None
+                            if step == 'avatars' and av_lease is not None:
+                                step_env = {'MONTAGE_AVATAR_ACCOUNT_ID': av_lease.account_id}
+                                if hasattr(avatar_slot, 'has_multiple_accounts') and avatar_slot.has_multiple_accounts():
+                                    step_env['MONTAGE_AVATAR_POOL_FAILOVER'] = '1'
+                            self.app.queue.report(ident,lease,PHASE[step],'running','正在执行：'+step)
                             try:
-                                code,result=self.invoke(row,lease,step)
+                                if step == 'voice' and not self.invoke_override:
+                                    entry_path = self.engine(job)
+                                    if self._engine_supports(entry_path, 'voice-tts') and self._engine_supports(entry_path, 'voice-align'):
+                                        t_code, t_result = self.invoke(row, lease, 'voice-tts')
+                                        if t_code:
+                                            code, result = t_code, t_result
+                                        elif isinstance(t_result, dict) and t_result.get('cached') and isinstance(t_result.get('voice'), dict):
+                                            code, result = 0, t_result['voice']
+                                        else:
+                                            code, result = self.invoke(row, lease, 'voice-align')
+                                    else:
+                                        code, result = self.invoke(row, lease, step)
+                                else:
+                                    code,result=self.invoke(row,lease,step, extra_env=step_env)
                             except StepTimeout as exc:
                                 return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
-                        if is_pending(code, result):
-                            self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
-                            return {'state':'pending','step':step,'result':result}
+                            if not code and step == 'voice' and target is not None and not accepted_outside and 'durationAdjustmentRequired' in result:
+                                return {'state':'revise_duration','duration':result['durationAdjustmentRequired'],'target':target}
+                            if not code and step == 'voice':
+                                if tempo := result.get('tempoAdjustment'):
+                                    self.app.event(row['taskId'], f"配音实测 {tempo['beforeSeconds']:.2f} 秒，"
+                                                   f"已按 {tempo['rate']:.3f} 倍微加速至 {tempo['afterSeconds']:.2f} 秒。")
+                                voice_warnings = (
+                                    result.get('reviewWarnings')
+                                    or self.read(job / 'runs/voice/alignment-check.json', {}).get('reviewWarnings')
+                                    or []
+                                )
+                                if isinstance(voice_warnings, list) and voice_warnings:
+                                    self.save_notices(job, 'voice', [str(w) for w in voice_warnings if str(w).strip()])
+                                    for note in voice_warnings:
+                                        if str(note).strip():
+                                            self.app.event(row['taskId'], str(note), 'warning')
+                                elif 'voice' in self.read(job / 'review-notices.json', {}):
+                                    self.save_notices(job, 'voice', [])
+                                self.calibrate_person_pace(job)
+                            poll_deadline = (
+                                time.monotonic() + min(2400.0, max(60.0, float(current.get('deadline', float('inf')) - time.time())))
+                                if step == 'avatars'
+                                else deadline
+                            )
+                            is_pending = lambda c, res: bool(isinstance(res, dict) and res.get('pending'))
+                            while is_pending(code, result) and time.monotonic()+10<poll_deadline:
+                                # Poll the same registered provider task; no model round trip.
+                                time.sleep(max(0, min(5, current.get('deadline', float('inf')) - time.time())))
+                                current=self.row(ident,lease)
+                                if current['status']=='stopping':self.app.queue.report(ident,lease,PHASE[step],'running','已到停止检查点')
+                                try:
+                                    code,result=self.invoke(row,lease,step, extra_env=step_env)
+                                except StepTimeout as exc:
+                                    return {'state':'failed','step':step,'result':{'error':str(exc),'timeout':True,'recoverable':True},'job':str(job)}
+                            if is_pending(code, result):
+                                self.write(journal_path,{**journal,'plan':fingerprint(job/'plan.json'),'waiting':step})
+                                return {'state':'pending','step':step,'result':result}
+                            if step == 'avatars' and av_lease is not None and hasattr(avatar_slot, 'report_rate_limit'):
+                                if code == 0:
+                                    avatar_slot.report_success(av_lease.account_id)
+                                else:
+                                    from avatar_pool import classify_avatar_submit_error
+                                    err_text = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result or '')
+                                    err_kind, err_code, err_acct = classify_avatar_submit_error(err_text)
+                                    bad_id = err_acct or av_lease.account_id
+                                    if err_kind == 'rate_limit':
+                                        avatar_slot.report_rate_limit(bad_id, code=int(err_code or 50430))
+                                    elif err_kind == 'billing':
+                                        avatar_slot.report_billing_error(bad_id, reason=f'账号异常/欠费({err_code})')
+                                    if (
+                                        err_kind in ('rate_limit', 'billing')
+                                        and not self._has_inflight_avatar_task(job)
+                                        and avatar_slot.has_multiple_accounts()
+                                        and failover_attempt < max_failovers
+                                    ):
+                                        excluded_accounts.add(bad_id)
+                                        self.app.event(
+                                            row['taskId'],
+                                            f'数字人账号「{av_lease.label}」触发{ "限流" if err_kind == "rate_limit" else "异常" }，自动切换至池内其他健康账号重试。',
+                                            'warning',
+                                        )
+                                        continue
+                        break
                 finally:
                     for t_pre in pre_threads:
                         t_pre.join(timeout=60)

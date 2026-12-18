@@ -293,9 +293,23 @@ def build(job):
     boundaries=[0]+[round(((chars[a-1]['end']+chars[a]['start'])/2+offset)*fps)/fps for a,b in ranges[1:]]+[total]
     voice_dir=job/'assets/voice';voice_dir.mkdir(exist_ok=True)
     raw=copy_asset(source,voice_dir/'narration.mp3')
-    levels=run(['ffmpeg','-hide_banner','-i',raw,'-af','aformat=channel_layouts=stereo,loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json','-f','null','-']).stderr
-    levels=json.loads(levels[levels.rfind('{'):levels.rfind('}')+1]);gain=cfg['voice']['target_lufs']-float(levels['input_i'])
-    run(['ffmpeg','-y','-v','error','-i',raw,'-af',f'volume={gain:.4f}dB,alimiter=limit=0.7943:attack=3:release=40:level=false','-ar','48000','-ac','2','-c:a','pcm_s16le',voice_dir/'narration-master.wav'])
+    raw_sha = sha(raw)
+    master_wav = voice_dir / 'narration-master.wav'
+    master_meta_path = voice_dir / 'narration-master.meta.json'
+    target_lufs = float(cfg['voice']['target_lufs'])
+    gain = None
+    if master_wav.is_file() and master_meta_path.is_file():
+        try:
+            mm = read(master_meta_path)
+            if mm.get('rawSha256') == raw_sha and float(mm.get('targetLufs')) == target_lufs and isinstance(mm.get('gainDb'), (int, float)):
+                gain = float(mm['gainDb'])
+        except Exception:
+            gain = None
+    if gain is None:
+        levels=run(['ffmpeg','-hide_banner','-i',raw,'-af','aformat=channel_layouts=stereo,loudnorm=I=-17:TP=-1.5:LRA=11:print_format=json','-f','null','-']).stderr
+        levels=json.loads(levels[levels.rfind('{'):levels.rfind('}')+1]);gain=target_lufs-float(levels['input_i'])
+        run(['ffmpeg','-y','-v','error','-i',raw,'-af',f'volume={gain:.4f}dB,alimiter=limit=0.7943:attack=3:release=40:level=false','-ar','48000','-ac','2','-c:a','pcm_s16le',master_wav])
+        write(master_meta_path, {'rawSha256': raw_sha, 'targetLufs': target_lufs, 'gainDb': gain})
     import project_config as pc
     import style_registry as sr
     template_id=cfg.get('template',{}).get('id',sr.DEFAULT_VIDEO_ID)
@@ -499,7 +513,7 @@ def build(job):
                 copy_asset(working_src,dest)
             is_fb = bool(s.get('isFallback'))
             match_kind = s.get('match') or ('context' if is_fb else None)
-            shot={'id':f'shot-{len(shots):02}','asset':str(dest.relative_to(job)),'start':st,'end':end,'duration':end-st,'sourceStart':src_start,'positionY':s.get('positionY',50),'description':s['description'],'sentenceIndex':si}
+            shot={'id':f'shot-{len(shots):02}','asset':str(dest.relative_to(job)),'sourceSha256':row['sha256'],'start':st,'end':end,'duration':end-st,'sourceStart':src_start,'positionY':s.get('positionY',50),'description':s['description'],'sentenceIndex':si}
             if match_kind:
                 shot['match'] = match_kind
             if is_fb:
@@ -567,7 +581,19 @@ def build(job):
                 raise RuntimeError('Music is shorter than narration; choose a longer local track')
             loop=['-stream_loop','-1']
         (job/'assets/music').mkdir(exist_ok=True)
-        run(['ffmpeg','-y','-v','error',*loop,'-i',music_path,'-t',total,'-af',f"volume={cfg['music']['static_gain_db']}dB",'-ar','48000','-ac','2','-c:a','pcm_s16le',job/'assets/music/bed.wav'])
+        bed_wav = job / 'assets/music/bed.wav'
+        bed_meta_path = job / 'assets/music/bed.meta.json'
+        bed_sig = {'musicSha256': sha(music_path), 'total': round(float(total), 4), 'gainDb': float(cfg['music']['static_gain_db'])}
+        bed_cached = False
+        if bed_wav.is_file() and bed_meta_path.is_file():
+            try:
+                if read(bed_meta_path) == bed_sig:
+                    bed_cached = True
+            except Exception:
+                bed_cached = False
+        if not bed_cached:
+            run(['ffmpeg','-y','-v','error',*loop,'-i',music_path,'-t',total,'-af',f"volume={cfg['music']['static_gain_db']}dB",'-ar','48000','-ac','2','-c:a','pcm_s16le',bed_wav])
+            write(bed_meta_path, bed_sig)
         bgm={'enabled':True,'audio':'assets/music/bed.wav','duration':total,'data-fx-chain':{'version':1,'nodes':[{'type':'gain','id':'outro-lift','params':{'gain':0}}]},'data-fx-carve':{'enabled':True,'sources':['female-narration'],'strength':cfg['music']['carve_strength']},'data-automation':{'version':1,'lanes':[{'target':'volume','points':[{'t':0,'v':0},{'t':cfg['music']['fade_in'],'v':1},{'t':max(cfg['music']['fade_in'],total-cfg['music']['fade_out']),'v':1},{'t':total,'v':0}]},{'target':'fx.outro-lift.gain','points':[{'t':0,'v':cfg['music']['speech_gain_db']},{'t':total,'v':cfg['music']['speech_gain_db']}]}]}}
     else:bgm={'enabled':False}
     write(job/'bgm-timeline.json',bgm)

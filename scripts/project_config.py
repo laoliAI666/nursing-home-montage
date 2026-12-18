@@ -115,6 +115,188 @@ def connection_keys(connection):
                 if m:values[m[1].lower()]=m[2].strip().strip('`"\'')
             ak=values.get('accesskeyid','');sk=values.get('secretaccesskey','')
     return api,ak,sk
+
+
+def _clamp_avatar_concurrency(value, default=1):
+    try:
+        return max(1, min(12, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def avatar_account_pool(connection=None):
+    """Return normalized Volcengine avatar credential pool entries for a connection.
+
+    Entry 0 is always the primary connection ('main') for backward compatibility,
+    followed by optional extra accounts stored under connection['avatar_accounts'].
+    """
+    conn = connection if connection is not None else load().get('connections', {}).get('main', {})
+    _, primary_ak, primary_sk = connection_keys(conn)
+    primary_concurrency = _clamp_avatar_concurrency(conn.get('avatar_concurrency'), 1)
+    primary_enabled = bool(conn.get('avatar_enabled', True))
+    accounts = [{
+        'id': 'main',
+        'label': str(conn.get('avatar_label') or '主账号').strip() or '主账号',
+        'ak': primary_ak,
+        'sk': primary_sk,
+        'concurrency': primary_concurrency,
+        'enabled': primary_enabled,
+        'is_primary': True,
+        'configured': bool(primary_ak and primary_sk),
+    }]
+    seen = {'main'}
+    for idx, item in enumerate(conn.get('avatar_accounts') or [], 1):
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get('id') or '').strip()
+        if not aid or aid in seen or not re.fullmatch(r'[A-Za-z0-9_-]{1,48}', aid):
+            continue
+        seen.add(aid)
+        ak = secret(item.get('access_key'))
+        sk = secret(item.get('secret_key'))
+        accounts.append({
+            'id': aid,
+            'label': str(item.get('label') or f'账号 {idx + 1}').strip()[:40] or f'账号 {idx + 1}',
+            'ak': ak,
+            'sk': sk,
+            'concurrency': _clamp_avatar_concurrency(item.get('concurrency'), 1),
+            'enabled': bool(item.get('enabled', True)),
+            'is_primary': False,
+            'configured': bool(ak and sk),
+        })
+    return accounts
+
+
+def resolve_avatar_credentials(connection=None, account_id=None):
+    """Resolve (account_id, ak, sk) for the requested avatar pool account."""
+    accounts = avatar_account_pool(connection)
+    wanted = str(account_id or '').strip()
+    if wanted:
+        for item in accounts:
+            if item['id'] == wanted and item['ak'] and item['sk']:
+                return item['id'], item['ak'], item['sk']
+    for item in accounts:
+        if item['enabled'] and item['ak'] and item['sk']:
+            return item['id'], item['ak'], item['sk']
+    primary = accounts[0]
+    return primary['id'], primary['ak'], primary['sk']
+
+
+def avatar_pool_concurrency(cfg=None):
+    """Return total enabled configured concurrency slots across the avatar pool."""
+    try:
+        data = cfg if cfg is not None else load()
+        conn = (data.get('connections') or {}).get('main') or {}
+        accounts = avatar_account_pool(conn)
+        usable = [a for a in accounts if a.get('enabled') and a.get('configured')]
+        if not usable:
+            usable = [a for a in accounts if a.get('enabled')]
+        return max(1, min(24, sum(max(1, int(a.get('concurrency') or 1)) for a in usable)))
+    except Exception:
+        return 1
+
+
+def all_connection_secrets(cfg=None):
+    """Return all secret values across connections, avatar pools, and OSS storage for redaction."""
+    values = []
+    data = cfg if cfg is not None else load()
+    for conn in (data.get('connections') or {}).values():
+        if not isinstance(conn, dict):
+            continue
+        for v in connection_keys(conn):
+            if v:
+                values.append(v)
+        for acc in avatar_account_pool(conn):
+            if acc.get('ak'):
+                values.append(acc['ak'])
+            if acc.get('sk'):
+                values.append(acc['sk'])
+        storage = conn.get('storage') or {}
+        for ref_key in ('oss_access_key', 'oss_secret_key'):
+            v = secret(storage.get(ref_key))
+            if v:
+                values.append(v)
+    return values
+
+
+def store_avatar_pool(name, *, primary_concurrency=None, primary_enabled=None, primary_label=None, accounts=None):
+    """Save Volcengine avatar pool concurrency and extra AK/SK accounts safely."""
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+        raise ValueError('连接名称使用字母、数字、横线或下划线。')
+    cfg = load()
+    conn = cfg['connections'].get(name, {'provider': 'volcengine'})
+    secrets_path = directory() / 'secrets.json'
+    secrets_map = read(secrets_path) if secrets_path.exists() else {}
+    if primary_concurrency is not None:
+        conn['avatar_concurrency'] = _clamp_avatar_concurrency(primary_concurrency, 1)
+    if primary_enabled is not None:
+        conn['avatar_enabled'] = bool(primary_enabled)
+    if primary_label is not None:
+        conn['avatar_label'] = str(primary_label).strip()[:40] or '主账号'
+    if accounts is not None:
+        if not isinstance(accounts, list):
+            raise ValueError('数字人账号池格式不正确。')
+        existing_by_id = {
+            str(item.get('id')): item
+            for item in (conn.get('avatar_accounts') or [])
+            if isinstance(item, dict) and item.get('id')
+        }
+        next_accounts = []
+        seen = {'main'}
+        for idx, raw in enumerate(accounts):
+            if not isinstance(raw, dict):
+                continue
+            aid = str(raw.get('id') or '').strip()
+            if not aid:
+                aid = f"acct-{uuid.uuid4().hex[:8]}"
+            if aid == 'main':
+                if raw.get('concurrency') is not None:
+                    conn['avatar_concurrency'] = _clamp_avatar_concurrency(raw.get('concurrency'), 1)
+                if raw.get('enabled') is not None:
+                    conn['avatar_enabled'] = bool(raw.get('enabled'))
+                if raw.get('label') is not None:
+                    conn['avatar_label'] = str(raw.get('label')).strip()[:40] or '主账号'
+                continue
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,48}', aid):
+                raise ValueError(f'账号 ID 格式不正确：{aid}')
+            if aid in seen:
+                continue
+            seen.add(aid)
+            prev = existing_by_id.get(aid) or {}
+            ak_val = str(raw.get('ak') or '').strip()
+            sk_val = str(raw.get('sk') or '').strip()
+            if any(c in ak_val for c in '\r\n') or any(c in sk_val for c in '\r\n'):
+                raise ValueError('火山 AccessKey 格式不正确。')
+            ak_slot = f'{name}.avatar.{aid}.ak'
+            sk_slot = f'{name}.avatar.{aid}.sk'
+            ak_ref = prev.get('access_key')
+            sk_ref = prev.get('secret_key')
+            if ak_val:
+                secrets_map[ak_slot] = ak_val
+                ak_ref = {'local': ak_slot}
+            if sk_val:
+                secrets_map[sk_slot] = sk_val
+                sk_ref = {'local': sk_slot}
+            entry = {
+                'id': aid,
+                'label': str(raw.get('label') or prev.get('label') or f'备用账号 {len(next_accounts) + 1}').strip()[:40] or f'备用账号 {len(next_accounts) + 1}',
+                'concurrency': _clamp_avatar_concurrency(raw.get('concurrency'), prev.get('concurrency', 1)),
+                'enabled': bool(raw.get('enabled', prev.get('enabled', True))),
+            }
+            if ak_ref:
+                entry['access_key'] = ak_ref
+            if sk_ref:
+                entry['secret_key'] = sk_ref
+            next_accounts.append(entry)
+        removed_ids = set(existing_by_id) - {a['id'] for a in next_accounts}
+        for rid in removed_ids:
+            secrets_map.pop(f'{name}.avatar.{rid}.ak', None)
+            secrets_map.pop(f'{name}.avatar.{rid}.sk', None)
+        conn['avatar_accounts'] = next_accounts
+    write(secrets_path, secrets_map, private=True)
+    cfg['connections'][name] = conn
+    write(directory() / 'project.json', cfg)
+    return {'saved': True, 'connection': name, 'totalConcurrency': avatar_pool_concurrency(cfg)}
 def host_resources():
     """Return host CPU count and total physical memory in GiB (best effort, cross-platform)."""
     cpus = max(1, int(os.cpu_count() or 2))
@@ -368,9 +550,11 @@ def freeze(job):
         shutil.copytree(source,target);adapters[kind]=str((target/'generate.py').resolve())
     data={'schema_version':1,'version':(SKILL/'VERSION').read_text(encoding='utf-8').strip(),'engine':str(engine),'project':str(root()),'settings':cfg,'adapters':adapters,'manifest':manifest}
     write(bound,data);return data
-def engine_env(job):
+def engine_env(job, *, avatar_account_id=None):
     cfg=resolved(job);name=cfg.get('person',{}).get('connection');conn=load()['connections'].get(name,{})
-    api,ak,sk=connection_keys(conn);env=os.environ.copy()
+    api,primary_ak,primary_sk=connection_keys(conn);env=os.environ.copy()
+    requested_avatar_account=str(avatar_account_id or env.get('MONTAGE_AVATAR_ACCOUNT_ID') or '').strip()
+    resolved_avatar_account,ak,sk=resolve_avatar_credentials(conn, requested_avatar_account or None)
     if cfg.get('voice',{}).get('provider')=='minimax':
         env['MINIMAX_TTS_API_KEY']=secret(load()['connections'].get('minimax',{}).get('speech_key'))
     if cfg.get('voice',{}).get('provider')=='aliyun':
@@ -379,7 +563,21 @@ def engine_env(job):
     oss_ak=secret(storage_cfg.get('oss_access_key')) or os.environ.get('OSS_ACCESS_KEY_ID','')
     oss_sk=secret(storage_cfg.get('oss_secret_key')) or os.environ.get('OSS_ACCESS_KEY_SECRET','')
     # Explicit values prevent inherited keys from accidentally selecting another account.
-    env.update(MONTAGE_PROJECT_ROOT=str(root()),MONTAGE_AVATAR_CONFIG=str(job/'avatar-engine.json'),VOLCANO_TTS_API_KEY=api,VOLC_ACCESSKEY=ak,VOLC_SECRETKEY=sk,OSS_ACCESS_KEY_ID=oss_ak,OSS_ACCESS_KEY_SECRET=oss_sk,MONTAGE_MANAGED_CREDENTIALS='1')
+    # TOS transfer always stays pinned to primary account credentials so secondary avatar
+    # accounts can submit via pre-signed URLs without duplicating TOS buckets.
+    env.update(
+        MONTAGE_PROJECT_ROOT=str(root()),
+        MONTAGE_AVATAR_CONFIG=str(job/'avatar-engine.json'),
+        MONTAGE_AVATAR_ACCOUNT_ID=resolved_avatar_account,
+        VOLCANO_TTS_API_KEY=api,
+        VOLC_ACCESSKEY=ak,
+        VOLC_SECRETKEY=sk,
+        TOS_ACCESS_KEY_ID=primary_ak or ak,
+        TOS_SECRET_ACCESS_KEY=primary_sk or sk,
+        OSS_ACCESS_KEY_ID=oss_ak,
+        OSS_ACCESS_KEY_SECRET=oss_sk,
+        MONTAGE_MANAGED_CREDENTIALS='1',
+    )
     return env
 def render_env(job):
     env=os.environ.copy();mode=resolved(job).get('render',{}).get('browser_sandbox','inherit')

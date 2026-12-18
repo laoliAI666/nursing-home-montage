@@ -15,11 +15,31 @@ _GLYPH_FALLBACKS = {
 }
 
 
+_READONLY_TTFONT_CACHE = {}
+
+
+def _load_readonly_ttfont(font, index):
+    p = Path(font).resolve()
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size, index)
+    except OSError:
+        key = None
+    if key is not None and key in _READONLY_TTFONT_CACHE:
+        return _READONLY_TTFONT_CACHE[key]
+    tf = TTFont(str(p), fontNumber=index) if index is not None else TTFont(str(p))
+    entry = (tf, tf.getGlyphSet(), tf.getBestCmap() or {}, tf['head'].unitsPerEm)
+    if key is not None:
+        if len(_READONLY_TTFONT_CACHE) > 24:
+            _READONLY_TTFONT_CACHE.clear()
+        _READONLY_TTFONT_CACHE[key] = entry
+    return entry
+
+
 class Typography:
     def __init__(self, font, index, spec):
-        self.font=TTFont(font,fontNumber=index) if index is not None else TTFont(font)
-        self.gs=self.font.getGlyphSet();self.cm=self.font.getBestCmap();self.units=self.font['head'].unitsPerEm
-        self.spec=spec
+        self.font, self.gs, self.cm, self.units = _load_readonly_ttfont(font, index)
+        self.spec = spec
 
     def bounds(self,text,focus='',row=0,*,style_row=None):
         spec=self.spec;pen=BoundsPen(self.gs);advance=0

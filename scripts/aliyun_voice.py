@@ -416,7 +416,135 @@ def _chunk_candidate_rank(qc, dialect):
     return (severe, drift, round(len_err, 2), -float(qc.get('charRatio', 0.0)))
 
 
-def _trim_pcm_s16le(raw_bytes, sample_rate=24000, *, threshold=64, pre_ms=85, post_ms=175, is_first=False, is_last=False):
+def _normalize_dashscope_sse_words(sentences_by_idx):
+    """Merge DashScope SSE sentence.words lists into a monotonic list of {word, start, end} in seconds."""
+    if not sentences_by_idx:
+        return None
+    merged = []
+    offset_ms = 0.0
+    last_end_ms = 0.0
+    for idx in sorted(sentences_by_idx.keys()):
+        raw_words = sentences_by_idx[idx] or []
+        if not raw_words:
+            continue
+        first_begin = None
+        for w in raw_words:
+            if isinstance(w, dict) and w.get('begin_time') is not None:
+                try:
+                    first_begin = float(w['begin_time'])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if merged and first_begin is not None and first_begin + 1.0 < last_end_ms:
+            offset_ms = last_end_ms
+        sent_max_end = last_end_ms
+        for w in raw_words:
+            if not isinstance(w, dict):
+                continue
+            tok = str(w.get('text') or w.get('word') or '').strip()
+            if not tok:
+                continue
+            try:
+                bt = float(w.get('begin_time', 0.0)) + offset_ms
+                et = float(w.get('end_time', bt + 40.0)) + offset_ms
+            except (TypeError, ValueError):
+                continue
+            if et <= bt:
+                et = bt + 20.0
+            sent_max_end = max(sent_max_end, et)
+            merged.append({
+                'word': tok,
+                'start': round(bt / 1000.0, 4),
+                'end': round(et / 1000.0, 4),
+            })
+        last_end_ms = max(last_end_ms, sent_max_end)
+    return merged or None
+
+
+def request_sse_tts(workspace, key, payload, timeout=60):
+    """Call DashScope SpeechSynthesizer over SSE with word_timestamp_enabled=True.
+
+    Returns (audio_bytes, request_id, word_timestamps). Raises on transport/HTTP error
+    so the caller can fall back cleanly to non-SSE synthesis.
+    """
+    host = workspace_id(workspace) + '.cn-beijing.maas.aliyuncs.com'
+    if not key:
+        raise ValueError('请先保存阿里百炼 API Key。')
+    sse_payload = {
+        **payload,
+        'parameters': {**(payload.get('parameters') or {}), 'word_timestamp_enabled': True},
+    }
+    url = f'https://{host}/api/v1/services/audio/tts/SpeechSynthesizer'
+    body = json.dumps(sse_payload, ensure_ascii=False).encode('utf-8')
+    opener = urllib.request.build_opener(NoRedirect(), _FastHTTPSHandler())
+    max_attempts = 4
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method='POST',
+            headers={
+                'Authorization': 'Bearer ' + key,
+                'Content-Type': 'application/json',
+                'X-DashScope-SSE': 'enable',
+            },
+        )
+        audio_parts = []
+        sentences_by_idx = {}
+        fallback_url = None
+        request_id = None
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == '[DONE]':
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get('code') and str(obj.get('code')) not in ('200', '0', 'OK'):
+                        if _is_throttling_code(obj.get('code')) and attempt < max_attempts - 1:
+                            raise urllib.error.HTTPError(url, 429, 'Throttled', {}, None)
+                        raise RuntimeError(f"SSE error {obj.get('code')}: {obj.get('message', '')}")
+                    if obj.get('request_id'):
+                        request_id = str(obj['request_id'])
+                    out = obj.get('output') or {}
+                    audio_obj = out.get('audio') or {}
+                    b64 = audio_obj.get('data') or ''
+                    if isinstance(b64, str) and b64:
+                        audio_parts.append(base64.b64decode(b64))
+                    if isinstance(audio_obj.get('url'), str) and audio_obj['url']:
+                        fallback_url = audio_obj['url']
+                    sent = out.get('sentence')
+                    if isinstance(sent, dict) and isinstance(sent.get('words'), list) and sent['words']:
+                        s_idx = int(sent.get('index', 0) or 0)
+                        sentences_by_idx[s_idx] = sent['words']
+            break
+        except urllib.error.HTTPError as err:
+            code = err.code
+            retry_after = err.headers.get('Retry-After') if err.headers else None
+            if hasattr(err, 'close'):
+                err.close()
+            if code == 429 and attempt < max_attempts - 1:
+                time.sleep(_retry_delay(attempt, retry_after))
+                continue
+            raise
+    audio_bytes = b''.join(audio_parts)
+    if not audio_bytes and fallback_url:
+        audio_bytes = download_audio(fallback_url)
+    if not audio_bytes:
+        raise RuntimeError('阿里百炼 SSE 未返回有效音频。')
+    words = _normalize_dashscope_sse_words(sentences_by_idx)
+    return audio_bytes, request_id, words
+
+
+def _trim_pcm_s16le(raw_bytes, sample_rate=24000, *, threshold=64, pre_ms=85, post_ms=175, is_first=False, is_last=False, return_meta=False):
     """Trim only pure digital zero padding while keeping generous pre/post-roll so soft glides (e.g. '入' jap6) are never clipped."""
     import array
     import sys
@@ -426,12 +554,13 @@ def _trim_pcm_s16le(raw_bytes, sample_rate=24000, *, threshold=64, pre_ms=85, po
         samples.byteswap()
     n = len(samples)
     if n == 0:
-        return raw_bytes
+        return (raw_bytes, 0.0, 0.0) if return_meta else raw_bytes
     first = 0
     while first < n and abs(samples[first]) <= threshold:
         first += 1
     if first >= n:
-        return raw_bytes
+        dur = n / float(sample_rate)
+        return (raw_bytes, 0.0, dur) if return_meta else raw_bytes
     last = n - 1
     while last > first and abs(samples[last]) <= threshold:
         last -= 1
@@ -443,18 +572,31 @@ def _trim_pcm_s16le(raw_bytes, sample_rate=24000, *, threshold=64, pre_ms=85, po
     need_tail = max(0, (last + 1 + post_samples) - n)
     if need_tail > 0 and not is_last:
         trimmed.extend([0] * need_tail)
+    trimmed_len = len(trimmed)
     if sys.byteorder != 'little':
         trimmed.byteswap()
-    return trimmed.tobytes()
+    out_bytes = trimmed.tobytes()
+    if return_meta:
+        return out_bytes, start_idx / float(sample_rate), trimmed_len / float(sample_rate)
+    return out_bytes
 
 
-def _concat_mp3_chunks(blobs, sample_rate=24000):
+def _concat_mp3_chunks(blobs, sample_rate=24000, *, chunk_words_list=None):
     if len(blobs) == 1:
+        if chunk_words_list is not None:
+            return blobs[0], (chunk_words_list[0] if chunk_words_list else None)
         return blobs[0]
     with tempfile.TemporaryDirectory(prefix='aliyun-tts-chunks-') as tmp:
         root = Path(tmp)
         pcm_parts = []
         total = len(blobs)
+        can_merge_words = (
+            isinstance(chunk_words_list, list)
+            and len(chunk_words_list) == total
+            and all(isinstance(w, list) and len(w) > 0 for w in chunk_words_list)
+        )
+        merged_words = [] if can_merge_words else None
+        cursor_sec = 0.0
         for idx, blob in enumerate(blobs):
             mp3_path = root / f'chunk-{idx:03d}.mp3'
             pcm_path = root / f'chunk-{idx:03d}.pcm'
@@ -464,12 +606,27 @@ def _concat_mp3_chunks(blobs, sample_rate=24000):
                  '-ar', str(sample_rate), '-ac', '1', '-f', 's16le', str(pcm_path)],
                 check=True,
             )
-            pcm_parts.append(
-                _trim_pcm_s16le(
-                    pcm_path.read_bytes(), sample_rate=sample_rate,
-                    is_first=(idx == 0), is_last=(idx == total - 1),
-                )
+            trimmed_pcm, trim_head_sec, trimmed_dur_sec = _trim_pcm_s16le(
+                pcm_path.read_bytes(), sample_rate=sample_rate,
+                is_first=(idx == 0), is_last=(idx == total - 1),
+                return_meta=True,
             )
+            pcm_parts.append(trimmed_pcm)
+            if merged_words is not None:
+                for w in chunk_words_list[idx]:
+                    ws = max(0.0, float(w.get('start', 0.0)) - trim_head_sec)
+                    we = max(ws + 0.01, float(w.get('end', ws + 0.05)) - trim_head_sec)
+                    if trimmed_dur_sec > 0.02:
+                        ws = min(ws, max(0.0, trimmed_dur_sec - 0.02))
+                        we = min(we, trimmed_dur_sec)
+                        if we <= ws:
+                            we = min(trimmed_dur_sec, ws + 0.01)
+                    merged_words.append({
+                        'word': str(w.get('word') or w.get('text') or ''),
+                        'start': round(cursor_sec + ws, 4),
+                        'end': round(cursor_sec + we, 4),
+                    })
+            cursor_sec += trimmed_dur_sec
         merged_pcm = root / 'merged.pcm'
         merged_mp3 = root / 'merged.mp3'
         merged_pcm.write_bytes(b''.join(pcm_parts))
@@ -478,7 +635,10 @@ def _concat_mp3_chunks(blobs, sample_rate=24000):
              '-i', str(merged_pcm), '-c:a', 'libmp3lame', '-b:a', '160k', str(merged_mp3)],
             check=True,
         )
-        return merged_mp3.read_bytes()
+        out_mp3 = merged_mp3.read_bytes()
+        if chunk_words_list is not None:
+            return out_mp3, merged_words
+        return out_mp3
 
 
 def _chunk_cache_key(model, voice, dialect, rate, chunk_text):
@@ -507,12 +667,12 @@ def _load_cached_chunk(cache_dir, key):
         blob = mp3_path.read_bytes()
         if not blob or hashlib.sha256(blob).hexdigest() != meta.get('sha256'):
             return None
-        return blob, meta.get('requestId'), meta.get('guard')
+        return blob, meta.get('requestId'), meta.get('guard'), meta.get('wordTimestamps')
     except (OSError, ValueError):
         return None
 
 
-def _save_cached_chunk(cache_dir, key, blob, request_id, guard_entry=None):
+def _save_cached_chunk(cache_dir, key, blob, request_id, guard_entry=None, word_timestamps=None):
     if not cache_dir:
         return
     import hashlib
@@ -531,6 +691,7 @@ def _save_cached_chunk(cache_dir, key, blob, request_id, guard_entry=None):
         'bytes': len(blob),
         'requestId': request_id,
         'guard': guard_entry,
+        'wordTimestamps': word_timestamps,
         'cachedAt': time.time(),
     }
     tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -566,6 +727,13 @@ class _TokenBucket:
 
 _ALIYUN_TTS_BUCKET = None
 _ALIYUN_TTS_BUCKET_LOCK = _threading.Lock()
+_LAST_WORD_TIMESTAMPS = _threading.local()
+
+
+def pop_last_word_timestamps():
+    val = getattr(_LAST_WORD_TIMESTAMPS, 'value', None)
+    _LAST_WORD_TIMESTAMPS.value = None
+    return val
 
 
 def _tts_bucket():
@@ -582,7 +750,7 @@ def _tts_bucket():
         return _ALIYUN_TTS_BUCKET
 
 
-def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None, cache_dir=None):
+def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None, cache_dir=None, return_timestamps=False):
     import os
     import sys
     from concurrent.futures import ThreadPoolExecutor
@@ -599,6 +767,11 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
         split_tts_chunks(normalized, max_chars=48, dialect=dialect)
         if target_model == 'qwen-audio-3.1-tts-plus'
         else [normalized]
+    )
+    _LAST_WORD_TIMESTAMPS.value = None
+    want_native_ts = (
+        os.environ.get('MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS') != '1'
+        and (bool(return_timestamps) or getattr(request, '__module__', '') == __name__)
     )
     if verify_chunks is None:
         verify_chunks = (
@@ -626,12 +799,13 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
         ckey = _chunk_cache_key(target_model, voice, dialect, rate_val, chunk_text)
         cached = _load_cached_chunk(cache_dir, ckey)
         if cached is not None:
-            best_blob, best_rid, cached_guard = cached
-            cache_hits += 1
-            guard_out = ({**cached_guard, 'index': idx, 'fromCache': True} if isinstance(cached_guard, dict) else None)
-            results_by_idx[idx] = (best_blob, best_rid, guard_out)
-            print(f'[voice-chunk] {idx + 1}/{len(chunks)} cache-hit ({ckey})', file=sys.stderr, flush=True)
-            continue
+            best_blob, best_rid, cached_guard, cached_words = cached
+            if not (want_native_ts and not cached_words):
+                cache_hits += 1
+                guard_out = ({**cached_guard, 'index': idx, 'fromCache': True} if isinstance(cached_guard, dict) else None)
+                results_by_idx[idx] = (best_blob, best_rid, guard_out, cached_words)
+                print(f'[voice-chunk] {idx + 1}/{len(chunks)} cache-hit ({ckey})', file=sys.stderr, flush=True)
+                continue
         pending_jobs.append((idx, chunk_text, payload, ckey))
 
     qc_model = None
@@ -648,28 +822,39 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
         best_blob = None
         best_rid = None
         best_qc = None
+        best_words = None
         attempts_log = []
         for attempt in range(max_chunk_retries + 1):
             if len(pending_jobs) > 1:
                 bucket.acquire()
-            result = request('SpeechSynthesizer', workspace, key, payload)
-            url = result['output'].get('audio', {}).get('url')
-            if not isinstance(url, str) or not url:
-                raise RuntimeError('阿里百炼未返回合成音频。')
-            blob = download_audio(url)
-            rid = str(result['request_id']) if result.get('request_id') else None
+            words = None
+            blob = None
+            rid = None
+            if want_native_ts:
+                try:
+                    blob, rid, words = request_sse_tts(workspace, key, payload)
+                except Exception:
+                    blob = None
+                    words = None
+            if blob is None:
+                result = request('SpeechSynthesizer', workspace, key, payload)
+                url = result['output'].get('audio', {}).get('url')
+                if not isinstance(url, str) or not url:
+                    raise RuntimeError('阿里百炼未返回合成音频。')
+                blob = download_audio(url)
+                rid = str(result['request_id']) if result.get('request_id') else None
             if qc_model is None:
-                best_blob, best_rid = blob, rid
+                best_blob, best_rid, best_words = blob, rid, words
                 break
             try:
                 with qc_lock:
                     qc = _inspect_chunk_audio(qc_model, blob, chunk_text, dialect)
             except Exception:
-                best_blob, best_rid = blob, rid
+                best_blob, best_rid, best_words = blob, rid, words
                 break
             attempts_log.append({'attempt': attempt + 1, **qc})
             if best_qc is None or _chunk_candidate_rank(qc, dialect) < _chunk_candidate_rank(best_qc, dialect):
-                best_blob, best_rid, best_qc = blob, rid, qc
+                best_blob, best_rid, best_qc, best_words = blob, rid, qc, words
             if qc['ok']:
                 break
         guard_entry = None
@@ -681,26 +866,28 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
                 'selected': best_qc,
                 'history': attempts_log,
             }
-        _save_cached_chunk(cache_dir, ckey, best_blob, best_rid, guard_entry)
+        _save_cached_chunk(cache_dir, ckey, best_blob, best_rid, guard_entry, word_timestamps=best_words)
         print(f'[voice-chunk] {idx + 1}/{len(chunks)} synthesized ({ckey})', file=sys.stderr, flush=True)
-        return idx, best_blob, best_rid, guard_entry
+        return idx, best_blob, best_rid, guard_entry, best_words
 
     if len(pending_jobs) > 1:
         max_workers = min(3, len(pending_jobs))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for idx, best_blob, best_rid, guard_entry in pool.map(_run_chunk, pending_jobs):
-                results_by_idx[idx] = (best_blob, best_rid, guard_entry)
+            for idx, best_blob, best_rid, guard_entry, best_words in pool.map(_run_chunk, pending_jobs):
+                results_by_idx[idx] = (best_blob, best_rid, guard_entry, best_words)
     else:
         for item in pending_jobs:
-            idx, best_blob, best_rid, guard_entry = _run_chunk(item)
-            results_by_idx[idx] = (best_blob, best_rid, guard_entry)
+            idx, best_blob, best_rid, guard_entry, best_words = _run_chunk(item)
+            results_by_idx[idx] = (best_blob, best_rid, guard_entry, best_words)
 
     blobs = []
     req_ids = []
     chunk_guard_log = []
+    chunk_words_list = []
     for idx in range(len(chunks)):
-        best_blob, best_rid, guard_entry = results_by_idx[idx]
+        best_blob, best_rid, guard_entry, best_words = results_by_idx[idx]
         blobs.append(best_blob)
+        chunk_words_list.append(best_words)
         if best_rid:
             req_ids.append(best_rid)
         if guard_entry is not None:
@@ -711,6 +898,9 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
             first_payload = {**first_payload, 'chunkGuard': chunk_guard_log}
         if cache_hits:
             first_payload = {**first_payload, 'chunkCacheHits': cache_hits}
+        _LAST_WORD_TIMESTAMPS.value = chunk_words_list[0]
+        if return_timestamps:
+            return blobs[0], first_payload, (req_ids[0] if req_ids else None), chunk_words_list[0]
         return blobs[0], first_payload, (req_ids[0] if req_ids else None)
     audit_payload = {
         'model': target_model,
@@ -720,4 +910,10 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
     }
     if chunk_guard_log:
         audit_payload['chunkGuard'] = chunk_guard_log
-    return _concat_mp3_chunks(blobs, sample_rate=24000), audit_payload, ','.join(req_ids) or None
+    if return_timestamps or any(isinstance(w, list) and w for w in chunk_words_list):
+        merged_mp3, merged_words = _concat_mp3_chunks(blobs, sample_rate=24000, chunk_words_list=chunk_words_list)
+        _LAST_WORD_TIMESTAMPS.value = merged_words
+        if return_timestamps:
+            return merged_mp3, audit_payload, (','.join(req_ids) or None), merged_words
+        return merged_mp3, audit_payload, (','.join(req_ids) or None)
+    return _concat_mp3_chunks(blobs, sample_rate=24000), audit_payload, (','.join(req_ids) or None)

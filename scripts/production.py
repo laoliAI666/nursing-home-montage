@@ -102,12 +102,21 @@ def avatars(job,wait_seconds=180):
     state(job,phase='avatars_pending' if pending else 'avatars_ready',pending=pending,next='avatars' if pending else 'Inspect provider frames, then cutouts')
     return {'completed':completed,'pending':pending,**({'cacheWarnings':cache_warnings} if cache_warnings else {})}
 
+def _active_matte_cache_tag():
+    try:
+        import outline_presenter as _op
+        return _op.active_matte_tag()
+    except Exception:
+        return os.environ.get('MONTAGE_MATTE_BACKEND', '').strip().lower() or 'u2net_human_seg'
+
+
 def cutouts(job):
     results=[]
+    matte_tag = _active_matte_cache_tag()
     for a in read(job/'avatars.json'):
         target=job/a['video'];folder=target.parent;record=read(folder/'generation-source.json')
         if sha(record['video'])!=record['videoSha256']:raise RuntimeError('Generated video changed after verification')
-        key=digest({'video':record['videoSha256'],'outlineScript':sha(SKILL/'scripts/outline_presenter.py'),'matte':'u2net_human_seg','size':[320,440]})
+        key=digest({'video':record['videoSha256'],'outlineScript':sha(SKILL/'scripts/outline_presenter.py'),'matte':matte_tag,'size':[320,440]})
         cache=project_root()/'作品/.montage-cache/cutout'/f'{key}.json'
         previous=read(folder/'cutout-source.json') if (folder/'cutout-source.json').exists() else {}
         if target.exists() and previous.get('cacheKey')==key and previous.get('sha256')==sha(target):
@@ -126,7 +135,8 @@ def cutouts(job):
         if os.environ.get('MONTAGE_DISABLE_DIRECT_CUTOUT') != '1':
             try:
                 import outline_presenter as _op
-                if _op.find_u2net_human_seg_model() is not None:
+                b_name, b_path = _op.find_matting_model(allow_download=True)
+                if b_name is not None and (b_name == 'bgdiff' or b_path is not None):
                     _op.process_presenter_direct(
                         job,
                         record['video'],

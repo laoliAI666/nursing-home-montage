@@ -250,7 +250,7 @@ class OpeningPrebakeManager:
             uv_cache_dir=self.app.data / "uv-cache",
         )
 
-    def _run_step(self, work_dir: Path, step: str, slot, *, timeout: int = 900) -> dict:
+    def _run_step(self, work_dir: Path, step: str, slot, *, timeout: int = 900, extra_env: dict | None = None) -> dict:
         cmd = self._worker_cmd(work_dir, step)
         env = {
             **os.environ,
@@ -258,6 +258,10 @@ class OpeningPrebakeManager:
             "MONTAGE_WORKBENCH_MODE": getattr(self.app, "deploy_mode", "local"),
             "UV_CACHE_DIR": str(self.app.data / "uv-cache"),
         }
+        if isinstance(extra_env, dict):
+            for ek, ev in extra_env.items():
+                if ev is not None:
+                    env[str(ek)] = str(ev)
         log_dir = work_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         out_path = log_dir / f"{step}.out"
@@ -291,6 +295,50 @@ class OpeningPrebakeManager:
             except ValueError:
                 continue
         return {}
+
+    def _run_avatar_step_with_pool(self, work_dir: Path, *, timeout: int = 960) -> dict:
+        pool = getattr(self.app, "avatar_pool", None) or getattr(self.app, "avatar_slot", None)
+        if pool is None or not hasattr(pool, "acquire_lease"):
+            return self._run_step(work_dir, "avatar", pool, timeout=timeout)
+        from avatar_pool import classify_avatar_submit_error
+        excluded: set[str] = set()
+        max_attempts = max(1, min(6, len(pool.snapshot().get("accounts") or [])))
+        for attempt in range(max_attempts):
+            preferred = None
+            has_task = False
+            run_file = work_dir / "avatar-run" / "run.json"
+            if run_file.is_file():
+                try:
+                    rd = json.loads(run_file.read_text(encoding="utf-8"))
+                    if isinstance(rd, dict) and rd.get("task_id") and rd.get("phase") not in ("failed", "submit_rejected"):
+                        has_task = True
+                        preferred = str(rd.get("avatar_account_id") or "").strip() or None
+                except (OSError, ValueError):
+                    pass
+            lease = pool.acquire_lease(preferred_account_id=preferred, excluded_ids=excluded, blocking=True)
+            extra_env = {"MONTAGE_AVATAR_ACCOUNT_ID": lease.account_id} if lease else {}
+            if pool.has_multiple_accounts():
+                extra_env["MONTAGE_AVATAR_POOL_FAILOVER"] = "1"
+            try:
+                res = self._run_step(work_dir, "avatar", None, timeout=timeout, extra_env=extra_env)
+                if lease:
+                    pool.report_success(lease.account_id)
+                return res
+            except Exception as exc:
+                err_kind, err_code, err_acct = classify_avatar_submit_error(str(exc))
+                bad_id = err_acct or (lease.account_id if lease else "main")
+                if err_kind == "rate_limit":
+                    pool.report_rate_limit(bad_id, code=int(err_code or 50430))
+                elif err_kind == "billing":
+                    pool.report_billing_error(bad_id, reason=f"账号异常/欠费({err_code})")
+                if err_kind in ("rate_limit", "billing") and not has_task and pool.has_multiple_accounts() and attempt + 1 < max_attempts:
+                    excluded.add(bad_id)
+                    continue
+                raise
+            finally:
+                if lease is not None:
+                    pool.release_lease(lease)
+        return self._run_step(work_dir, "avatar", None, timeout=timeout)
 
     def _process_one(self, person_id: str, fingerprint: str) -> None:
         montage_dir = self._montage_dir()
@@ -363,7 +411,7 @@ class OpeningPrebakeManager:
         try:
             self._run_step(work_dir, "tts-align", getattr(self.app, "heavy_slot", None), timeout=360)
             self._update_person_asset_state(person_id, fingerprint, {"status": "rendering", "stage": "avatar", "error": ""})
-            self._run_step(work_dir, "avatar", getattr(self.app, "avatar_slot", None), timeout=960)
+            self._run_avatar_step_with_pool(work_dir, timeout=960)
             self._update_person_asset_state(person_id, fingerprint, {"status": "rendering", "stage": "cutout-pack", "error": ""})
             packed = self._run_step(work_dir, "cutout-pack", getattr(self.app, "heavy_slot", None), timeout=480)
             self._update_person_asset_state(

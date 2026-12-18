@@ -68,6 +68,9 @@
     "template": "teal-adaptive",
     "header_text": "养老院探访"
   },
+  "review": {
+    "vlmMode": "smart"
+  },
   "delivery": {
     "enabled": true
   }

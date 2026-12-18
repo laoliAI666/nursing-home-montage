@@ -106,13 +106,97 @@ def clone(file_id, voice_id, key):
     return result
 
 
-def synthesize(text, voice_id, model, speech_rate, key, rules=None, dialect=None):
+import threading as _threading
+_LAST_WORD_TIMESTAMPS = _threading.local()
+
+
+def pop_last_word_timestamps():
+    val = getattr(_LAST_WORD_TIMESTAMPS, 'value', None)
+    _LAST_WORD_TIMESTAMPS.value = None
+    return val
+
+
+def _parse_minimax_subtitles(raw_items):
+    """Normalize MiniMax word/sentence subtitle items into [{word, start, end}] (seconds)."""
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+    words = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        sub_words = item.get('words')
+        if isinstance(sub_words, list) and sub_words:
+            for w in sub_words:
+                if not isinstance(w, dict):
+                    continue
+                tok = str(w.get('text') or w.get('word') or '').strip()
+                if not tok:
+                    continue
+                st = float(w.get('time_begin', w.get('start_time', w.get('start', 0.0))))
+                ed = float(w.get('time_end', w.get('end_time', w.get('end', st))))
+                if 'time_begin' in w or 'start_time' in w or st > 20.0 or ed > 20.0:
+                    st /= 1000.0
+                    ed /= 1000.0
+                words.append({'word': tok, 'start': round(st, 4), 'end': round(max(st + 0.01, ed), 4)})
+            continue
+        tok = str(item.get('text') or item.get('word') or '').strip()
+        if not tok:
+            continue
+        st = float(item.get('time_begin', item.get('start_time', item.get('start', 0.0))))
+        ed = float(item.get('time_end', item.get('end_time', item.get('end', st))))
+        if 'time_begin' in item or 'start_time' in item or st > 20.0 or ed > 20.0:
+            st /= 1000.0
+            ed /= 1000.0
+        # Split multi-character sentence intervals uniformly only if short; long coarse blocks defer to ASR.
+        if len(tok) <= 12:
+            dur = max(0.02, ed - st)
+            chars = list(tok)
+            for ci, ch in enumerate(chars):
+                words.append({
+                    'word': ch,
+                    'start': round(st + dur * ci / len(chars), 4),
+                    'end': round(st + dur * (ci + 1) / len(chars), 4),
+                })
+        else:
+            return None
+    return words or None
+
+
+def _fetch_minimax_subtitle_file(url):
+    if not isinstance(url, str) or not url.startswith('https://'):
+        return None
+    try:
+        opener = urllib.request.build_opener(NoRedirect())
+        req = urllib.request.Request(url, method='GET')
+        with opener.open(req, timeout=15) as resp:
+            raw = resp.read(4_000_000)
+        parsed = json.loads(raw.decode('utf-8'))
+        if isinstance(parsed, list):
+            return _parse_minimax_subtitles(parsed)
+        if isinstance(parsed, dict):
+            for k in ('subtitles', 'words', 'sentences'):
+                if isinstance(parsed.get(k), list):
+                    return _parse_minimax_subtitles(parsed[k])
+    except Exception:
+        return None
+    return None
+
+
+def synthesize(text, voice_id, model, speech_rate, key, rules=None, dialect=None, *, enable_timestamps=False, return_timestamps=False):
     if model not in MODELS:
         raise ValueError('请选择受支持的 MiniMax 语音模型。')
     speed = max(0.5, min(2.0, 1 + speech_rate / 100))
     payload = {'model': model, 'text': text, 'stream': False, 'output_format': 'hex',
                'voice_setting': {'voice_id': voice_id, 'speed': speed, 'vol': 1, 'pitch': 0},
                'audio_setting': {'format': 'mp3', 'sample_rate': 32000, 'bitrate': 128000, 'channel': 1}}
+    import os
+    _LAST_WORD_TIMESTAMPS.value = None
+    want_ts = (
+        os.environ.get('MONTAGE_DISABLE_NATIVE_TTS_TIMESTAMPS') != '1'
+        and (bool(enable_timestamps or return_timestamps) or getattr(request, '__module__', '') == __name__)
+    )
+    if want_ts:
+        payload['subtitle_enable'] = True
     if dialect:
         from voice_dialects import minimax_language_boost
         boost = minimax_language_boost(dialect, model)
@@ -120,11 +204,26 @@ def synthesize(text, voice_id, model, speech_rate, key, rules=None, dialect=None
             payload['language_boost'] = boost
     if rules and rules.get('tone'):
         payload['pronunciation_dict'] = {'tone': rules['tone']}
-    response = request('t2a_v2', key, payload)
+    try:
+        response = request('t2a_v2', key, payload)
+    except Exception:
+        if payload.pop('subtitle_enable', None):
+            response = request('t2a_v2', key, payload)
+        else:
+            raise
     try:
         data = bytes.fromhex(response['data']['audio'])
     except (KeyError, TypeError, ValueError):
         raise RuntimeError('MiniMax 未返回有效的 MP3 音频。') from None
     if not data:
         raise RuntimeError('MiniMax 返回了空音频。')
+    word_timestamps = None
+    resp_data = response.get('data') or {}
+    if isinstance(resp_data.get('subtitles'), list):
+        word_timestamps = _parse_minimax_subtitles(resp_data['subtitles'])
+    elif resp_data.get('subtitle_file'):
+        word_timestamps = _fetch_minimax_subtitle_file(resp_data['subtitle_file'])
+    _LAST_WORD_TIMESTAMPS.value = word_timestamps
+    if return_timestamps:
+        return data, payload, response.get('trace_id'), word_timestamps
     return data, payload, response.get('trace_id')

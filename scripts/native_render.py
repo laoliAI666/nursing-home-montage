@@ -208,14 +208,39 @@ def should_use_native_render(job: Path, cfg: dict[str, Any] | None = None) -> bo
     return True
 
 
+def _extract_index_font_styles(index_path: Path) -> str:
+    """Extract only inline <style> blocks from index.html so shot-only changes do not invalidate overlays."""
+    if not index_path.is_file():
+        return ''
+    raw = index_path.read_text(encoding='utf-8', errors='ignore')
+    return '\n'.join(re.findall(r'<style[^>]*>[\s\S]*?</style>', raw, flags=re.I))
+
+
 def _overlay_fingerprint(job: Path) -> str:
     parts = {}
-    for rel in ('index.html', 'compositions/orange-ui.html', 'compositions/orange-captions.html'):
+    idx = job / 'index.html'
+    if idx.is_file():
+        parts['fontStyles'] = digest(_extract_index_font_styles(idx))
+    for rel in ('compositions/orange-ui.html', 'compositions/orange-captions.html'):
         p = job / rel
         if p.is_file():
             parts[rel] = sha(p)
     parts['script'] = sha(SKILL / 'scripts' / 'overlay_daemon.mjs')
     return digest(parts)
+
+
+def warmup_overlay_daemon(cfg: dict[str, Any] | None = None, job: Path | None = None) -> dict[str, Any]:
+    """Pre-launch the persistent Chromium overlay daemon so first rasterize/cover has zero cold start."""
+    try:
+        from cover import browser_package
+        import project_config as pc
+        eff_cfg = cfg or pc.merge(read(SKILL / 'preset.json'), pc.load().get('settings', {}))
+        pkg = browser_package(eff_cfg, job)
+        env = pc.render_env(job) if job is not None else os.environ.copy()
+        client = _get_daemon(pkg, env)
+        return {'warmed': client is not None}
+    except Exception as exc:
+        return {'warmed': False, 'error': str(exc)[:180]}
 
 
 def ensure_overlays(job: Path, cfg: dict[str, Any] | None = None) -> tuple[Path, dict[str, Any]]:
@@ -338,13 +363,15 @@ def ensure_mezzanine(asset_path: Path, *, project_dir: Path | None = None, asset
     # Ultra-tall clips depend on per-shot positionY; skip shared mezzanine.
     if (dh / float(dw)) > (1920.0 / 1080.0 + 0.02):
         return None
-    # Only transcode if the clip actually benefits (HEVC/VP9/AV1, rotated, >1080p, or non-30fps).
+    # Pre-transcode all non-native 1080x1920@30fps H.264 clips by default so render avoids live scaling.
+    heavy_only = os.environ.get('MONTAGE_MEZZANINE_HEAVY_ONLY') == '1'
     needs_mezz = (
         info['codec'] not in ('h264',)
         or info['rotation'] != 0
         or dw > 1920
         or dh > 1920
         or abs(info['fps'] - 30.0) > 0.5
+        or (not heavy_only and (dw != 1080 or dh != 1920))
         or os.environ.get('MONTAGE_MEZZANINE_ALL') == '1'
     )
     if not needs_mezz:
@@ -383,6 +410,45 @@ def ensure_mezzanine(asset_path: Path, *, project_dir: Path | None = None, asset
     else:
         tmp_path.unlink(missing_ok=True)
     return None
+
+
+def _shot_source_sha_map(job: Path, shots: list[dict[str, Any]]) -> dict[str, str]:
+    """Map resolved footage path -> original source SHA-256 (avoids rotated -norm.mp4 mezzanine miss)."""
+    mapping: dict[str, str] = {}
+    for sh in shots:
+        rel = sh.get('asset')
+        s_sha = str(sh.get('sourceSha256') or '').strip()
+        if rel and s_sha:
+            mapping[str((job / rel).resolve())] = s_sha
+    sources_path = job / 'asset-sources.json'
+    if sources_path.is_file():
+        try:
+            for item in read(sources_path):
+                rel = item.get('file')
+                s_sha = str(item.get('sha256') or '').strip()
+                if rel and s_sha:
+                    mapping.setdefault(str((job / rel).resolve()), s_sha)
+        except Exception:
+            pass
+    return mapping
+
+
+def _build_mezzanine_map(job: Path, shots: list[dict[str, Any]], *, proj_root: Path | None = None) -> dict[str, Path | None]:
+    root = proj_root or project_root()
+    sha_map = _shot_source_sha_map(job, shots)
+    unique_vids = sorted({
+        str((job / sh['asset']).resolve())
+        for sh in shots
+        if (job / sh['asset']).suffix.lower() in VIDEO_EXTS
+    })
+    if not unique_vids:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(4, len(unique_vids))) as pool:
+        res_list = list(pool.map(
+            lambda p: ensure_mezzanine(Path(p), project_dir=root, asset_sha=sha_map.get(p)),
+            unique_vids,
+        ))
+    return dict(zip(unique_vids, res_list))
 
 
 def _write_transparent_png(path: Path, width: int, height: int) -> None:
@@ -594,6 +660,7 @@ def native_snapshot(job: Path, times: str | None = None) -> dict[str, Any]:
         return im
 
     cover_rgb = Image.open(job / 'cover.png').convert('RGB') if cover_enabled else None
+    mezz_map = _build_mezzanine_map(job, shots)
 
     def _render_one(idx_t: tuple[int, float]) -> str:
         idx, t = idx_t
@@ -609,11 +676,15 @@ def native_snapshot(job: Path, times: str | None = None) -> dict[str, Any]:
             if float(sh['start']) - 1e-6 <= t < float(sh['start']) + float(sh['duration']) - 1e-6:
                 shot = sh
                 break
-        asset_path = job / shot['asset']
+        asset_path = (job / shot['asset']).resolve()
         pos_y = float(shot.get('positionY', 50))
         if asset_path.suffix.lower() in VIDEO_EXTS:
             local_t = max(0.0, t - float(shot['start'])) + float(shot.get('sourceStart', 0))
-            base = _fit_cover_pil(_extract_video_frame_rgb(asset_path, local_t), pos_y)
+            mezz = mezz_map.get(str(asset_path))
+            if mezz is not None:
+                base = _extract_video_frame_rgb(mezz, local_t)
+            else:
+                base = _fit_cover_pil(_extract_video_frame_rgb(asset_path, local_t), pos_y)
         else:
             base = _get_still(shot['asset'], pos_y).copy()
 
@@ -764,14 +835,9 @@ def native_render(job: Path) -> dict[str, Any]:
         last_sh, last_n = shot_spans[-1]
         shot_spans[-1] = (last_sh, max(1, last_n + (total_frames - acc_frames)))
 
-    # Optionally build/reuse Mezzanine for heavy video clips (shared across videos in batch).
+    # Optionally build/reuse Mezzanine for video clips (pass original sourceSha256 so rotated clips hit cache).
     proj_root = project_root()
-    mezz_map: dict[str, Path | None] = {}
-    unique_vids = sorted({str((job / sh['asset']).resolve()) for sh, _ in shot_spans if (job / sh['asset']).suffix.lower() in VIDEO_EXTS})
-    if unique_vids:
-        with ThreadPoolExecutor(max_workers=min(4, len(unique_vids))) as pool:
-            res_list = list(pool.map(lambda p: ensure_mezzanine(Path(p), project_dir=proj_root), unique_vids))
-        mezz_map = dict(zip(unique_vids, res_list))
+    mezz_map = _build_mezzanine_map(job, [sh for sh, _ in shot_spans], proj_root=proj_root)
 
     # Build FFmpeg inputs & filter_complex.
     inputs: list[str] = []

@@ -16,10 +16,50 @@ class MaterialPreparation:
     """Prepares and caches per-institution asset metadata and vision summaries."""
 
     def __init__(self, app, read, write):
+        from concurrent.futures import ThreadPoolExecutor
         self.app, self.read, self.write = app, read, write
         self.lock = threading.RLock()
         self.threads = {}
         self.active_runs = {}
+        self._mezz_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mezz-prep")
+        self._mezz_inflight = set()
+        self._mezz_lock = threading.Lock()
+
+    def _enqueue_mezzanine(self, stored: Path, asset_sha: str | None) -> None:
+        if not stored or not Path(stored).is_file():
+            return
+        key = str(asset_sha or Path(stored).resolve())
+        with self._mezz_lock:
+            if key in self._mezz_inflight:
+                return
+            self._mezz_inflight.add(key)
+
+        def _build():
+            try:
+                from native_render import ensure_mezzanine
+                ensure_mezzanine(Path(stored), project_dir=self.app.project, asset_sha=asset_sha)
+            except Exception:
+                pass
+            finally:
+                with self._mezz_lock:
+                    self._mezz_inflight.discard(key)
+
+        try:
+            self._mezz_pool.submit(_build)
+        except RuntimeError:
+            with self._mezz_lock:
+                self._mezz_inflight.discard(key)
+
+    def _delete_orphan_mezzanine(self, deleted_sha: str) -> None:
+        if not deleted_sha:
+            return
+        try:
+            from workflow import digest
+            key = digest({'sha256': deleted_sha, 'w': 1080, 'h': 1920, 'fps': 30, 'v': 1})
+            mezz_path = self.app.project / '.montage' / 'workbench' / 'mezzanine' / f'{key[:24]}.mp4'
+            mezz_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _path(self, ident):
         return self.app.library.path(ident).parent / "material-analysis.json"
@@ -85,6 +125,7 @@ class MaterialPreparation:
             if deleted_sha in data["items"]:
                 data["items"].pop(deleted_sha, None)
                 changed = True
+            self._delete_orphan_mezzanine(deleted_sha)
         enabled = [a for a in remaining_assets if a.get("current") and a.get("enabled")]
         if not self._is_thread_alive(ident):
             if not enabled:
@@ -355,6 +396,14 @@ class MaterialPreparation:
             if mode == "incremental":
                 pending = [a for a in targets if not self._asset_ready(a, items.get(a["sha256"]))]
                 if not pending:
+                    # Backfill missing Mezzanine masters asynchronously for ready institutions.
+                    for a in targets:
+                        if a.get("kind") == "video":
+                            try:
+                                stored = self.app.library.asset_path(ident, a)
+                                self._enqueue_mezzanine(stored, a.get("sha256"))
+                            except Exception:
+                                pass
                     data.update(status="ready", error=None, needsModel=False, currentName="", currentStage="done",
                                 targetAssetId=None, total=len(targets), processed=len(targets),
                                 completedAt=data.get("completedAt") or time.time())
@@ -562,11 +611,7 @@ class MaterialPreparation:
                     stored, details = self._extract_local_asset(ident, asset)
                     probed[asset["id"]] = (stored, details)
                     if asset["kind"] == "video":
-                        try:
-                            from native_render import ensure_mezzanine
-                            ensure_mezzanine(stored, project_dir=self.app.project, asset_sha=asset.get("sha256"))
-                        except Exception:
-                            pass
+                        self._enqueue_mezzanine(stored, asset.get("sha256"))
 
                 state_lock = threading.Lock()
 

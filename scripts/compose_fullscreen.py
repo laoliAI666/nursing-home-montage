@@ -36,15 +36,66 @@ def character_times(job):
     write(path,{'sourceAudioSha256':data['sha256'],'characters':chars});return chars
 
 
+_FONT_SUBSET_MEM_CACHE = {}
+
+
+def _font_subset_cache_dir():
+    try:
+        d = pc.directory() / 'cache/font-subsets'
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    except Exception:
+        return None
+
+
 def font_subset(job,name,path,index,text,weight=None):
-    font=TTFont(path,fontNumber=index) if index is not None else TTFont(path)
-    font.recalcTimestamp=False
-    cmap=font.getBestCmap() or {}
-    present=''.join(c for c in text if c.isspace() or ord(c) in cmap) or ' '
-    options=subset.Options();options.flavor='woff2';options.recalc_timestamp=False;ss=subset.Subsetter(options=options);ss.populate(text=present);ss.subset(font);font.flavor='woff2'
-    out=job/f'assets/fonts/{name}.woff2';out.parent.mkdir(parents=True,exist_ok=True);font.save(out)
-    fw=weight if weight is not None else (700 if name=='OrangeRounded' else 900)
-    encoded=base64.b64encode(out.read_bytes()).decode("ascii")
+    import hashlib
+    from caption_layout import _load_readonly_ttfont
+    _, _, cmap, _ = _load_readonly_ttfont(path, index)
+    present = ''.join(sorted({c for c in str(text or '') if c.isspace() or ord(c) in cmap})) or ' '
+    cache_key = hashlib.sha256(
+        json.dumps({'fontSha': sha(path), 'index': index, 'chars': present, 'v': 1}, sort_keys=True, ensure_ascii=False).encode('utf-8')
+    ).hexdigest()[:24]
+    woff_bytes = _FONT_SUBSET_MEM_CACHE.get(cache_key)
+    cache_file = None
+    if woff_bytes is None:
+        cdir = _font_subset_cache_dir()
+        if cdir is not None:
+            cache_file = cdir / f'{cache_key}.woff2'
+            if cache_file.is_file() and cache_file.stat().st_size > 0:
+                try:
+                    woff_bytes = cache_file.read_bytes()
+                except OSError:
+                    woff_bytes = None
+    if woff_bytes is None:
+        import io
+        font = TTFont(path, fontNumber=index) if index is not None else TTFont(path)
+        font.recalcTimestamp = False
+        options = subset.Options()
+        options.flavor = 'woff2'
+        options.recalc_timestamp = False
+        ss = subset.Subsetter(options=options)
+        ss.populate(text=present)
+        ss.subset(font)
+        font.flavor = 'woff2'
+        buf = io.BytesIO()
+        font.save(buf)
+        woff_bytes = buf.getvalue()
+        if cache_file is not None:
+            try:
+                tmp_c = cache_file.with_suffix('.tmp')
+                tmp_c.write_bytes(woff_bytes)
+                tmp_c.replace(cache_file)
+            except OSError:
+                pass
+    if len(_FONT_SUBSET_MEM_CACHE) > 64:
+        _FONT_SUBSET_MEM_CACHE.clear()
+    _FONT_SUBSET_MEM_CACHE[cache_key] = woff_bytes
+    out = job / f'assets/fonts/{name}.woff2'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(woff_bytes)
+    fw = weight if weight is not None else (700 if name == 'OrangeRounded' else 900)
+    encoded = base64.b64encode(woff_bytes).decode("ascii")
     # Embed the small subset once at document scope; compiled subtemplates drop font faces.
     return f"@font-face{{font-family:{name};src:url('data:font/woff2;base64,{encoded}') format('woff2');font-weight:{fw};font-display:block}}"
 

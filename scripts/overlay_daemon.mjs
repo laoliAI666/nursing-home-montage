@@ -1,11 +1,30 @@
 // Warm headless Chromium overlay & cover rasterizer using the locked HyperFrames 0.9.44 browser.
 // Supports both one-shot CLI execution and persistent newline-delimited JSON-RPC daemon mode.
 import { createInterface } from 'node:readline';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { copyFile, link, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { acquireLockedBrowser } from './browser_runtime.mjs';
+
+function elemHash(parts) {
+  const h = createHash('sha256');
+  for (const p of parts) {
+    h.update(String(p || ''));
+    h.update('\0');
+  }
+  return h.digest('hex').slice(0, 24);
+}
+
+async function reuseOrCopy(src, dst) {
+  try {
+    await link(src, dst);
+    return;
+  } catch {
+    await copyFile(src, dst);
+  }
+}
 
 function parseArgs(argv) {
   const opts = {};
@@ -152,6 +171,7 @@ ${fontStyles}
           id: el.id,
           start: Number(el.getAttribute('data-start') || 0),
           duration: Number(el.getAttribute('data-duration') || 0),
+          markup: el.innerHTML || '',
         });
       }
       const chapterBox = unionRect(chapterEls);
@@ -164,6 +184,12 @@ ${fontStyles}
             (el) => el.tagName.toLowerCase() !== 'defs' && !el.classList.contains('clip')
           )
         : [];
+      const headerMarkup = uiSvgEl
+        ? Array.from(uiSvgEl.children)
+            .filter((el) => !el.classList.contains('clip'))
+            .map((el) => el.outerHTML || '')
+            .join('')
+        : '';
       const headerBox = unionRect(staticUiEls);
       for (const el of chapterEls) el.style.display = '';
 
@@ -174,17 +200,21 @@ ${fontStyles}
           id: el.id,
           start: Number(el.getAttribute('data-start') || 0),
           duration: Number(el.getAttribute('data-duration') || 0),
+          markup: el.innerHTML || '',
         });
       }
       const captionBox = unionRect(captionEls);
 
-      return { overflowFindings, headerBox, chapterBox, captionBox, chapters, captions };
+      return { overflowFindings, headerBox, headerMarkup, chapterBox, captionBox, chapters, captions };
     });
 
-    // Helper: toggle visibility for crisp clipped screenshots.
+    // Helper: toggle visibility for crisp clipped screenshots with per-element incremental reuse.
+    const elementsDir = path.join(jobDir, '.native-cache', 'elements');
+    await mkdir(elementsDir, { recursive: true });
     const headerClip = clampEvenBox(metrics.headerBox, 1080, 1920, 28);
     const chapterClip = clampEvenBox(metrics.chapterBox, 1080, 1920, 24);
     const captionClip = clampEvenBox(metrics.captionBox, 1080, 1920, 36);
+    const styleKey = elemHash([fontStyles]);
 
     const manifest = {
       width: 1080,
@@ -196,78 +226,120 @@ ${fontStyles}
       captionBox: captionClip,
       captions: [],
     };
+    let reusedCount = 0;
+    let renderedCount = 0;
 
     // 1) Rasterize static header + scrims (hide captions & chapter clips).
     if (headerClip) {
-      await page.evaluate(() => {
-        const cap = document.getElementById('layer-captions');
-        if (cap) cap.style.display = 'none';
-        const ui = document.getElementById('layer-ui');
-        if (ui) {
-          ui.style.display = '';
-          for (const el of ui.querySelectorAll('g.clip')) el.style.display = 'none';
-        }
-      });
+      const hdrKey = elemHash(['hdr', styleKey, JSON.stringify(headerClip), metrics.headerMarkup]);
+      const cachedHdr = path.join(elementsDir, `hdr-${hdrKey}.png`);
       const hdrFile = path.join(out, 'header.png');
-      await page.screenshot({ path: hdrFile, clip: headerClip, omitBackground: true });
+      if (existsSync(cachedHdr)) {
+        await reuseOrCopy(cachedHdr, hdrFile);
+        reusedCount++;
+      } else {
+        await page.evaluate(() => {
+          const cap = document.getElementById('layer-captions');
+          if (cap) cap.style.display = 'none';
+          const ui = document.getElementById('layer-ui');
+          if (ui) {
+            ui.style.display = '';
+            for (const el of ui.querySelectorAll('g.clip')) el.style.display = 'none';
+          }
+        });
+        await page.screenshot({ path: hdrFile, clip: headerClip, omitBackground: true });
+        await copyFile(hdrFile, cachedHdr).catch(() => {});
+        renderedCount++;
+      }
       manifest.header = { file: 'header.png', ...headerClip };
     }
 
-    // 2) Rasterize each chapter clip inside shared chapterClip box.
+    // 2) Rasterize each chapter clip inside shared chapterClip box (skip unchanged cached chapters).
     if (chapterClip && metrics.chapters.length > 0) {
-      await page.evaluate(() => {
-        const ui = document.getElementById('layer-ui');
-        const svg = ui ? ui.querySelector('svg') : null;
-        if (svg) {
-          for (const child of svg.children) {
-            if (child.tagName.toLowerCase() !== 'defs') {
-              child.style.display = 'none';
-            }
-          }
-        }
-      });
+      let preparedChapterLayer = false;
       for (const ch of metrics.chapters) {
-        await page.evaluate((targetId) => {
-          const ui = document.getElementById('layer-ui');
-          for (const el of ui.querySelectorAll('g.clip[id^="chapter-"]')) {
-            el.style.display = el.id === targetId ? '' : 'none';
-          }
-        }, ch.id);
+        const chKey = elemHash(['ch', styleKey, JSON.stringify(chapterClip), ch.markup]);
+        const cachedCh = path.join(elementsDir, `ch-${chKey}.png`);
         const fname = `${ch.id}.png`;
-        await page.screenshot({ path: path.join(out, fname), clip: chapterClip, omitBackground: true });
-        manifest.chapters.push({ ...ch, file: fname });
+        const dst = path.join(out, fname);
+        if (existsSync(cachedCh)) {
+          await reuseOrCopy(cachedCh, dst);
+          reusedCount++;
+        } else {
+          if (!preparedChapterLayer) {
+            await page.evaluate(() => {
+              const cap = document.getElementById('layer-captions');
+              if (cap) cap.style.display = 'none';
+              const ui = document.getElementById('layer-ui');
+              if (ui) ui.style.display = '';
+              const svg = ui ? ui.querySelector('svg') : null;
+              if (svg) {
+                for (const child of svg.children) {
+                  if (child.tagName.toLowerCase() !== 'defs') {
+                    child.style.display = 'none';
+                  }
+                }
+              }
+            });
+            preparedChapterLayer = true;
+          }
+          await page.evaluate((targetId) => {
+            const ui = document.getElementById('layer-ui');
+            for (const el of ui.querySelectorAll('g.clip[id^="chapter-"]')) {
+              el.style.display = el.id === targetId ? '' : 'none';
+            }
+          }, ch.id);
+          await page.screenshot({ path: dst, clip: chapterClip, omitBackground: true });
+          await copyFile(dst, cachedCh).catch(() => {});
+          renderedCount++;
+        }
+        manifest.chapters.push({ id: ch.id, start: ch.start, duration: ch.duration, file: fname });
       }
     }
 
-    // 3) Rasterize each caption clip inside shared captionClip box.
+    // 3) Rasterize each caption clip inside shared captionClip box (skip unchanged cached captions).
     if (captionClip && metrics.captions.length > 0) {
-      await page.evaluate(() => {
-        const ui = document.getElementById('layer-ui');
-        if (ui) ui.style.display = 'none';
-        const cap = document.getElementById('layer-captions');
-        if (cap) {
-          cap.style.display = '';
-          for (const el of cap.querySelectorAll('g.clip[id^="caption-"]')) {
-            el.style.display = 'none';
-          }
-        }
-      });
+      let preparedCaptionLayer = false;
       for (const cap of metrics.captions) {
-        await page.evaluate((targetId) => {
-          const root = document.getElementById('layer-captions');
-          for (const el of root.querySelectorAll('g.clip[id^="caption-"]')) {
-            el.style.display = el.id === targetId ? '' : 'none';
-          }
-        }, cap.id);
+        const capKey = elemHash(['cap', styleKey, JSON.stringify(captionClip), cap.markup]);
+        const cachedCap = path.join(elementsDir, `cap-${capKey}.png`);
         const fname = `${cap.id}.png`;
-        await page.screenshot({ path: path.join(out, fname), clip: captionClip, omitBackground: true });
-        manifest.captions.push({ ...cap, file: fname });
+        const dst = path.join(out, fname);
+        if (existsSync(cachedCap)) {
+          await reuseOrCopy(cachedCap, dst);
+          reusedCount++;
+        } else {
+          if (!preparedCaptionLayer) {
+            await page.evaluate(() => {
+              const ui = document.getElementById('layer-ui');
+              if (ui) ui.style.display = 'none';
+              const capEl = document.getElementById('layer-captions');
+              if (capEl) {
+                capEl.style.display = '';
+                for (const el of capEl.querySelectorAll('g.clip[id^="caption-"]')) {
+                  el.style.display = 'none';
+                }
+              }
+            });
+            preparedCaptionLayer = true;
+          }
+          await page.evaluate((targetId) => {
+            const root = document.getElementById('layer-captions');
+            for (const el of root.querySelectorAll('g.clip[id^="caption-"]')) {
+              el.style.display = el.id === targetId ? '' : 'none';
+            }
+          }, cap.id);
+          await page.screenshot({ path: dst, clip: captionClip, omitBackground: true });
+          await copyFile(dst, cachedCap).catch(() => {});
+          renderedCount++;
+        }
+        manifest.captions.push({ id: cap.id, start: cap.start, duration: cap.duration, file: fname });
       }
     }
 
     const manifestPath = path.join(out, 'manifest.json');
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-    return { ok: true, manifest: manifestPath, header: Boolean(manifest.header), chapters: manifest.chapters.length, captions: manifest.captions.length, overflowCount: manifest.overflowFindings.length };
+    return { ok: true, manifest: manifestPath, header: Boolean(manifest.header), chapters: manifest.chapters.length, captions: manifest.captions.length, reusedElements: reusedCount, renderedElements: renderedCount, overflowCount: manifest.overflowFindings.length };
   } finally {
     await page.close().catch(() => {});
   }

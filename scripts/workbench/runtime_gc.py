@@ -219,7 +219,7 @@ def run_idle_gc(
     summary: dict[str, Any] = {
         "ran": False,
         "at": now,
-        "removed": {"uploads": 0, "engines": 0, "runtimeVenvs": 0, "uvEnvs": 0},
+        "removed": {"uploads": 0, "engines": 0, "runtimeVenvs": 0, "uvEnvs": 0, "mezzanine": 0},
         "freedBytes": 0,
         "disk": disk_status(project),
     }
@@ -275,6 +275,37 @@ def run_idle_gc(
             shutil.rmtree(stale, ignore_errors=True)
             summary["removed"]["uvEnvs"] += 1
             summary["freedBytes"] += sz
+
+    # 4. Enforce LRU size cap on pre-transcoded Mezzanine masters (default 8 GB).
+    mezz_dir = data / "mezzanine"
+    if mezz_dir.is_dir():
+        try:
+            max_mezz_gb = float(os.environ.get("MONTAGE_MEZZANINE_MAX_GB") or "8.0")
+        except ValueError:
+            max_mezz_gb = 8.0
+        max_mezz_bytes = max(512 * 1024 * 1024, int(max_mezz_gb * (1024 ** 3)))
+        mezz_files = []
+        total_mezz = 0
+        for p in mezz_dir.iterdir():
+            if p.is_file() and p.suffix.lower() == ".mp4" and not p.name.startswith("."):
+                try:
+                    st = p.stat()
+                    mezz_files.append((st.st_mtime, st.st_size, p))
+                    total_mezz += st.st_size
+                except OSError:
+                    pass
+        if total_mezz > max_mezz_bytes:
+            mezz_files.sort(key=lambda item: item[0])  # oldest first
+            for _, sz, stale in mezz_files:
+                if total_mezz <= max_mezz_bytes:
+                    break
+                try:
+                    stale.unlink(missing_ok=True)
+                    total_mezz -= sz
+                    summary["removed"]["mezzanine"] += 1
+                    summary["freedBytes"] += sz
+                except OSError:
+                    pass
 
     summary["disk"] = disk_status(project)
     return summary
