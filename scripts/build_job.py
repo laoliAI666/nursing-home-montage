@@ -359,7 +359,7 @@ def build(job):
     for i,c in enumerate(cues):
         next_start=cues[i+1]['start'] if i+1<len(cues) else total
         if i+1<len(cues):
-            is_opening_last_cue = bool(s0_display_end and c.get('canonicalRange') and c['canonicalRange'][1] == s0_display_end)
+            is_opening_last_cue = bool(v.get('prebakedOpening') and s0_display_end and c.get('canonicalRange') and c['canonicalRange'][1] == s0_display_end)
             hold_allowance = 0.50 if is_opening_last_cue else 0.20
             end_t=min(c['speechEnd']+hold_allowance,next_start-.025)
             if end_t<=c['start']+0.03:
