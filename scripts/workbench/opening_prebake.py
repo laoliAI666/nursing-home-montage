@@ -251,13 +251,25 @@ class OpeningPrebakeManager:
         )
 
     def _run_step(self, work_dir: Path, step: str, slot, *, timeout: int = 900, extra_env: dict | None = None) -> dict:
+        from contextlib import nullcontext
+        from transcode_guard import (
+            background_compute_threads,
+            background_env_overrides,
+            background_transcode_slot,
+            background_worker_preexec,
+        )
+
         cmd = self._worker_cmd(work_dir, step)
+        is_local_heavy = step in ("tts-align", "cutout-pack")
+        budget = background_compute_threads() if is_local_heavy else None
         env = {
             **os.environ,
             "MONTAGE_PROJECT_ROOT": str(self.app.project),
             "MONTAGE_WORKBENCH_MODE": getattr(self.app, "deploy_mode", "local"),
             "UV_CACHE_DIR": str(self.app.data / "uv-cache"),
         }
+        if is_local_heavy and budget is not None:
+            env.update(background_env_overrides(budget))
         if isinstance(extra_env, dict):
             for ek, ev in extra_env.items():
                 if ev is not None:
@@ -266,18 +278,22 @@ class OpeningPrebakeManager:
         log_dir.mkdir(parents=True, exist_ok=True)
         out_path = log_dir / f"{step}.out"
         err_path = log_dir / f"{step}.err"
+        preexec = background_worker_preexec(nice_level=12, cpu_limit=budget) if is_local_heavy else None
+        transcode_ctx = background_transcode_slot() if step == "cutout-pack" else nullcontext()
         if slot is not None:
             slot.acquire()
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(self.app.project),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=timeout,
-            )
+            with transcode_ctx:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(self.app.project),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=timeout,
+                    preexec_fn=preexec,
+                )
         finally:
             if slot is not None:
                 slot.release()

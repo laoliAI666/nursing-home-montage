@@ -38,6 +38,36 @@ def background_ffmpeg_threads(cpu_count: int | None = None) -> int:
     return max(1, min(4, cpus // 2 or 1))
 
 
+def background_compute_threads(cpu_count: int | None = None) -> int:
+    """Return a conservative CPU thread budget for background ML/audio/video workers.
+
+    Honors MONTAGE_BG_COMPUTE_THREADS when set, otherwise reuses background_ffmpeg_threads
+    (half of available cores, clamped to 1..4) so web UI and API stay responsive.
+    """
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    override = _parse_positive_int(os.environ.get("MONTAGE_BG_COMPUTE_THREADS"))
+    if override is not None:
+        return max(1, min(cpus, override))
+    return background_ffmpeg_threads(cpus)
+
+
+def background_env_overrides(threads: int | None = None) -> dict[str, str]:
+    """Return child-process env vars capping BLAS/OpenMP/OpenCV/FFmpeg thread pools."""
+    budget = max(1, int(threads if threads is not None else background_compute_threads()))
+    t_str = str(budget)
+    return {
+        "MONTAGE_BACKGROUND_JOB": "1",
+        "MONTAGE_BG_COMPUTE_THREADS": t_str,
+        "MONTAGE_BG_FFMPEG_THREADS": t_str,
+        "OMP_NUM_THREADS": t_str,
+        "OPENBLAS_NUM_THREADS": t_str,
+        "MKL_NUM_THREADS": t_str,
+        "VECLIB_MAXIMUM_THREADS": t_str,
+        "NUMEXPR_NUM_THREADS": t_str,
+        "OPENCV_NUM_THREADS": t_str,
+    }
+
+
 def background_transcode_concurrency(cpu_count: int | None = None) -> int:
     """Return max concurrent background FFmpeg transcode jobs across the whole process.
 
@@ -96,5 +126,47 @@ def low_priority_preexec(nice_level: int = 12) -> Callable[[], None] | None:
             os.nice(level)
         except OSError:
             pass
+
+    return _apply
+
+
+def background_worker_preexec(
+    nice_level: int = 12,
+    cpu_limit: int | None = None,
+) -> Callable[[], None] | None:
+    """Return a POSIX preexec_fn that lowers child priority and (on Linux) caps CPU core affinity.
+
+    On Linux, sched_setaffinity is inherited by all descendant threads and subprocesses
+    (ONNX Runtime, OpenCV, FFmpeg, Whisper), guaranteeing the host retains free cores
+    for Nginx / Workbench API / SQLite.
+    """
+    if os.name != "posix":
+        return None
+    apply_nice = hasattr(os, "nice") and os.environ.get("MONTAGE_DISABLE_TRANSCODE_NICE") != "1"
+    apply_affinity = (
+        cpu_limit is not None
+        and int(cpu_limit) > 0
+        and hasattr(os, "sched_getaffinity")
+        and hasattr(os, "sched_setaffinity")
+        and os.environ.get("MONTAGE_DISABLE_CPU_AFFINITY") != "1"
+    )
+    if not apply_nice and not apply_affinity:
+        return None
+    level = max(1, min(19, int(nice_level)))
+    limit = max(1, int(cpu_limit)) if cpu_limit is not None else None
+
+    def _apply() -> None:
+        if apply_nice:
+            try:
+                os.nice(level)
+            except OSError:
+                pass
+        if apply_affinity and limit is not None:
+            try:
+                avail = sorted(os.sched_getaffinity(0))
+                if len(avail) > limit:
+                    os.sched_setaffinity(0, set(avail[:limit]))
+            except OSError:
+                pass
 
     return _apply

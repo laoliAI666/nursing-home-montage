@@ -13,12 +13,14 @@ Stages:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -30,7 +32,90 @@ for p in (str(SCRIPT_DIR), str(WORKBENCH_DIR)):
         sys.path.insert(0, p)
 
 import project_config as pc
+from transcode_guard import background_compute_threads
 import workflow as wf
+
+
+def _background_thread_budget() -> int:
+    """Return conservative CPU thread budget for background opening pre-rendering."""
+    return max(1, int(background_compute_threads()))
+
+
+def _inject_ffmpeg_threads(cmd, threads: int):
+    """Inject input/filter/output '-threads <N>' into an FFmpeg command list when absent."""
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        return cmd
+    exe = os.path.basename(str(cmd[0])).lower()
+    if exe not in ("ffmpeg", "ffmpeg.exe"):
+        return cmd
+    args = [str(a) for a in cmd]
+    if "-threads" in args:
+        return cmd
+    t_str = str(max(1, int(threads)))
+    patched = list(cmd)
+    if "-i" in args:
+        insert_in = args.index("-i")
+        patched[insert_in:insert_in] = ["-filter_threads", t_str, "-threads", t_str]
+    if len(patched) >= 2:
+        patched[-1:-1] = ["-threads", t_str]
+    return patched
+
+
+@contextmanager
+def _throttled_cutout_runtime(op_module, threads: int):
+    """Cap CPU threads used inside outline_presenter without modifying its source bytes.
+
+    Keeping scripts/outline_presenter.py byte-identical preserves existing paid
+    opening-asset fingerprints on disk while still constraining ONNX Runtime,
+    OpenCV, FFmpeg decoding, and VP9 encoding to the background thread budget.
+    """
+    budget = max(1, int(threads))
+    orig_cpu_count = os.cpu_count
+    orig_op_run = op_module.subprocess.run
+    orig_cv2_threads = None
+    cv2_mod = getattr(op_module, "cv2", None)
+    if cv2_mod is not None and hasattr(cv2_mod, "setNumThreads"):
+        try:
+            orig_cv2_threads = int(cv2_mod.getNumThreads()) if hasattr(cv2_mod, "getNumThreads") else None
+            cv2_mod.setNumThreads(budget)
+        except Exception:
+            orig_cv2_threads = None
+
+    orig_ort_session = None
+    ort_mod = None
+    if budget < 2:
+        try:
+            import onnxruntime as _ort
+            ort_mod = _ort
+            orig_ort_session = _ort.InferenceSession
+
+            def _capped_inference_session(path_or_bytes, sess_options=None, *args, **kwargs):
+                if sess_options is not None and getattr(sess_options, "intra_op_num_threads", 0) > budget:
+                    sess_options.intra_op_num_threads = budget
+                return orig_ort_session(path_or_bytes, sess_options=sess_options, *args, **kwargs)
+
+            _ort.InferenceSession = _capped_inference_session
+        except Exception:
+            ort_mod = None
+            orig_ort_session = None
+
+    def _capped_run(cmd, *args, **kwargs):
+        return orig_op_run(_inject_ffmpeg_threads(cmd, budget), *args, **kwargs)
+
+    os.cpu_count = lambda: budget
+    op_module.subprocess.run = _capped_run
+    try:
+        yield
+    finally:
+        os.cpu_count = orig_cpu_count
+        op_module.subprocess.run = orig_op_run
+        if ort_mod is not None and orig_ort_session is not None:
+            ort_mod.InferenceSession = orig_ort_session
+        if cv2_mod is not None and orig_cv2_threads is not None and hasattr(cv2_mod, "setNumThreads"):
+            try:
+                cv2_mod.setNumThreads(orig_cv2_threads)
+            except Exception:
+                pass
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -120,6 +205,10 @@ def step_tts_align(work_dir: Path) -> dict:
         raise RuntimeError("开场口播文案为空")
 
     cfg = _prepare_engine_config(work_dir, person_id)
+    budget = _background_thread_budget()
+    if isinstance(cfg.get("alignment"), dict):
+        cur_threads = int(cfg["alignment"].get("threads") or budget)
+        cfg["alignment"]["threads"] = max(1, min(cur_threads, budget))
     voice_dir = work_dir / "voice"
     text_file = work_dir / "opening-text.txt"
     text_file.write_text(spoken_text + "\n", encoding="utf-8")
@@ -146,8 +235,8 @@ def step_tts_align(work_dir: Path) -> dict:
     # Export canonical driver WAV (24kHz mono PCM) and high-quality concatenation WAV (48kHz mono PCM).
     driver_wav = work_dir / "opening_driver.wav"
     voice_wav = work_dir / "opening_voice.wav"
-    wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(driver_wav)])
-    wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(voice_wav)])
+    wf.run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(raw_audio), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(driver_wav)])
+    wf.run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(raw_audio), "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(voice_wav)])
 
     duration = wf.decoded_duration(driver_wav)
 
@@ -168,8 +257,8 @@ def step_tts_align(work_dir: Path) -> dict:
             raise
         s = _read_json(voice_dir / "run.json")
         raw_audio = Path(s["tts"]["file"])
-        wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(driver_wav)])
-        wf.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw_audio), "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(voice_wav)])
+        wf.run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(raw_audio), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(driver_wav)])
+        wf.run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", str(raw_audio), "-vn", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(voice_wav)])
         duration = wf.decoded_duration(driver_wav)
         alignment = _align_opening(s)
 
@@ -289,17 +378,19 @@ def step_cutout_pack(work_dir: Path) -> dict:
     cutout_folder.mkdir(parents=True, exist_ok=True)
     target_webm = cutout_folder / "avatar-outlined.webm"
 
+    budget = _background_thread_budget()
     import outline_presenter as _op
     b_name, b_path = _op.find_matting_model(allow_download=True)
     if b_name is None or (b_name != "bgdiff" and b_path is None):
         raise RuntimeError("本地抠像模型（RVM / MODNet / u2net_human_seg）未就绪")
-    _op.process_presenter_direct(
-        work_dir,
-        str(raw_video),
-        duration,
-        asset_rel,
-        max(0.1, duration - 1.0 / fps),
-    )
+    with _throttled_cutout_runtime(_op, budget):
+        _op.process_presenter_direct(
+            work_dir,
+            str(raw_video),
+            duration,
+            asset_rel,
+            max(0.1, duration - 1.0 / fps),
+        )
     if not target_webm.is_file():
         raise RuntimeError("开场数字人抠像产物未生成")
 
@@ -312,12 +403,16 @@ def step_cutout_pack(work_dir: Path) -> dict:
     preview_mp4 = work_dir / "opening_preview.mp4"
     wf.run([
         "ffmpeg", "-y", "-v", "error",
+        "-filter_threads", str(budget),
+        "-threads", str(budget),
         "-i", str(raw_video),
         "-i", str(tts_res["voiceWav"]),
         "-t", f"{duration:.4f}",
         "-map", "0:v:0", "-map", "1:a:0",
         "-vf", "scale='min(720,iw)':-2,fps=30,format=yuv420p",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-threads", str(budget),
+        "-x264-params", f"threads={budget}:lookahead_threads=1",
         "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
         str(preview_mp4),
