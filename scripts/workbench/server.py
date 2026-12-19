@@ -22,6 +22,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -3555,6 +3556,29 @@ class Handler(BaseHTTPRequestHandler):
         }
         return audio_types.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
+    @staticmethod
+    def _path_accessible_for_accel(resolved: Path, project_root: Path) -> bool:
+        """Return True if a reverse proxy in the service group can traverse and read the media file."""
+        if os.name == "nt":
+            return True
+        try:
+            rel = resolved.relative_to(project_root)
+            file_mode = resolved.stat().st_mode
+        except (OSError, ValueError):
+            return False
+        if not (file_mode & (stat.S_IRGRP | stat.S_IROTH)):
+            return False
+        cur = project_root
+        for part in rel.parts[:-1]:
+            cur = cur / part
+            try:
+                dir_mode = cur.stat().st_mode
+            except OSError:
+                return False
+            if not (dir_mode & (stat.S_IXGRP | stat.S_IXOTH)):
+                return False
+        return True
+
     def _try_accel_redirect(self, path: Path, download: bool, cache_control: str) -> bool:
         """Delegate verified media file streaming to Nginx via X-Accel-Redirect when configured."""
         prefix = str(getattr(self.server, "media_accel_prefix", "") or "").strip()
@@ -3563,9 +3587,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/media/"):
             return False
         try:
+            project_root = self.app.project.resolve()
             resolved = path.resolve()
-            rel = resolved.relative_to(self.app.project.resolve())
+            rel = resolved.relative_to(project_root)
         except (OSError, ValueError):
+            return False
+        if not self._path_accessible_for_accel(resolved, project_root):
+            print(
+                f"[workbench] 警告：媒体路径缺少组可读/可遍历权限，已回退工作台直出以避免 Nginx 403：{rel.as_posix()}",
+                file=sys.stderr,
+                flush=True,
+            )
             return False
         from urllib.parse import quote
         accel_uri = prefix.rstrip("/") + "/" + "/".join(quote(part, safe="") for part in rel.parts)

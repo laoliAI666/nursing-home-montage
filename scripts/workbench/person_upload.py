@@ -2,8 +2,10 @@
 from email import policy
 from email.parser import BytesParser
 import hashlib
+import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import uuid
 
@@ -48,6 +50,22 @@ def read_form(content_type, body):
         raw_flag = str(parts['opening_avatar_enabled'] or '').strip().lower()
         parts['opening_avatar_enabled'] = raw_flag in ('on', 'true', '1', 'yes')
     return parts, (photo_suffix, photo), (audio_suffix, recording)
+
+
+def _ensure_group_readable_media(path: Path, *, is_dir: bool = False):
+    """Ensure media directories/files stay traversable/readable by same-group reverse proxies (e.g. Nginx www-data)."""
+    if os.name == 'nt':
+        return
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return
+    required = (stat.S_IRGRP | stat.S_IXGRP) if is_dir else stat.S_IRGRP
+    if (mode & required) != required:
+        try:
+            os.chmod(path, mode | required)
+        except OSError:
+            pass
 
 
 def _normalize_portrait(photo_suffix, photo_data, staging, run, *, stem='portrait', source_stem='source-image'):
@@ -131,6 +149,11 @@ def create_person(app, values, photo, recording, run, *, actor_id=None):
                 values, binding, _ = app.voice_training.prepare_save(cfg, person, values, actor_id, creating=True)
             app.apply_person_fields(cfg, person, values, binding=binding)
             cfg['people'][ident] = person
+            # TemporaryDirectory uses 0o700 on POSIX; grant group rx/r before publishing
+            # so Nginx X-Accel-Redirect (running in the service group) can serve media.
+            _ensure_group_readable_media(staging, is_dir=True)
+            for media_path in (portrait, sample, image, audio):
+                _ensure_group_readable_media(media_path)
             staging.rename(folder)
             try:
                 app.pc.write(root / 'project.json', cfg)
@@ -152,6 +175,7 @@ def replace_person_portrait(app, ident, filename, photo_data, run):
         raise ValueError('人物不存在')
     folder = app.voice_training.folder(ident)
     folder.mkdir(parents=True, exist_ok=True)
+    _ensure_group_readable_media(folder, is_dir=True)
     token = uuid.uuid4().hex[:12]
     root = app.pc.directory().resolve()
     old_refs = []
@@ -170,6 +194,8 @@ def replace_person_portrait(app, ident, filename, photo_data, run):
             old_refs = [person.get('portrait'), person.get('portrait_source'), person.get('cover_portrait')]
             shutil.move(str(portrait), str(dest_portrait))
             shutil.move(str(image), str(dest_source))
+            _ensure_group_readable_media(dest_portrait)
+            _ensure_group_readable_media(dest_source)
             try:
                 person['portrait'] = str(dest_portrait.resolve().relative_to(root))
                 person['portrait_source'] = str(dest_source.resolve().relative_to(root))
