@@ -113,6 +113,16 @@ def _format_size(num_bytes: int | None) -> str:
     return f"{kb:.0f} KB"
 
 
+def _format_speed(speed_bps: float | None) -> str:
+    if not speed_bps or speed_bps <= 0:
+        return ""
+    mb = speed_bps / (1024 * 1024)
+    if mb >= 1:
+        return f"{mb:.1f} MB/s"
+    kb = speed_bps / 1024
+    return f"{max(1.0, kb):.0f} KB/s"
+
+
 def _detect_restart_mode(deploy_mode: str) -> str:
     forced = str(os.environ.get("MONTAGE_UPDATE_RESTART_MODE") or "").strip().lower()
     if forced in ("systemd", "relaunch"):
@@ -122,14 +132,32 @@ def _detect_restart_mode(deploy_mode: str) -> str:
     return "systemd" if deploy_mode == "server" and sys.platform.startswith("linux") and os.getppid() == 1 else "relaunch"
 
 
-def _apply_mirror(url: str) -> str:
-    mirror = str(os.environ.get("MONTAGE_GITHUB_MIRROR") or "").strip()
-    if not mirror:
-        return url
+_GITHUB_ASSET_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+
+
+def _candidate_download_urls(url: str) -> list[str]:
+    """Return ordered download URLs: configured mirrors first (comma-separated), then direct official URL."""
+    raw_mirrors = str(os.environ.get("MONTAGE_GITHUB_MIRROR") or "").strip()
+    if not raw_mirrors:
+        return [url]
     parsed = urllib.parse.urlsplit(url)
-    if parsed.hostname not in ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
-        return url
-    return mirror.rstrip("/") + "/" + url
+    if parsed.hostname not in _GITHUB_ASSET_HOSTS:
+        return [url]
+    candidates: list[str] = []
+    for item in raw_mirrors.split(","):
+        prefix = item.strip().rstrip("/")
+        if prefix:
+            candidates.append(f"{prefix}/{url}")
+    candidates.append(url)
+    return candidates
+
+
+def _apply_mirror(url: str) -> str:
+    return _candidate_download_urls(url)[0]
 
 
 def _verify_ed25519_signature(data_path: Path, sig_bytes: bytes, pubkey_pem: str) -> tuple[bool, str]:
@@ -227,6 +255,7 @@ class WorkbenchUpdater:
         self._error_code = ""
         self._dirty_files: list[str] = []
         self._target_version = ""
+        self._download_info: dict[str, Any] | None = None
         self._scheduled = False
         self._scheduled_version = ""
         self._scheduled_by = ""
@@ -651,8 +680,10 @@ class WorkbenchUpdater:
 
             remote_ver = tag_name[1:]
             expected_zip = f"nursing-home-montage-{tag_name}.zip"
+            expected_code_zip = f"nursing-home-montage-{tag_name}-code.zip"
             assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
             zip_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == expected_zip), None)
+            code_zip_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == expected_code_zip), None)
             sums_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS"), None)
             sig_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS.sig"), None)
 
@@ -662,6 +693,9 @@ class WorkbenchUpdater:
                 st["lastErrorCode"] = "incomplete_release"
                 self._save_state(st)
                 return self.full_status(include_blockers=False)
+
+            code_zip_url = str(code_zip_asset.get("browser_download_url") or "").strip() if isinstance(code_zip_asset, dict) else ""
+            code_zip_size = int(code_zip_asset.get("size") or 0) if isinstance(code_zip_asset, dict) else 0
 
             st["lastCheckedAt"] = now
             st["etag"] = new_etag
@@ -678,6 +712,10 @@ class WorkbenchUpdater:
                 "zipUrl": str(zip_asset.get("browser_download_url")).strip(),
                 "zipSize": int(zip_asset.get("size") or 0),
                 "zipSizeLabel": _format_size(int(zip_asset.get("size") or 0)),
+                "codeZipName": expected_code_zip if code_zip_url else "",
+                "codeZipUrl": code_zip_url,
+                "codeZipSize": code_zip_size if code_zip_url else 0,
+                "codeZipSizeLabel": _format_size(code_zip_size) if code_zip_url else "",
                 "sumsUrl": str(sums_asset.get("browser_download_url")).strip(),
                 "sigUrl": str(sig_asset.get("browser_download_url")).strip() if (sig_asset and sig_asset.get("browser_download_url")) else "",
             }
@@ -715,6 +753,7 @@ class WorkbenchUpdater:
             self._error = ""
             self._error_code = ""
             self._dirty_files = []
+            self._download_info = None
             if hasattr(self.app, "auth"):
                 self.app.auth.log_audit(
                     actor,
@@ -787,6 +826,7 @@ class WorkbenchUpdater:
             self._error = ""
             self._error_code = ""
             self._dirty_files = []
+            self._download_info = None
 
         actor_name = (getattr(actor, "display_name", "") or getattr(actor, "username", "") or self._scheduled_by or "系统")
         if actor is not None and hasattr(self.app, "auth"):
@@ -851,26 +891,172 @@ class WorkbenchUpdater:
             self.check_async(force=False)
 
     # ---- Upgrade Execution Worker (Phase 1 Download -> Phase 2 Lock & Backup -> Phase 3 Atomic Swap -> Phase 4 Restart) ----
-    def _download_file(self, url: str, dest: Path, *, max_bytes: int = 300 * 1024 * 1024):
-        target_url = _apply_mirror(url)
-        headers = {"User-Agent": f"nursing-home-montage-workbench/{self.current_version()}"}
+    def _download_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        max_bytes: int = 300 * 1024 * 1024,
+        expected_size: int = 0,
+        progress_cb=None,
+        max_retries: int = 3,
+        chunk_timeout: int = 30,
+    ):
+        candidates = _candidate_download_urls(url)
         token = str(os.environ.get("MONTAGE_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
-        if token and urllib.parse.urlsplit(target_url).hostname in ("api.github.com", "github.com"):
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(target_url, headers=headers, method="GET")
         opener = _build_opener()
-        written = 0
-        with opener.open(req, timeout=60) as resp, dest.open("wb") as out:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > max_bytes:
-                    raise ValueError("下载的更新包体积异常过大，已中止。")
-                out.write(chunk)
+        last_exc: Exception | None = None
 
-    def _validate_and_extract_zip(self, zip_path: Path, extract_dir: Path, expected_ver: str) -> Path:
+        for target_url in candidates:
+            host = urllib.parse.urlsplit(target_url).hostname or ""
+            for attempt in range(1, max(1, int(max_retries)) + 1):
+                existing = dest.stat().st_size if dest.is_file() else 0
+                if existing > max_bytes:
+                    dest.unlink(missing_ok=True)
+                    existing = 0
+                headers = {"User-Agent": f"nursing-home-montage-workbench/{self.current_version()}"}
+                if token and host in ("api.github.com", "github.com"):
+                    headers["Authorization"] = f"Bearer {token}"
+                resumed = False
+                if existing > 0:
+                    headers["Range"] = f"bytes={existing}-"
+
+                req = urllib.request.Request(target_url, headers=headers, method="GET")
+                try:
+                    with opener.open(req, timeout=chunk_timeout) as resp:
+                        status = getattr(resp, "status", None) or resp.getcode()
+                        if status == 206 and existing > 0:
+                            resumed = True
+                            written = existing
+                            file_mode = "ab"
+                            cr = str(resp.headers.get("Content-Range") or "")
+                            m_cr = re.search(r"/(\d+)$", cr)
+                            if m_cr:
+                                total_bytes = int(m_cr.group(1))
+                            else:
+                                cl = resp.headers.get("Content-Length")
+                                total_bytes = (existing + int(cl)) if (cl and cl.isdigit()) else int(expected_size or 0)
+                        else:
+                            written = 0
+                            file_mode = "wb"
+                            cl = resp.headers.get("Content-Length")
+                            total_bytes = int(cl) if (cl and cl.isdigit()) else int(expected_size or 0)
+
+                        if total_bytes > max_bytes:
+                            raise ValueError("下载的更新包体积异常过大，已中止。")
+
+                        started_at = time.monotonic()
+                        session_bytes = 0
+                        last_emit = 0.0
+                        if progress_cb:
+                            progress_cb(written, total_bytes, 0.0, attempt, resumed)
+
+                        with dest.open(file_mode) as out:
+                            while True:
+                                chunk = resp.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                session_bytes += len(chunk)
+                                if written > max_bytes:
+                                    raise ValueError("下载的更新包体积异常过大，已中止。")
+                                out.write(chunk)
+                                if progress_cb:
+                                    now_m = time.monotonic()
+                                    if (now_m - last_emit) >= 0.2 or (total_bytes > 0 and written >= total_bytes):
+                                        elapsed = max(0.05, now_m - started_at)
+                                        progress_cb(written, total_bytes, session_bytes / elapsed, attempt, resumed)
+                                        last_emit = now_m
+
+                        if total_bytes > 0 and written < total_bytes:
+                            raise IOError(f"下载连接提前中断（已接收 {written}/{total_bytes} 字节）")
+                        if progress_cb:
+                            elapsed = max(0.05, time.monotonic() - started_at)
+                            progress_cb(written, total_bytes or written, session_bytes / elapsed, attempt, resumed)
+                        return
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 416 and existing > 0:
+                        dest.unlink(missing_ok=True)
+                        last_exc = exc
+                        continue
+                    last_exc = exc
+                    # 4xx from mirror -> switch to next source immediately
+                    if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                        dest.unlink(missing_ok=True)
+                        break
+                    if attempt < max_retries:
+                        time.sleep(min(4.0, float(attempt)))
+                except ValueError:
+                    dest.unlink(missing_ok=True)
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < max_retries:
+                        time.sleep(min(4.0, float(attempt)))
+            # Switching mirror/source: discard partial file to avoid cross-origin range mismatch
+            dest.unlink(missing_ok=True)
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("未能下载更新文件。")
+
+    def _hydrate_reused_assets(self, candidate: Path, skill_dir: Path, expected_ver: str) -> tuple[bool, str]:
+        """Populate omitted large static assets in a lightweight -code.zip by SHA-256 verification from local install."""
+        meta_path = candidate / ".reuse-assets.json"
+        if not meta_path.is_file():
+            return True, ""
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return False, f"轻量更新包资源清单解析失败（{exc}）"
+        finally:
+            meta_path.unlink(missing_ok=True)
+
+        if not isinstance(meta, dict) or meta.get("schema") != 1 or str(meta.get("version") or "").strip() != expected_ver:
+            return False, "轻量更新包资源清单版本不匹配"
+        reused = meta.get("reusedAssets")
+        if not isinstance(reused, dict):
+            return False, "轻量更新包资源清单格式无效"
+
+        cand_root = candidate.resolve()
+        skill_root = skill_dir.resolve()
+        for rel_raw, spec in reused.items():
+            rel = str(rel_raw or "").strip()
+            if not rel or rel.startswith(("/", "\\")) or ".." in Path(rel).parts or not isinstance(spec, dict):
+                return False, f"轻量更新包包含非法资源路径：{rel}"
+            expected_sha = str(spec.get("sha256") or "").strip().lower()
+            expected_bytes = int(spec.get("bytes") or 0)
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                return False, f"轻量更新包资源哈希格式无效：{rel}"
+
+            src = (skill_root / rel).resolve()
+            dst = (cand_root / rel).resolve()
+            if not src.is_relative_to(skill_root) or not dst.is_relative_to(cand_root):
+                return False, f"轻量更新包资源路径越界：{rel}"
+            if not src.is_file() or src.is_symlink():
+                return False, f"本地缺少静态资源 {rel}"
+            if expected_bytes > 0 and src.stat().st_size != expected_bytes:
+                return False, f"本地静态资源大小已变更：{rel}"
+            if _sha256_file(src) != expected_sha:
+                return False, f"本地静态资源哈希已变更：{rel}"
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                dst.unlink()
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        return True, ""
+
+    def _validate_and_extract_zip(
+        self,
+        zip_path: Path,
+        extract_dir: Path,
+        expected_ver: str,
+        *,
+        reuse_source_dir: Path | None = None,
+    ) -> tuple[Path, bool, str]:
         with zipfile.ZipFile(zip_path, "r") as zf:
             bad = zf.testzip()
             if bad:
@@ -917,6 +1103,14 @@ class WorkbenchUpdater:
         for forbidden in FORBIDDEN_TOP_ENTRIES:
             if (candidate / forbidden).exists():
                 raise ValueError(f"更新包异常包含禁带目录 {forbidden}，已拒绝。")
+
+        if (candidate / ".reuse-assets.json").is_file():
+            if reuse_source_dir is None:
+                return candidate, False, "缺少本地安装目录，无法复用轻量包静态资源"
+            ok_reuse, reuse_reason = self._hydrate_reused_assets(candidate, reuse_source_dir, expected_ver)
+            if not ok_reuse:
+                return candidate, False, reuse_reason
+
         for req_name in REQUIRED_RELEASE_ENTRIES:
             if not (candidate / req_name).exists():
                 raise ValueError(f"更新包缺少必要运行文件 {req_name}，已拒绝。")
@@ -939,7 +1133,7 @@ class WorkbenchUpdater:
         if cfg_schema != SUPPORTED_CONFIG_SCHEMA:
             raise ValueError(f"新版本配置架构（schema {cfg_schema}）暂不支持自动迁移，已保留原版本。")
 
-        return candidate
+        return candidate, True, ""
 
     def _collect_relative_files(self, root: Path) -> dict[str, Path]:
         out: dict[str, Path] = {}
@@ -1004,6 +1198,7 @@ class WorkbenchUpdater:
             self._error = message
             self._error_code = code
             self._message = message
+            self._download_info = None
         self._record_history(
             from_ver=from_ver,
             to_ver=to_ver,
@@ -1085,8 +1280,12 @@ class WorkbenchUpdater:
             stage_dir.mkdir(parents=True, exist_ok=True)
 
             # ---- Phase 1: Download & Verify (non-destructive) ----
-            zip_name = str(latest["zipName"])
-            zip_path = stage_dir / zip_name
+            full_zip_name = str(latest["zipName"])
+            full_zip_url = str(latest["zipUrl"])
+            full_zip_size = int(latest.get("zipSize") or 0)
+            code_zip_name = str(latest.get("codeZipName") or "").strip()
+            code_zip_url = str(latest.get("codeZipUrl") or "").strip()
+            code_zip_size = int(latest.get("codeZipSize") or 0)
             sums_path = stage_dir / "SHA256SUMS"
             self._download_file(str(latest["sumsUrl"]), sums_path, max_bytes=1024 * 1024)
 
@@ -1105,23 +1304,95 @@ class WorkbenchUpdater:
                     self._fail_upgrade(from_ver, to_ver, actor_name, f"更新包 Ed25519 公钥验签失败（{sig_detail}），已中止升级。", "signature_invalid")
                     return
 
-            expected_sha = _parse_sha256sums(sums_path.read_text(encoding="utf-8"), zip_name)
-            if not expected_sha:
+            sums_text = sums_path.read_text(encoding="utf-8")
+            full_expected_sha = _parse_sha256sums(sums_text, full_zip_name)
+            if not full_expected_sha:
                 self._fail_upgrade(from_ver, to_ver, actor_name, "SHA256SUMS 校验文件缺少唯一匹配的哈希值，已中止升级。", "checksum_invalid")
                 return
 
-            with self.lock:
-                self._progress = 28
-                self._message = f"正在下载 {zip_name} 并校验 SHA-256…"
+            force_full = str(os.environ.get("MONTAGE_UPDATE_FORCE_FULL") or "").strip() == "1"
+            code_expected_sha = _parse_sha256sums(sums_text, code_zip_name) if (code_zip_name and code_zip_url and not force_full) else None
 
-            self._download_file(str(latest["zipUrl"]), zip_path)
-            actual_sha = _sha256_file(zip_path)
-            if actual_sha != expected_sha:
-                self._fail_upgrade(from_ver, to_ver, actor_name, f"更新包 {zip_name} SHA-256 校验不一致，原版本 v{from_ver} 未受影响。", "checksum_mismatch")
-                return
+            def _make_progress_cb(pkg_kind: str, pkg_name: str, fallback_total: int):
+                kind_label = "轻量代码包" if pkg_kind == "code" else "完整发行包"
 
-            candidate = self._validate_and_extract_zip(zip_path, stage_dir / "extracted", to_ver)
+                def _cb(written: int, total: int, speed_bps: float, attempt: int, resumed: bool):
+                    eff_total = total or fallback_total
+                    ratio = min(1.0, written / float(eff_total)) if eff_total > 0 else 0.0
+                    pct = 15 + int(round(ratio * 25))  # 15% -> 40% during download
+                    parts = [_format_size(written) or f"{written} B"]
+                    if eff_total > 0:
+                        parts[0] = f"{parts[0]} / {_format_size(eff_total)}"
+                    spd = _format_speed(speed_bps)
+                    if spd:
+                        parts.append(spd)
+                    if attempt > 1:
+                        parts.append(f"断点续传第 {attempt} 次" if resumed else f"第 {attempt} 次重试")
+                    with self.lock:
+                        self._progress = max(self._progress, min(40, pct)) if pkg_kind == "code" else min(40, pct)
+                        self._download_info = {
+                            "packageKind": pkg_kind,
+                            "packageName": pkg_name,
+                            "downloadedBytes": written,
+                            "totalBytes": eff_total,
+                            "speedBps": int(round(speed_bps)),
+                            "attempt": attempt,
+                            "resumed": resumed,
+                        }
+                        self._message = f"正在下载{kind_label} {pkg_name}（{' · '.join(parts)}）"
+
+                return _cb
+
+            candidate: Path | None = None
+            if code_expected_sha:
+                code_zip_path = stage_dir / code_zip_name
+                with self.lock:
+                    self._progress = 16
+                    self._message = f"正在下载轻量代码包 {code_zip_name}…"
+                self._download_file(
+                    code_zip_url,
+                    code_zip_path,
+                    expected_size=code_zip_size,
+                    progress_cb=_make_progress_cb("code", code_zip_name, code_zip_size),
+                )
+                actual_code_sha = _sha256_file(code_zip_path)
+                if actual_code_sha != code_expected_sha:
+                    self._fail_upgrade(from_ver, to_ver, actor_name, f"轻量更新包 {code_zip_name} SHA-256 校验不一致，原版本 v{from_ver} 未受影响。", "checksum_mismatch")
+                    return
+                code_extract_dir = stage_dir / "extracted-code"
+                cand_try, reuse_ok, reuse_reason = self._validate_and_extract_zip(
+                    code_zip_path,
+                    code_extract_dir,
+                    to_ver,
+                    reuse_source_dir=skill_dir,
+                )
+                if reuse_ok:
+                    candidate = cand_try
+                else:
+                    shutil.rmtree(code_extract_dir, ignore_errors=True)
+                    with self.lock:
+                        self._progress = 18
+                        self._message = f"{reuse_reason}，正在自动回退下载完整发行包 {full_zip_name}…"
+
+            if candidate is None:
+                zip_path = stage_dir / full_zip_name
+                with self.lock:
+                    self._progress = 18
+                    self._message = f"正在下载完整发行包 {full_zip_name} 并校验 SHA-256…"
+                self._download_file(
+                    full_zip_url,
+                    zip_path,
+                    expected_size=full_zip_size,
+                    progress_cb=_make_progress_cb("full", full_zip_name, full_zip_size),
+                )
+                actual_sha = _sha256_file(zip_path)
+                if actual_sha != full_expected_sha:
+                    self._fail_upgrade(from_ver, to_ver, actor_name, f"更新包 {full_zip_name} SHA-256 校验不一致，原版本 v{from_ver} 未受影响。", "checksum_mismatch")
+                    return
+                candidate, _, _ = self._validate_and_extract_zip(zip_path, stage_dir / "extracted", to_ver)
+
             with self.lock:
+                self._download_info = None
                 self._progress = 42
                 self._message = "正在对新版本执行语法与只读导入预检…"
             try:
@@ -1197,7 +1468,14 @@ class WorkbenchUpdater:
 
             try:
                 for rel, src in candidate_files.items():
-                    self._copy_file_atomic(src, skill_dir / rel)
+                    dst = skill_dir / rel
+                    if dst.is_file() and not dst.is_symlink():
+                        try:
+                            if dst.stat().st_size == src.stat().st_size and _sha256_file(dst) == candidate_hashes[rel]:
+                                continue
+                        except OSError:
+                            pass
+                    self._copy_file_atomic(src, dst)
                 for rel in obsolete:
                     target = skill_dir / rel
                     if target.is_file():
@@ -1437,6 +1715,7 @@ class WorkbenchUpdater:
                 "progress": self._progress,
                 "targetVersion": self._target_version or (latest_ver if has_update else ""),
                 "message": self._message,
+                "download": dict(self._download_info) if isinstance(self._download_info, dict) else None,
                 "error": self._error,
                 "errorCode": self._error_code,
                 "dirtyFiles": dirty,

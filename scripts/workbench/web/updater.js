@@ -373,12 +373,20 @@
       const restartDesc = d.restartMode === 'systemd'
         ? '服务优雅退出由 systemd 自动拉起，页面正在轮询等待新版本就绪…'
         : '服务正在自动重启，页面正在轮询等待新版本就绪…';
+      const step1DefaultDesc = latest?.codeZipName
+        ? `优先拉取轻量代码包 ${latest.codeZipName}（${latest.codeZipSizeLabel || '约 0.9 MB'}）并核对 SHA256SUMS 与静态资源复用校验`
+        : `拉取 ${latest?.zipName || '官方正式包'} 并核对 SHA256SUMS 与配置架构兼容性`;
       const steps = [
-        { n: 1, title: '下载并校验正式发行包', desc: `拉取 ${latest?.zipName || '官方正式包'} 并核对 SHA256SUMS 与配置架构兼容性` },
+        { n: 1, title: '下载并校验正式发行包', desc: (activeStep === 1 && d.message) ? d.message : step1DefaultDesc },
         { n: 2, title: '锁定新任务并备份当前版本', desc: `二次核验无活跃任务，备份 v${curVer} 至 .montage/updates/backups/` },
         { n: 3, title: '原子替换运行代码并逐文件核验', desc: '仅替换发行运行文件，完整保留配置、数据库、素材与成品' },
         { n: 4, title: '重启工作台并自动等待重连', desc: restartDesc },
       ];
+      const liveHint = UPD_STATE.reconnectTimedOut
+        ? '等待服务恢复超时（超过 90 秒）。请尝试手动刷新页面，或在服务器查看 .montage/workbench/server.log。'
+        : (activeStep === 1 && d.message)
+          ? d.message
+          : '请保持页面打开（约 15–30 秒）。升级重启后页面将自动刷新，无需重新登录。';
       body.innerHTML = `
         <div class="upd-release-card">
           <div class="upd-ver-line">
@@ -388,9 +396,7 @@
             <span class="badge">升级进行中 ${pct}%</span>
           </div>
           <div class="upd-progress-bar"><span style="width:${pct}%"></span></div>
-          <p class="subtle" style="margin:10px 0 0">${UPD_STATE.reconnectTimedOut
-            ? '等待服务恢复超时（超过 90 秒）。请尝试手动刷新页面，或在服务器查看 .montage/workbench/server.log。'
-            : '请保持页面打开（约 15–30 秒）。升级重启后页面将自动刷新，无需重新登录。'}</p>
+          <p class="subtle" style="margin:10px 0 0">${E(liveHint)}</p>
         </div>
         ${UPD_STATE.reconnectTimedOut ? `
           <div class="upd-callout warn">
@@ -535,7 +541,9 @@
         </div>
         <div class="upd-release-meta">
           ${latest.publishedAt ? `<span>发布时间：${E(formatIsoDate(latest.publishedAt))}</span>` : ''}
-          ${latest.zipSizeLabel ? `<span>包大小：${E(latest.zipSizeLabel)}</span>` : ''}
+          ${latest.codeZipSizeLabel
+            ? `<span>增量更新包：${E(latest.codeZipSizeLabel)}${latest.zipSizeLabel ? `（完整包 ${E(latest.zipSizeLabel)}）` : ''}</span>`
+            : (latest.zipSizeLabel ? `<span>包大小：${E(latest.zipSizeLabel)}</span>` : '')}
           <span>SHA-256 校验</span>
           ${latest.htmlUrl ? `<a class="text-button" href="${E(latest.htmlUrl)}" target="_blank" rel="noopener noreferrer" style="min-height:auto;padding:0">GitHub 发布页 ${icon('arrow-up-right')}</a>` : ''}
         </div>
