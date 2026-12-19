@@ -55,15 +55,59 @@ jobs:
 
           sys.path.insert(0, str(root / "scripts" / "workbench"))
           sys.path.insert(0, str(root / "scripts"))
-          for mod in ("project_config", "server", "auth", "updater"):
+          for mod in ("project_config", "server", "auth", "updater", "runtime_smoke"):
               __import__(mod)
           print(f"Preflight OK: v{ver}")
           PY
           bash -n scripts/deploy/setup-linux.sh scripts/deploy/remote-deploy.sh
 
+  linux-public-smoke:
+    name: Linux Public Network & Headless Render Smoke
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install FFmpeg & headless Chromium shared libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
+
+      - name: Verify public npm ci with cold cache
+        run: |
+          TMP_NPM="$(mktemp -d)"
+          trap 'rm -rf "$TMP_NPM"' EXIT
+          cp assets/render-project/package.json assets/render-project/package-lock.json "$TMP_NPM/"
+          npm ci --prefix "$TMP_NPM" --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --cache="$TMP_NPM/cache"
+
+      - name: Install pinned HyperFrames 0.9.44 & headless Chromium
+        run: |
+          TMP_HF="/tmp/hf-smoke-runtime"
+          rm -rf "$TMP_HF"
+          mkdir -p "$TMP_HF"
+          npm --prefix "$TMP_HF" install --no-audit --no-fund --registry=https://registry.npmjs.org/ hyperframes@0.9.44
+          "$TMP_HF/node_modules/.bin/hyperframes" browser ensure
+          echo "HYPERFRAMES_PKG=$TMP_HF/node_modules/hyperframes/package.json" >> "$GITHUB_ENV"
+
+      - name: Run strict zero-cost runtime smoke probe
+        run: |
+          python3 scripts/runtime_smoke.py --skill . --strict --browser-timeout 25 --json
+
   deploy:
     name: Deploy to Linux Server (Manual Only)
-    needs: verify
+    needs: [verify, linux-public-smoke]
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch'
     steps:

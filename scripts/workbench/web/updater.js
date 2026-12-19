@@ -377,7 +377,7 @@
         ? `优先拉取轻量代码包 ${latest.codeZipName}（${latest.codeZipSizeLabel || '约 0.9 MB'}）并核对 SHA256SUMS 与静态资源复用校验`
         : `拉取 ${latest?.zipName || '官方正式包'} 并核对 SHA256SUMS 与配置架构兼容性`;
       const steps = [
-        { n: 1, title: '下载并校验正式发行包', desc: (activeStep === 1 && d.message) ? d.message : step1DefaultDesc },
+        { n: 1, title: '下载校验并验证本机渲染环境', desc: (activeStep === 1 && d.message) ? d.message : step1DefaultDesc },
         { n: 2, title: '锁定新任务并备份当前版本', desc: `二次核验无活跃任务，备份 v${curVer} 至 .montage/updates/backups/` },
         { n: 3, title: '原子替换运行代码并逐文件核验', desc: '仅替换发行运行文件，完整保留配置、数据库、素材与成品' },
         { n: 4, title: '重启工作台并自动等待重连', desc: restartDesc },
@@ -469,10 +469,17 @@
 
     let guardBlock = '';
     if (d.phase === 'failed' && d.error && d.errorCode !== 'dirty_git') {
+      const isSmoke = d.errorCode === 'smoke_failed';
+      const diag = String(d.smokeDiagnostic || d.lastSmoke?.diagnosticText || '').trim();
       guardBlock += `
-        <div class="upd-callout error">
-          <div class="upd-callout-head">上次升级未完成，原版本 v${E(curVer)} 已保留</div>
-          ${E(d.error)}
+        <div class="upd-callout ${isSmoke ? 'warn' : 'error'}">
+          <div class="upd-callout-head">${isSmoke ? `暂未升级到 v${E(targetVer)}，已自动保留当前可用版本 v${E(curVer)}` : `上次升级未完成，原版本 v${E(curVer)} 已保留`}</div>
+          <p style="margin:6px 0 0">${E(d.error)}</p>
+          ${diag ? `
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="secondary" data-upd-action="copy-smoke-diag">一键复制诊断信息</button>
+            </div>
+          ` : ''}
         </div>
       `;
     }
@@ -604,10 +611,20 @@
           <p class="form-help" style="margin:6px 0 0">上次检查：${E(formatRelativeTime(d?.lastCheckedAt))} · 重启方式：${E(restartLabel)}</p>
         </div>
         <div class="upd-settings-actions">
+          <button type="button" class="secondary" data-upd-action="run-smoke" title="约 5 秒，零付费，验证锁文件、只读权限、无头浏览器出图与 FFmpeg 合成">检测本机渲染环境</button>
           <button type="button" class="secondary" data-upd-action="check-now">立即检查更新</button>
           ${hasUpdate ? `<button type="button" class="primary" data-upd-action="open-drawer">查看更新并升级</button>` : ''}
         </div>
       </div>
+      ${d?.lastSmoke && Array.isArray(d.lastSmoke.checks) && d.lastSmoke.checks.length ? `
+        <div class="upd-callout ${d.lastSmoke.ok ? (d.lastSmoke.severity === 'warning' ? 'warn' : 'ok') : 'error'}" style="margin-top:14px">
+          <div class="upd-callout-head">${E(d.lastSmoke.summary || '本机渲染环境自检结果')}</div>
+          <ul style="margin:8px 0 0;padding-left:18px;font-size:13px;line-height:1.7">
+            ${d.lastSmoke.checks.map(c => `<li><strong>${c.status === 'passed' ? '✓' : c.status === 'warning' ? '!' : '✗'} ${E(c.name)}</strong>：${E(c.detail)}</li>`).join('')}
+          </ul>
+          ${d.lastSmoke.diagnosticText ? `<div style="margin-top:8px"><button type="button" class="secondary" data-upd-action="copy-smoke-diag">复制诊断摘要</button></div>` : ''}
+        </div>
+      ` : ''}
     `;
 
     const historyHtml = history.length ? `
@@ -736,6 +753,36 @@
       closeUpdateDrawer();
       setRoute('settings');
       requestAnimationFrame(() => $('#update-settings-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+      return;
+    }
+    if (act === 'copy-smoke-diag') {
+      const diag = String(UPD_STATE.detail?.smokeDiagnostic || UPD_STATE.detail?.lastSmoke?.diagnosticText || '').trim();
+      if (!diag) {
+        notify('暂无可复制的诊断信息', true);
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(diag);
+        notify('诊断信息已复制，可直接发给技术支持');
+      } catch {
+        window.prompt('请手动复制以下诊断信息：', diag);
+      }
+      return;
+    }
+    if (act === 'run-smoke') {
+      await busy(el, async () => {
+        try {
+          const res = await api('/api/update/smoke', {});
+          if (!UPD_STATE.detail) UPD_STATE.detail = {};
+          UPD_STATE.detail.lastSmoke = res;
+          if (res.diagnosticText) UPD_STATE.detail.smokeDiagnostic = res.diagnosticText;
+          if (UPD_STATE.drawerOpen) renderDrawer();
+          renderSettingsUpdatePanelIfMounted();
+          notify(res.summary || (res.ok ? '本机渲染环境检查通过' : '本机渲染环境检查未通过'), !res.ok);
+        } catch (err) {
+          notify(err.message || '渲染环境检测失败', true);
+        }
+      });
       return;
     }
     if (act === 'check-now') {

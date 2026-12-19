@@ -2547,7 +2547,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/update/start":
                 self.require_perm(actor, "system.upgrade", message="仅超级管理员可执行工作台升级与重启。")
                 try:
-                    return self.reply(202, self.app.updater.start_upgrade(actor, ip=ip))
+                    return self.reply(202, self.app.updater.start_upgrade(actor, ip=ip, skip_smoke=bool(v.get("skipSmoke", False))))
                 except ValueError as exc:
                     code = getattr(exc, "code", "")
                     if code in ("tasks_running", "dirty_git"):
@@ -2558,6 +2558,9 @@ class Handler(BaseHTTPRequestHandler):
                             "dirtyFiles": getattr(exc, "dirty_files", []),
                         })
                     raise
+            if url.path == "/api/update/smoke":
+                self.require_perm(actor, "system.upgrade", message="仅超级管理员可执行本机渲染环境体检。")
+                return self.reply(200, self.app.updater.run_runtime_smoke(strict=False))
             if url.path == "/api/update/schedule":
                 self.require_perm(actor, "system.upgrade", message="仅超级管理员可预约自动升级。")
                 return self.reply(200, self.app.updater.schedule_upgrade(actor, ip=ip))

@@ -139,21 +139,33 @@ _GITHUB_ASSET_HOSTS = frozenset({
 })
 
 
+_DEFAULT_FALLBACK_MIRRORS = (
+    "https://gh-proxy.com",
+    "https://mirror.ghproxy.com",
+)
+
+
 def _candidate_download_urls(url: str) -> list[str]:
-    """Return ordered download URLs: configured mirrors first (comma-separated), then direct official URL."""
-    raw_mirrors = str(os.environ.get("MONTAGE_GITHUB_MIRROR") or "").strip()
-    if not raw_mirrors:
-        return [url]
+    """Return ordered download URLs:
+    - If MONTAGE_GITHUB_MIRROR is configured: configured mirrors first, then direct official URL.
+    - Otherwise for GitHub release assets: official URL first, then public acceleration fallbacks
+      (still strictly SHA256SUMS-verified before any extraction or swap).
+    """
     parsed = urllib.parse.urlsplit(url)
     if parsed.hostname not in _GITHUB_ASSET_HOSTS:
         return [url]
-    candidates: list[str] = []
-    for item in raw_mirrors.split(","):
-        prefix = item.strip().rstrip("/")
-        if prefix:
-            candidates.append(f"{prefix}/{url}")
-    candidates.append(url)
-    return candidates
+    raw_mirrors = str(os.environ.get("MONTAGE_GITHUB_MIRROR") or "").strip()
+    if raw_mirrors:
+        candidates: list[str] = []
+        for item in raw_mirrors.split(","):
+            prefix = item.strip().rstrip("/")
+            if prefix:
+                candidates.append(f"{prefix}/{url}")
+        candidates.append(url)
+        return candidates
+    if str(os.environ.get("MONTAGE_DISABLE_DEFAULT_MIRRORS") or "").strip() == "1":
+        return [url]
+    return [url, *(f"{prefix}/{url}" for prefix in _DEFAULT_FALLBACK_MIRRORS)]
 
 
 def _apply_mirror(url: str) -> str:
@@ -241,6 +253,7 @@ class WorkbenchUpdater:
         self.backups_root = self.updates_root / "backups"
         self.manifest_path = self.updates_root / "installed-manifest.json"
         self.pending_boot_path = self.updates_root / "pending_boot.json"
+        self.smoke_failure_path = self.updates_root / "last-smoke-failure.json"
         self.server_ref = None  # attached by serve()
 
         # In-memory transient runtime state
@@ -253,6 +266,8 @@ class WorkbenchUpdater:
         self._message = ""
         self._error = ""
         self._error_code = ""
+        self._smoke_diagnostic = ""
+        self._last_smoke: dict[str, Any] | None = None
         self._dirty_files: list[str] = []
         self._target_version = ""
         self._download_info: dict[str, Any] | None = None
@@ -811,7 +826,7 @@ class WorkbenchUpdater:
         return self.full_status(include_blockers=True, exclude_current_request=True)
 
     # ---- Trigger Immediate Upgrade ----
-    def start_upgrade(self, actor, *, ip: str = "", from_schedule: bool = False) -> dict[str, Any]:
+    def start_upgrade(self, actor, *, ip: str = "", from_schedule: bool = False, skip_smoke: bool = False) -> dict[str, Any]:
         with self.lock:
             if self._upgrading:
                 return self.full_status(include_blockers=False)
@@ -847,6 +862,7 @@ class WorkbenchUpdater:
             self._message = f"正在下载正式发行包 v{self._target_version}…"
             self._error = ""
             self._error_code = ""
+            self._smoke_diagnostic = ""
             self._dirty_files = []
             self._download_info = None
 
@@ -863,6 +879,7 @@ class WorkbenchUpdater:
         threading.Thread(
             target=self._run_upgrade_worker,
             args=(cur_ver, dict(latest), actor_name),
+            kwargs={"skip_smoke": bool(skip_smoke)},
             daemon=True,
             name="workbench-upgrade-worker",
         ).start()
@@ -921,8 +938,8 @@ class WorkbenchUpdater:
         max_bytes: int = 300 * 1024 * 1024,
         expected_size: int = 0,
         progress_cb=None,
-        max_retries: int = 3,
-        chunk_timeout: int = 30,
+        max_retries: int = 2,
+        chunk_timeout: int = 15,
     ):
         candidates = _candidate_download_urls(url)
         token = str(os.environ.get("MONTAGE_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
@@ -1290,7 +1307,81 @@ class WorkbenchUpdater:
             msg = err_tail[-1] if err_tail else f"exit={res.returncode}"
             raise RuntimeError(f"新版本模块导入预检失败，已中止覆盖：{msg[:240]}")
 
-    def _run_upgrade_worker(self, from_ver: str, latest: dict[str, Any], actor_name: str):
+    def run_runtime_smoke(self, target_dir: Path | None = None, *, strict: bool = False, browser_timeout: float = 20.0) -> dict[str, Any]:
+        """Run zero-cost synthetic runtime smoke probe on target_dir (defaults to current installed skill)."""
+        target = Path(target_dir or self.app.skill).resolve()
+        smoke_script = target / "scripts" / "runtime_smoke.py"
+        if not smoke_script.is_file():
+            return {
+                "ok": True,
+                "skipped": True,
+                "severity": "ok",
+                "summary": "该版本未内置渲染冒烟探针，已跳过",
+                "checks": [],
+                "diagnosticText": "",
+            }
+        cmd = [
+            sys.executable,
+            str(smoke_script),
+            "--skill",
+            str(target),
+            "--project",
+            str(self.app.project),
+            "--browser-timeout",
+            str(browser_timeout),
+            "--json",
+        ]
+        if strict:
+            cmd.append("--strict")
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(45.0, browser_timeout + 30.0),
+            )
+        except subprocess.TimeoutExpired:
+            payload = {
+                "ok": False,
+                "severity": "error",
+                "version": (target / "VERSION").read_text(encoding="utf-8").strip() if (target / "VERSION").is_file() else "",
+                "checkedAt": time.time(),
+                "summary": "本机渲染环境自检整体超时，已中止切换",
+                "failedReasonCode": "smoke_timeout",
+                "failedStep": "整体自检",
+                "checks": [],
+                "diagnosticText": f"本机渲染环境自检整体超过 {int(max(45.0, browser_timeout + 30.0))} 秒未返回。",
+            }
+            with self.lock:
+                self._last_smoke = payload
+            return payload
+
+        raw = (res.stdout or "").strip()
+        parsed: dict[str, Any] | None = None
+        if raw:
+            try:
+                parsed = json.loads(raw[raw.index("{"):])
+            except Exception:
+                parsed = None
+        if not isinstance(parsed, dict):
+            err_tail = ((res.stderr or res.stdout or "").strip().splitlines() or [f"exit={res.returncode}"])[-1]
+            parsed = {
+                "ok": False,
+                "severity": "error",
+                "checkedAt": time.time(),
+                "summary": f"本机渲染环境自检异常退出：{err_tail[:220]}",
+                "failedReasonCode": "smoke_crash",
+                "failedStep": "自检启动",
+                "checks": [],
+                "diagnosticText": (res.stderr or res.stdout or f"exit={res.returncode}")[-1200:],
+            }
+        with self.lock:
+            self._last_smoke = parsed
+        return parsed
+
+    def _run_upgrade_worker(self, from_ver: str, latest: dict[str, Any], actor_name: str, *, skip_smoke: bool = False):
         to_ver = str(latest["version"])
         stage_dir = self.staging_root / f"v{to_ver}-{uuid.uuid4().hex[:8]}"
         backup_dir: Path | None = None
@@ -1422,6 +1513,37 @@ class WorkbenchUpdater:
             except Exception as pre_exc:
                 self._fail_upgrade(from_ver, to_ver, actor_name, str(pre_exc), "preflight_failed")
                 return
+
+            if not skip_smoke and str(os.environ.get("MONTAGE_UPDATE_SKIP_SMOKE") or "").strip() != "1":
+                if (candidate / "scripts" / "runtime_smoke.py").is_file():
+                    with self.lock:
+                        self._progress = 46
+                        self._message = "正在验证新版本本机渲染环境（约 5 秒，不消耗额度）…"
+                    smoke = self.run_runtime_smoke(candidate, strict=False, browser_timeout=20.0)
+                    if not smoke.get("ok"):
+                        diag_text = str(smoke.get("diagnosticText") or "")
+                        self.updates_root.mkdir(parents=True, exist_ok=True)
+                        try:
+                            self.write(self.smoke_failure_path, {
+                                "fromVersion": from_ver,
+                                "toVersion": to_ver,
+                                "at": time.time(),
+                                "smoke": smoke,
+                            })
+                        except OSError:
+                            pass
+                        with self.lock:
+                            self._smoke_diagnostic = diag_text
+                        reason = str(smoke.get("summary") or "本机渲染环境自检未通过")
+                        self._fail_upgrade(
+                            from_ver,
+                            to_ver,
+                            actor_name,
+                            f"切换前本机试渲染未通过（{reason}）。为不影响正常制作视频，已自动取消更新并保留当前可用版本 v{from_ver}。",
+                            "smoke_failed",
+                        )
+                        return
+
             candidate_files = self._collect_relative_files(candidate)
             candidate_hashes = {rel: _sha256_file(p) for rel, p in candidate_files.items()}
 
@@ -1740,6 +1862,8 @@ class WorkbenchUpdater:
                 "download": dict(self._download_info) if isinstance(self._download_info, dict) else None,
                 "error": self._error,
                 "errorCode": self._error_code,
+                "smokeDiagnostic": self._smoke_diagnostic,
+                "lastSmoke": self._last_smoke,
                 "dirtyFiles": dirty,
                 "scheduled": bool(self._scheduled and has_update),
                 "scheduledVersion": self._scheduled_version if (self._scheduled and has_update) else "",

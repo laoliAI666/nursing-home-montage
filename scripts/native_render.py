@@ -12,8 +12,10 @@ import atexit
 import json
 import math
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -29,6 +31,60 @@ _DAEMON_LOCK = threading.Lock()
 _DAEMON_CLIENT: "OverlayDaemonClient | None" = None
 
 
+def _overlay_start_timeout() -> float:
+    try:
+        return max(5.0, float(os.environ.get('MONTAGE_OVERLAY_START_TIMEOUT', '30')))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def _overlay_rpc_timeout() -> float:
+    try:
+        return max(5.0, float(os.environ.get('MONTAGE_OVERLAY_RPC_TIMEOUT', '60')))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != 'nt':
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def _readline_with_timeout(stream, timeout: float) -> tuple[str | None, bool]:
+    """Read one line from a pipe with hard timeout (POSIX + Windows safe)."""
+    box: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            box.put((stream.readline(), None))
+        except BaseException as exc:
+            box.put((None, exc))
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    try:
+        line, err = box.get(timeout=timeout)
+    except queue.Empty:
+        return None, True
+    if err is not None:
+        raise err
+    return line, False
+
+
 class OverlayDaemonClient:
     """Persistent stdin/stdout JSON-RPC client for scripts/overlay_daemon.mjs."""
 
@@ -41,30 +97,39 @@ class OverlayDaemonClient:
     def _start(self) -> None:
         self.close()
         script = SKILL / 'scripts' / 'overlay_daemon.mjs'
+        popen_kw: dict[str, Any] = {
+            'stdin': subprocess.PIPE,
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.PIPE,
+            'text': True,
+            'encoding': 'utf-8',
+            'env': self.env,
+            'bufsize': 1,
+        }
+        if os.name != 'nt':
+            popen_kw['start_new_session'] = True
         proc = subprocess.Popen(
             ['node', str(script), '--daemon', '--pkg', str(self.pkg_path)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding='utf-8',
-            env=self.env,
-            bufsize=1,
+            **popen_kw,
         )
         assert proc.stdout is not None
-        ready_line = proc.stdout.readline()
+        start_timeout = _overlay_start_timeout()
+        ready_line, timed_out = _readline_with_timeout(proc.stdout, start_timeout)
+        if timed_out:
+            _kill_proc_group(proc)
+            raise TimeoutError(f'overlay_daemon 启动握手超过 {int(start_timeout)} 秒未响应，已终止挂起进程')
         if not ready_line:
             err = proc.stderr.read() if proc.stderr else ''
             proc.wait()
             raise RuntimeError(f'overlay_daemon failed to start: {err[-800:]}')
         ready = json.loads(ready_line)
         if not ready.get('ready'):
-            proc.kill()
-            proc.wait()
+            _kill_proc_group(proc)
             raise RuntimeError(f'overlay_daemon unexpected handshake: {ready_line[:200]}')
         self._proc = proc
 
-    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def request(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        rpc_timeout = _overlay_rpc_timeout() if timeout is None else max(1.0, float(timeout))
         with self._lock:
             for attempt in range(2):
                 if self._proc is None or self._proc.poll() is not None:
@@ -73,7 +138,13 @@ class OverlayDaemonClient:
                 try:
                     self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
                     self._proc.stdin.flush()
-                    line = self._proc.stdout.readline()
+                    line, timed_out = _readline_with_timeout(self._proc.stdout, rpc_timeout)
+                    if timed_out:
+                        _kill_proc_group(self._proc)
+                        self.close()
+                        raise TimeoutError(
+                            f'overlay_daemon 执行 {payload.get("cmd", "request")} 超过 {int(rpc_timeout)} 秒未响应，已强制终止挂起浏览器进程'
+                        )
                     if not line:
                         raise BrokenPipeError('overlay_daemon closed stdout')
                     data = json.loads(line)
@@ -103,11 +174,9 @@ class OverlayDaemonClient:
                 proc.terminate()
                 proc.wait(timeout=2)
             except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
+                _kill_proc_group(proc)
+        if proc.poll() is None:
+            _kill_proc_group(proc)
         for fh in (proc.stdin, proc.stdout, proc.stderr):
             if fh is not None:
                 try:
@@ -277,11 +346,29 @@ def ensure_overlays(job: Path, cfg: dict[str, Any] | None = None) -> tuple[Path,
         except Exception:
             shutdown_overlay_daemon()
     if not used_daemon:
-        run(
-            ['node', SKILL / 'scripts' / 'overlay_daemon.mjs', '--mode', 'rasterize',
-             '--job', job, '--out', cache_dir, '--pkg', pkg],
-            env=env,
+        oneshot_timeout = max(30.0, _overlay_rpc_timeout())
+        popen_kw: dict[str, Any] = {
+            'env': env,
+            'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.PIPE,
+            'text': True,
+            'encoding': 'utf-8',
+        }
+        if os.name != 'nt':
+            popen_kw['start_new_session'] = True
+        proc = subprocess.Popen(
+            ['node', str(SKILL / 'scripts' / 'overlay_daemon.mjs'), '--mode', 'rasterize',
+             '--job', str(job), '--out', str(cache_dir), '--pkg', str(pkg)],
+            **popen_kw,
         )
+        try:
+            out_s, err_s = proc.communicate(timeout=oneshot_timeout)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            raise TimeoutError(f'overlay_daemon 一次性光栅化超过 {int(oneshot_timeout)} 秒未响应，已强制终止挂起进程')
+        if proc.returncode:
+            raise RuntimeError(str(err_s)[-3500:] + '\n' + str(out_s)[-1500:])
 
     manifest = read(manifest_path)
     manifest['fingerprint'] = fp
