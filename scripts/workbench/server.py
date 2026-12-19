@@ -3264,14 +3264,14 @@ class Handler(BaseHTTPRequestHandler):
                             effective_seek = None
                         if effective_seek is None:
                             effective_seek = 0.3
-                    cmd = ["ffmpeg", "-v", "error", "-y"]
+                    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
                     if asset["kind"] == "video" and effective_seek is not None and effective_seek > 0:
                         cmd += ["-ss", f"{effective_seek:.2f}"]
-                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", "-q:v", "6", str(thumb)]
+                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", "-threads", "1", "-q:v", "6", str(thumb)]
                     run_command(cmd, capture_output=True, timeout=30)
                     # Fallback to first frame if seeking past EOF or odd container failed to emit a frame.
                     if asset["kind"] == "video" and (not thumb.is_file() or thumb.stat().st_size == 0):
-                        fallback_cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", "-q:v", "6", str(thumb)]
+                        fallback_cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", "-threads", "1", "-q:v", "6", str(thumb)]
                         run_command(fallback_cmd, capture_output=True, timeout=30)
                 return self.file(thumb)
             raise ValueError("不支持这种素材预览")

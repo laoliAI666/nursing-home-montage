@@ -45,8 +45,11 @@ def sha(p):
 
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 def project_root():return pc.root()
-def run(args,cwd=None,check=True,binary=False,env=None):
-    result=subprocess.run(list(map(str,args)),cwd=cwd,capture_output=True,text=not binary,encoding=None if binary else "utf-8",env=env)
+def run(args,cwd=None,check=True,binary=False,env=None,preexec_fn=None):
+    kwargs = {'cwd': cwd, 'capture_output': True, 'text': not binary, 'encoding': None if binary else "utf-8", 'env': env}
+    if preexec_fn is not None and os.name == 'posix':
+        kwargs['preexec_fn'] = preexec_fn
+    result=subprocess.run(list(map(str,args)),**kwargs)
     if check and result.returncode:raise RuntimeError(str(result.stderr)[-3500:]+'\n'+str(result.stdout)[-1500:])
     return result
 def probe(path):

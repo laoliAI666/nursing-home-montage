@@ -41,7 +41,11 @@ def _preview_executor() -> ThreadPoolExecutor:
     global _PREVIEW_EXECUTOR
     with _LOCKS_GUARD:
         if _PREVIEW_EXECUTOR is None:
-            _PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="media-preview")
+            from transcode_guard import background_transcode_concurrency
+            _PREVIEW_EXECUTOR = ThreadPoolExecutor(
+                max_workers=background_transcode_concurrency(),
+                thread_name_prefix="media-preview",
+            )
         return _PREVIEW_EXECUTOR
 
 
@@ -313,7 +317,12 @@ def ensure_video_preview(
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4")
         try:
-            threads = str(max(1, min(4, (os.cpu_count() or 2) // 2 or 1)))
+            from transcode_guard import (
+                background_ffmpeg_threads,
+                background_transcode_slot,
+                low_priority_preexec,
+            )
+            threads = str(background_ffmpeg_threads())
             vf = f"scale='min({int(max_width)},iw)':-2:flags=fast_bilinear"
             cmd = [
                 "ffmpeg", "-v", "error", "-y",
@@ -335,7 +344,12 @@ def ensure_video_preview(
                 "-movflags", "+faststart",
                 str(tmp),
             ]
-            res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            run_kwargs: dict = {"capture_output": True, "timeout": timeout}
+            preexec = low_priority_preexec()
+            if preexec is not None:
+                run_kwargs["preexec_fn"] = preexec
+            with background_transcode_slot():
+                res = subprocess.run(cmd, **run_kwargs)
             if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
                 return None
             # Only adopt preview when it genuinely saves traffic (at least 10% smaller than source)

@@ -22,7 +22,7 @@ class MaterialPreparation:
         self.threads = {}
         self.active_runs = {}
         self._pending_rerun = set()
-        self._mezz_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mezz-prep")
+        self._mezz_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mezz-prep")
         self._mezz_inflight = set()
         self._mezz_lock = threading.Lock()
 
@@ -38,7 +38,12 @@ class MaterialPreparation:
         def _build():
             try:
                 from native_render import ensure_mezzanine
-                ensure_mezzanine(Path(stored), project_dir=self.app.project, asset_sha=asset_sha)
+                ensure_mezzanine(
+                    Path(stored),
+                    project_dir=self.app.project,
+                    asset_sha=asset_sha,
+                    background=True,
+                )
             except Exception:
                 pass
             finally:
@@ -480,7 +485,10 @@ class MaterialPreparation:
 
         analyzer_version = "inventory-v3-" + workflow.sha(Path(workflow.__file__))
         details, _, content_hash = cache.material(stored, analyze, analyzer_version)
-        if details.get("needsTranscode"):
+        # Only convert incompatible still photos (HEIC/HEIF) during institution prep.
+        # Rotated videos are autorotated directly by FFmpeg during frame extraction and
+        # only normalized on demand during build_job when actually selected for rendering.
+        if details.get("needsTranscode") and details.get("kind") != "video":
             from media_normalize import ensure_compatible_media
             norm_cache = self.app.pc.directory() / "cache" / "normalized-media"
             try:
@@ -708,13 +716,6 @@ class MaterialPreparation:
                     probed[asset["id"]] = (stored, details)
                     if asset["kind"] == "video":
                         self._enqueue_mezzanine(stored, asset.get("sha256"))
-                        try:
-                            from media_variants import schedule_video_preview
-                            sha_tag = str(asset.get("sha256") or asset["id"])[:12]
-                            preview_dst = self.app.library.path(ident).parent / "previews" / f"{asset['id']}_{sha_tag}.mp4"
-                            schedule_video_preview(stored, preview_dst)
-                        except Exception:
-                            pass
 
                 state_lock = threading.Lock()
 

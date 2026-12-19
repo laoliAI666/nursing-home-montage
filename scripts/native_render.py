@@ -342,13 +342,22 @@ def _cover_crop_params(dw: int, dh: int, position_y: float = 50.0, target_w: int
     return sw, sh, cx, cy
 
 
-def ensure_mezzanine(asset_path: Path, *, project_dir: Path | None = None, asset_sha: str | None = None) -> Path | None:
+def ensure_mezzanine(
+    asset_path: Path,
+    *,
+    project_dir: Path | None = None,
+    asset_sha: str | None = None,
+    background: bool = False,
+    threads: int | None = None,
+) -> Path | None:
     """Build or reuse a fast-decode 1080x1920@30fps H.264 Mezzanine master for heavy/non-standard videos.
 
     Only applies when source aspect ratio is not ultra-tall (dh/dw <= 1920/1080 + 0.02),
     so vertical object-position (positionY) has zero crop difference across shots.
     """
     if os.environ.get('MONTAGE_DISABLE_MEZZANINE') == '1':
+        return None
+    if background and os.environ.get('MONTAGE_PREP_PREBUILD_MEZZANINE') == '0':
         return None
     asset_path = Path(asset_path).resolve()
     if asset_path.suffix.lower() not in VIDEO_EXTS or not asset_path.is_file():
@@ -363,8 +372,10 @@ def ensure_mezzanine(asset_path: Path, *, project_dir: Path | None = None, asset
     # Ultra-tall clips depend on per-shot positionY; skip shared mezzanine.
     if (dh / float(dw)) > (1920.0 / 1080.0 + 0.02):
         return None
-    # Pre-transcode all non-native 1080x1920@30fps H.264 clips by default so render avoids live scaling.
-    heavy_only = os.environ.get('MONTAGE_MEZZANINE_HEAVY_ONLY') == '1'
+    # Background prep only pre-transcodes heavy assets (HEVC/rotated/>1080p/non-30fps) by default
+    # so importing/organizing standard 720p H.264 libraries does not spike CPU.
+    heavy_env = os.environ.get('MONTAGE_MEZZANINE_HEAVY_ONLY')
+    heavy_only = (heavy_env != '0') if background else (heavy_env == '1')
     needs_mezz = (
         info['codec'] not in ('h264',)
         or info['rotation'] != 0
@@ -385,20 +396,32 @@ def ensure_mezzanine(asset_path: Path, *, project_dir: Path | None = None, asset
     if mezz_path.is_file() and mezz_path.stat().st_size > 1024:
         return mezz_path
 
+    from transcode_guard import (
+        background_ffmpeg_threads,
+        background_transcode_slot,
+        low_priority_preexec,
+    )
+
     mezz_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = mezz_dir / f'.{key[:24]}.{os.getpid()}.tmp.mp4'
+    tmp_path = mezz_dir / f'.{key[:24]}.{os.getpid()}.{threading.get_ident()}.tmp.mp4'
     sw, sh, cx, cy = _cover_crop_params(dw, dh, 50.0)
     vf = f'fps=30,scale={sw}:{sh}:flags=lanczos,crop=1080:1920:{cx}:{cy},setsar=1,format=yuv420p'
+    ffmpeg_threads = int(threads) if (threads is not None and threads > 0) else background_ffmpeg_threads()
     cmd = [
-        'ffmpeg', '-y', '-v', 'error', '-i', str(asset_path),
+        'ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', str(asset_path),
         '-an', '-vf', vf,
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16',
         '-g', '30', '-keyint_min', '30',
+        '-threads', str(max(1, ffmpeg_threads)),
         '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
         '-movflags', '+faststart',
         str(tmp_path),
     ]
-    r = run(cmd, check=False)
+    if background:
+        with background_transcode_slot():
+            r = run(cmd, check=False, preexec_fn=low_priority_preexec())
+    else:
+        r = run(cmd, check=False)
     if r.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 1024:
         try:
             tmp_path.replace(mezz_path)
@@ -443,9 +466,17 @@ def _build_mezzanine_map(job: Path, shots: list[dict[str, Any]], *, proj_root: P
     })
     if not unique_vids:
         return {}
-    with ThreadPoolExecutor(max_workers=min(4, len(unique_vids))) as pool:
+    cpus = max(1, os.cpu_count() or 2)
+    workers = min(max(1, min(4, cpus // 2 or 1)), len(unique_vids))
+    per_worker_threads = max(1, min(4, cpus // workers))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         res_list = list(pool.map(
-            lambda p: ensure_mezzanine(Path(p), project_dir=root, asset_sha=sha_map.get(p)),
+            lambda p: ensure_mezzanine(
+                Path(p),
+                project_dir=root,
+                asset_sha=sha_map.get(p),
+                threads=per_worker_threads,
+            ),
             unique_vids,
         ))
     return dict(zip(unique_vids, res_list))

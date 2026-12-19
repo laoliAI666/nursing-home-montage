@@ -16,17 +16,47 @@ VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"})
 TEXT_EXTS = frozenset({".txt", ".md", ".docx", ".pdf"})
 ALL_MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS | TEXT_EXTS
 LOW_RES_SHORT_EDGE = 720
+NORMALIZED_MAX_LONG_EDGE = 1920
+NORMALIZED_MAX_SHORT_EDGE = 1080
 
 
-def _run_cmd(args: list[str], *, timeout: int = 180) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [str(x) for x in args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+def _compute_normalized_scale(disp_w: int, disp_h: int) -> tuple[int, int] | None:
+    """Downscale >1080p rotated sources to match 1080x1920 delivery ceiling and avoid 4K CPU transcodes."""
+    if disp_w <= 0 or disp_h <= 0:
+        return None
+    raw_limit = os.environ.get("MONTAGE_NORMALIZE_MAX_LONG_EDGE")
+    if raw_limit is not None:
+        try:
+            max_long = int(raw_limit.strip())
+        except ValueError:
+            max_long = NORMALIZED_MAX_LONG_EDGE
+        if max_long <= 0:
+            return None
+        max_short = max(2, int(round(max_long * 9.0 / 16.0)))
+    else:
+        max_long = NORMALIZED_MAX_LONG_EDGE
+        max_short = NORMALIZED_MAX_SHORT_EDGE
+    long_edge = max(disp_w, disp_h)
+    short_edge = min(disp_w, disp_h)
+    if long_edge <= max_long and short_edge <= max_short:
+        return None
+    ratio = min(max_long / float(long_edge), max_short / float(short_edge))
+    out_w = max(2, int(round((disp_w * ratio) / 2.0)) * 2)
+    out_h = max(2, int(round((disp_h * ratio) / 2.0)) * 2)
+    return out_w, out_h
+
+
+def _run_cmd(args: list[str], *, timeout: int = 180, preexec_fn=None) -> subprocess.CompletedProcess:
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if preexec_fn is not None and os.name == "posix":
+        kwargs["preexec_fn"] = preexec_fn
+    return subprocess.run([str(x) for x in args], **kwargs)
 
 
 def ffprobe_json(path: Path) -> dict:
@@ -149,11 +179,23 @@ def _convert_heif_to_jpg(src: Path, dst: Path) -> Path:
 
 
 def _normalize_rotated_video(src: Path, dst: Path, expected_w: int = 0, expected_h: int = 0) -> Path:
+    from transcode_guard import (
+        background_ffmpeg_threads,
+        background_transcode_slot,
+        low_priority_preexec,
+    )
+
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.mp4")
     try:
         meta = ffprobe_json(src)
+        src_info = probe_media_details(src, meta)
         has_audio = any(s.get("codec_type") == "audio" for s in meta.get("streams", []))
+        scale_dims = _compute_normalized_scale(
+            int(src_info.get("width") or expected_w or 0),
+            int(src_info.get("height") or expected_h or 0),
+        )
+        threads = str(background_ffmpeg_threads())
         cmd = [
             "ffmpeg", "-nostdin", "-y", "-v", "error",
             "-i", str(src),
@@ -163,15 +205,19 @@ def _normalize_rotated_video(src: Path, dst: Path, expected_w: int = 0, expected
             cmd += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k"]
         else:
             cmd += ["-an"]
+        if scale_dims is not None:
+            cmd += ["-vf", f"scale={scale_dims[0]}:{scale_dims[1]}:flags=lanczos"]
         # ffmpeg autorotates pixels by default; clear rotation metadata so downstream players/Chromium match pixels.
         cmd += [
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
             "-pix_fmt", "yuv420p",
+            "-threads", threads,
             "-metadata:s:v:0", "rotate=0",
             "-movflags", "+faststart",
             str(tmp),
         ]
-        res = _run_cmd(cmd, timeout=300)
+        with background_transcode_slot():
+            res = _run_cmd(cmd, timeout=300, preexec_fn=low_priority_preexec())
         if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
             raise RuntimeError(f"旋转视频校正失败：{src.name}（{(res.stderr or '').strip()[:300]}）")
         out_info = probe_media_details(tmp)
