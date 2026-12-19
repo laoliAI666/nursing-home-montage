@@ -58,7 +58,9 @@ function referenceCard(x) {
     institutionName: x.name,
     personName: '税嘉',
     video: '/media/reference/video',
+    videoPreview: '/media/reference/preview',
     cover: state.reference.cover,
+    coverThumb: state.reference.cover,
     package: '',
   };
   const inlineTrigger = workPlayerTriggerAttrs(meta, 'play-work-inline');
@@ -76,12 +78,15 @@ function completedCards(tasks) {
       institutionName: t.institutionName || '未关联机构',
       personName: r.personName || t.personName || '',
       video: r.video,
+      videoPreview: r.videoPreview || '',
       cover: r.cover,
+      coverThumb: r.coverThumb || '',
       package: r.package,
     };
     const inlineTrigger = workPlayerTriggerAttrs(meta, 'play-work-inline');
     const modalTrigger = workPlayerTriggerAttrs(meta, 'play-work');
-    const artwork = r.deletionPending ? `<div class="work-art">${icon('video')}</div>` : `<div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(r.title)}">${r.cover?`<img src="${E(r.cover)}" alt="${E(r.title)}封面" loading="lazy">`:icon('video')}<span class="play-button">${icon('play')}</span></button></div>`;
+    const coverDisplay = r.coverThumb || r.cover;
+    const artwork = r.deletionPending ? `<div class="work-art">${icon('video')}</div>` : `<div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(r.title)}">${coverDisplay?`<img src="${E(coverDisplay)}" alt="${E(r.title)}封面" loading="lazy">`:icon('video')}<span class="play-button">${icon('play')}</span></button></div>`;
     const actions = r.deletionPending ? '' : `${editActions(t.id,r.index)}<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a>`;
     return `<article class="work-card">${artwork}<h2>${r.deletionPending ? E(r.title) : `<button type="button" class="work-title-trigger" ${modalTrigger}>${E(r.title)}</button>`}</h2><p>${E(t.institutionName||'未关联机构')} · ${E(r.personName||t.personName)} · ${r.deletionPending?'删除待完成':dateText(t.updated)}</p><div class="work-card-actions">${actions}${deleteProductButton(t,r)}</div></article>`;
   })).join('');
@@ -122,7 +127,7 @@ const originalTaskRender=renderTask;
 renderTask=function(){originalTaskRender();const t=state.tasks.find(t=>t.id===selectedTask);if(!t)return;const back=$('.back-link');if(back){back.href='#tasks';back.innerHTML=icon('arrow-right')+' 返回制作任务';}if(t.institutionId){const topEl=$('.detail-top');const instExists=!!findInstitution(t.institutionId);const instBadge=instExists?`<a href="#institution/${E(t.institutionId)}">${icon('folder')}${E(t.institutionName)}</a>`:`<span>${icon('folder')}${E(t.institutionName||'原机构')}（资料已删）</span>`;topEl.insertAdjacentHTML('afterend',`<div class="task-institution-context">${instBadge}<span>${t.institutionRevision?'使用资料第 '+t.institutionRevision+' 版':t.kind==='revision'?'沿用原工程资料':'历史任务 · 资料版本未记录'}${t.materialSnapshot?.length?' · '+t.materialSnapshot.length+' 个素材':' · 资料已固定到本次任务'}</span></div>`);}};
 const originalPreviewRender=renderPreview;
 renderPreview=function(){originalPreviewRender();const id=location.hash.split('/')[2];if(location.hash.startsWith('#preview/reference/')&&findInstitution(id)){const back=$('.back-link');if(back){back.href='#institution/'+id+'/results';back.innerHTML=icon('arrow-right')+' 返回机构成品';}}};
-async function renderAsset() {const parts=location.hash.slice(1).split('/'),iid=parts[1],aid=parts[2];main.innerHTML='<p class="subtle">正在读取素材…</p>';try{const inst=await getInstitution(iid),a=inst.assets.find(a=>a.id===aid);if(!a)throw new Error('这个素材版本已更新，请返回机构资料查看当前版本');if(route!=='asset')return;main.innerHTML=`<a class="back-link" href="#institution/${iid}">${icon('arrow-right')} 返回机构素材</a>${heading(E(a.name),E(inst.name)+' · '+bytesText(a.bytes)+' · 第 '+a.version+' 版',`<a class="secondary" href="${E(a.url)}" target="_blank" rel="noreferrer">打开原文件 ${icon('arrow-up-right')}</a>`)}${a.kind==='video'?`<div class="asset-view"><video src="${E(a.url)}" controls playsinline preload="metadata"></video></div>`:a.kind==='image'?`<div class="asset-view"><img src="${E(a.url)}" alt="${E(a.name)}"></div>`:`<article class="panel document-preview"><h2>文档内容</h2><div id="document-text" class="document-text">正在读取文字…</div></article>`}`;if(a.kind==='text'){try{const r=await api(a.textUrl);if($('#document-text'))$('#document-text').textContent=r.text||'这份文档没有可读取的文字。可以打开原文件查看。';}catch(err){if($('#document-text'))$('#document-text').textContent='暂时无法提取文字：'+err.message+'。请使用“打开原文件”查看。';}}}catch(err){main.innerHTML=emptyState('素材暂时无法打开',E(err.message),`<a class="secondary" href="#institution/${E(iid)}">返回机构资料</a>`);}}
+async function renderAsset() {const parts=location.hash.slice(1).split('/'),iid=parts[1],aid=parts[2];main.innerHTML='<p class="subtle">正在读取素材…</p>';try{const inst=await getInstitution(iid),a=inst.assets.find(a=>a.id===aid);if(!a)throw new Error('这个素材版本已更新，请返回机构资料查看当前版本');if(route!=='asset')return;main.innerHTML=`<a class="back-link" href="#institution/${iid}">${icon('arrow-right')} 返回机构素材</a>${heading(E(a.name),E(inst.name)+' · '+bytesText(a.bytes)+' · 第 '+a.version+' 版',`<a class="secondary" href="${E(a.url)}" target="_blank" rel="noreferrer">打开原文件 ${icon('arrow-up-right')}</a>`)}${a.kind==='video'?`<div class="asset-view"><video src="${E(a.previewUrl||a.url)}" ${a.thumbnail?`poster="${E(a.thumbnail)}"`:''} controls playsinline preload="metadata"></video></div>`:a.kind==='image'?`<div class="asset-view"><img src="${E(a.url)}" alt="${E(a.name)}"></div>`:`<article class="panel document-preview"><h2>文档内容</h2><div id="document-text" class="document-text">正在读取文字…</div></article>`}`;if(a.kind==='text'){try{const r=await api(a.textUrl);if($('#document-text'))$('#document-text').textContent=r.text||'这份文档没有可读取的文字。可以打开原文件查看。';}catch(err){if($('#document-text'))$('#document-text').textContent='暂时无法提取文字：'+err.message+'。请使用“打开原文件”查看。';}}}catch(err){main.innerHTML=emptyState('素材暂时无法打开',E(err.message),`<a class="secondary" href="#institution/${E(iid)}">返回机构资料</a>`);}}
 function render() {if(!state)return;const parts=(location.hash.slice(1)||'library').split('/');route=parts[0];selectedTask=parts[1];if(!labels[route])route='library';updateChrome();const count=$('#task-count');if(count)count.textContent=state.tasks.filter(t=>!['completed','partial','accepted','cancelled','timed_out'].includes(t.status)).length;const handlers={library:renderLibrary,institution:renderInstitution,'institution-new':renderInstitutionNew,asset:renderAsset,tasks:renderTasks,create:renderCreate,works:renderWorks,people:renderPeople,settings:renderSettings,onboarding:renderOnboarding,task:renderTask,preview:renderPreview};handlers[route]();}
 async function refresh(paint=true,force=false) {
   if(refreshing){

@@ -1587,14 +1587,23 @@ class App:
         if state.get('sha256')!=digest or verify.get('sha256')!=digest:
             raise ValueError('实际视频与核验记录不一致，请重新核验')
         if record.get('mode') == 'workspace':
+            from media_variants import find_cover_file
             folder = job.parent/'交付产物'
             if Path(record['folder']) != folder or folder.resolve() != folder.absolute():
                 raise ValueError('交付产物目录与任务不一致')
+            deliv_cover = find_cover_file(folder)
+            cover_ok = deliv_cover is not None and deliv_cover.is_file() and not deliv_cover.is_symlink() and deliv_cover.stat().st_size > 0
+            if cover_ok:
+                rec_cover_sha = record.get('coverSha256')
+                if rec_cover_sha:
+                    cover_ok = file_digest(deliv_cover) == rec_cover_sha
+                elif deliv_cover.name == 'cover.png' and (job / 'cover.png').is_file():
+                    cover_ok = file_digest(deliv_cover) == file_digest(job / 'cover.png')
             if (not all((folder/name).is_file() and not (folder/name).is_symlink()
-                    for name in ('final.mp4','cover.png','发布文案.txt'))
+                    for name in ('final.mp4','发布文案.txt'))
+                    or not cover_ok
                     or record.get('videoSha256') != digest
-                    or not ((folder/'final.mp4').samefile(video) or file_digest(folder/'final.mp4') == digest)
-                    or file_digest(folder/'cover.png') != file_digest(job/'cover.png')):
+                    or not ((folder/'final.mp4').samefile(video) or file_digest(folder/'final.mp4') == digest)):
                 raise ValueError('交付产物缺失或与已核验工程不一致')
         elif not list((job/'delivery').glob('*.zip')):
             raise ValueError('工程尚未完成交付打包')
@@ -1657,7 +1666,17 @@ class App:
                 continue
             if arch_p:
                 ver = arch_p.get('version') or 'original'
-                result.update({kind: f"/media/archive/{t['id']}/{i}/{ver}/{kind}" for kind in ('video', 'cover', 'package')})
+                hashes = arch_p.get('sha256') or {}
+                bust = int(arch_p.get('coverUpdatedAt') or t.get('updated') or 0)
+                v_tag = (hashes.get('final.mp4') or '')[:12] or (str(bust) if bust else '')
+                c_tag = (hashes.get('cover.jpg') or hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
+                vq = f'?v={v_tag}' if v_tag else ''
+                cq = f'?v={c_tag}' if c_tag else ''
+                result['video'] = f"/media/archive/{t['id']}/{i}/{ver}/video{vq}"
+                result['videoPreview'] = f"/media/archive/{t['id']}/{i}/{ver}/preview{vq}"
+                result['cover'] = f"/media/archive/{t['id']}/{i}/{ver}/cover{cq}"
+                result['coverThumb'] = f"/media/archive/{t['id']}/{i}/{ver}/cover-thumb{cq}"
+                result['package'] = f"/media/archive/{t['id']}/{i}/{ver}/package"
                 result['currentVersion'] = ver
                 result['source'] = 'archive'
                 if arch_p.get('duration') is not None:
@@ -1668,13 +1687,21 @@ class App:
                     result['reviewNotices'] = arch_p['reviewNotices']
                 results.append(result)
                 continue
-            for kind, file in (("video", job / "final.mp4"), ("cover", job / "cover.png"), ("package", next(iter((job / "delivery").glob("*.zip")), job / "not-ready.zip"))):
+            from media_variants import find_cover_file
+            job_cover = find_cover_file(job) or (job / "cover.png")
+            for kind, file in (("video", job / "final.mp4"), ("cover", job_cover), ("package", next(iter((job / "delivery").glob("*.zip")), job / "not-ready.zip"))):
                 if file.is_file() and (kind != "video" or ready):
                     result[kind] = f"/media/task/{t['id']}/{i}/{kind}"
+            if "cover" in result:
+                result["coverThumb"] = f"/media/task/{t['id']}/{i}/cover-thumb"
+            if "video" in result:
+                result["videoPreview"] = f"/media/task/{t['id']}/{i}/preview"
             if any(k in result for k in ("video", "cover", "package")):
                 if ready:
                     edition = read(self.edits.root / t['id'] / str(i) / 'current.json', {}).get('version', 'original')
                     result.update({kind: f"/media/video/{t['id']}/{i}/{kind}?version={edition}" for kind in ('video','cover','package')})
+                    result['videoPreview'] = f"/media/video/{t['id']}/{i}/preview?version={edition}"
+                    result['coverThumb'] = f"/media/video/{t['id']}/{i}/cover-thumb?version={edition}"
                     result['currentVersion'] = edition
                     result['source'] = 'task'
                     verify_info = read(job / 'verification.json', {})
@@ -3099,7 +3126,13 @@ class Handler(BaseHTTPRequestHandler):
                 product = self.app.archive.workspace_media(parts[3],int(parts[4]),parts[5])
                 if product is not None:
                     return self.package_file(*product)
-            return self.file(self.app.archive.media(parts[3],int(parts[4]),parts[5],parts[6]),download=parts[6] in ('cover','package') or bool(query.get('download')))
+            media_path = self.app.archive.media(parts[3],int(parts[4]),parts[5],parts[6])
+            is_fallback_preview = (parts[6] == 'preview' and Path(media_path).name != 'preview.mp4')
+            return self.file(
+                media_path,
+                download=(parts[6] == 'package') or bool(query.get('download')),
+                cacheable_override=False if is_fallback_preview else None,
+            )
         if parts[2]=='music' and len(parts)==4:
             _,path=self.app.music.track(parts[3])
             return self.file(path)
@@ -3130,7 +3163,12 @@ class Handler(BaseHTTPRequestHandler):
                         if product is not None:
                             return self.package_file(*product)
                     path = self.app.archive.media(parts[3], int(parts[4]), ver_key, parts[5])
-                    return self.file(path, download=parts[5] in ('package','cover') or bool(query.get('download')))
+                    is_fallback_preview = (parts[5] == 'preview' and Path(path).name != 'preview.mp4')
+                    return self.file(
+                        path,
+                        download=(parts[5] == 'package') or bool(query.get('download')),
+                        cacheable_override=False if is_fallback_preview else None,
+                    )
                 except ValueError:
                     pass
             if parts[5] == 'package':
@@ -3138,7 +3176,12 @@ class Handler(BaseHTTPRequestHandler):
                 if product is not None:
                     return self.package_file(*product)
             path = self.app.edits.media(parts[3],int(parts[4]),parts[5],version)
-            return self.file(path, download=parts[5] in ('package','cover') or bool(query.get('download')))
+            is_fallback_preview = (parts[5] == 'preview' and not Path(path).name.endswith('preview.mp4'))
+            return self.file(
+                path,
+                download=(parts[5] == 'package') or bool(query.get('download')),
+                cacheable_override=False if is_fallback_preview else None,
+            )
         if parts[2] == "library" and len(parts) == 6:
             ident, aid, kind = parts[3:]
             asset, path = self.app.library.asset(ident, aid)
@@ -3152,6 +3195,15 @@ class Handler(BaseHTTPRequestHandler):
                     view_path = path
             if kind == "file":
                 return self.file(view_path)
+            if kind == "preview" and asset["kind"] == "video":
+                from media_variants import get_ready_video_preview, schedule_video_preview
+                sha_tag = str(asset.get("sha256") or aid)[:12]
+                preview_dst = self.app.library.path(ident).parent / "previews" / f"{aid}_{sha_tag}.mp4"
+                ready = get_ready_video_preview(view_path, preview_dst)
+                if ready is not None:
+                    return self.file(ready)
+                schedule_video_preview(view_path, preview_dst)
+                return self.file(view_path, cacheable_override=False)
             if kind == "thumb" and asset["kind"] in ("image", "video"):
                 query = parse_qs(urlsplit(self.path).query)
                 seek_sec = None
@@ -3236,6 +3288,10 @@ class Handler(BaseHTTPRequestHandler):
             video = Path(baseline.get("path", ""))
             if parts[3] == "video":
                 return self.file(self.app.edits.media('reference',0,'video'), download=bool(parse_qs(urlsplit(self.path).query).get("download")))
+            if parts[3] == "preview":
+                ref_path = self.app.edits.media('reference', 0, 'preview')
+                is_fallback = not Path(ref_path).name.endswith('preview.mp4')
+                return self.file(ref_path, cacheable_override=False if is_fallback else None)
             if parts[3] == "cover" and video.is_file():
                 cover = self.app.data / "reference-cover.jpg"
                 if not cover.is_file():
@@ -3254,16 +3310,28 @@ class Handler(BaseHTTPRequestHandler):
                     product = self.app.archive.workspace_media(t['id'], index, cur_ver)
                     if product is not None:
                         return self.package_file(*product)
-                if parts[5] in ("video", "cover", "package"):
-                    return self.file(self.app.archive.media(t['id'], index, cur_ver, parts[5]), download=parts[5] in ('cover', 'package'))
+                if parts[5] in ("video", "preview", "cover", "cover-thumb", "package"):
+                    media_path = self.app.archive.media(t['id'], index, cur_ver, parts[5])
+                    is_fallback_preview = (parts[5] == 'preview' and Path(media_path).name != 'preview.mp4')
+                    return self.file(
+                        media_path,
+                        download=(parts[5] == 'package') or bool(parse_qs(urlsplit(self.path).query).get('download')),
+                        cacheable_override=False if is_fallback_preview else None,
+                    )
             except ValueError:
                 pass
             from workspace import video_job
+            from media_variants import ensure_cover_thumb, find_cover_file
             job = video_job(t, index)
-            if parts[5] == "video" and t["status"] in ("completed", "partial", "accepted"):
-                return self.file(self.app.edits.media(t['id'],index,'video'))
+            if parts[5] in ("video", "preview") and t["status"] in ("completed", "partial", "accepted"):
+                media_path = self.app.edits.media(t['id'],index,parts[5])
+                is_fallback_preview = (parts[5] == 'preview' and not Path(media_path).name.endswith('preview.mp4'))
+                return self.file(media_path, cacheable_override=False if is_fallback_preview else None)
             if parts[5] == "cover":
-                return self.file(job / "cover.png")
+                return self.file(find_cover_file(job) or (job / "cover.png"))
+            if parts[5] == "cover-thumb":
+                cov = find_cover_file(job) or (job / "cover.png")
+                return self.file(ensure_cover_thumb(cov) if cov.is_file() else cov)
             if parts[5] == "package" and t["status"] in ("completed", "partial", "accepted"):
                 product = self.app.edits.workspace_media(t['id'], index)
                 if product is not None:
@@ -3313,15 +3381,31 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    def _media_cache_control(self, download: bool) -> str:
-        if download:
+    def _media_cache_control(self, download: bool, cacheable_override: bool | None = None) -> str:
+        if download or cacheable_override is False:
             return "no-store"
         parsed = urlsplit(self.path)
-        if parsed.path.startswith("/media/archive/"):
+        path = parsed.path
+        if path.startswith("/media/archive/"):
             v = (parse_qs(parsed.query).get("v") or [""])[0].strip()
             if re.fullmatch(r"[0-9a-fA-F]{8,64}|\d{8,16}", v):
                 return "private, max-age=86400"
+            return "no-store"
+        if path.startswith("/media/library/") and path.rsplit("/", 1)[-1] in ("thumb", "preview"):
+            return "private, max-age=86400"
+        if path.startswith("/media/style-demo/"):
+            return "public, max-age=86400"
+        if path in ("/media/reference/cover", "/media/reference/preview"):
+            return "private, max-age=3600"
+        if not path.startswith("/media/") and not path.startswith("/api/"):
+            # Static web shell assets (.html/.js/.css/.svg/.mjs): revalidate cheaply via ETag/304.
+            return "no-cache"
         return "no-store"
+
+    @staticmethod
+    def _file_etag(path: Path) -> str:
+        st = path.stat()
+        return f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
 
     @staticmethod
     def _media_content_type(path: Path) -> str:
@@ -3336,7 +3420,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         return audio_types.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
-    def _try_accel_redirect(self, path: Path, download: bool) -> bool:
+    def _try_accel_redirect(self, path: Path, download: bool, cache_control: str) -> bool:
         """Delegate verified media file streaming to Nginx via X-Accel-Redirect when configured."""
         prefix = str(getattr(self.server, "media_accel_prefix", "") or "").strip()
         if not prefix or self.app.deploy_mode != "server" or not getattr(self.server, "trust_proxy", False):
@@ -3352,7 +3436,7 @@ class Handler(BaseHTTPRequestHandler):
         accel_uri = prefix.rstrip("/") + "/" + "/".join(quote(part, safe="") for part in rel.parts)
         self.send_response(200)
         self.send_header("Content-Type", self._media_content_type(path))
-        self.send_header("Cache-Control", self._media_cache_control(download))
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Accel-Redirect", accel_uri)
         if download:
@@ -3361,15 +3445,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
-    def file(self, path, download=False):
+    def file(self, path, download=False, cacheable_override=None):
         if not path or not Path(path).is_file():
             raise ValueError("文件尚未就绪")
         path = Path(path)
-        if self._try_accel_redirect(path, download):
+        cache_control = self._media_cache_control(download, cacheable_override=cacheable_override)
+        ranged = self.headers.get("Range")
+        etag = self._file_etag(path) if (not download and cache_control != "no-store") else ""
+        if etag and not ranged:
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm == etag or inm == f"W/{etag}":
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_control)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                return
+        if self._try_accel_redirect(path, download, cache_control):
             return
         size = path.stat().st_size
         start, end = 0, size - 1
-        ranged = self.headers.get("Range")
         if ranged:
             m = re.fullmatch(r"bytes=(\d*)-(\d*)", ranged)
             if not m or not any(m.groups()):
@@ -3379,11 +3474,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 start = max(0, size - int(m[2]))
             if start > end or start >= size:
-                return self.reply(416, {"error": "文件范围超出长度"})
+                return self.reply(416, {"error": "无效文件范围超出长度"})
         self.send_response(206 if ranged else 200)
         self.send_header("Content-Type", self._media_content_type(path))
         self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Cache-Control", self._media_cache_control(download))
+        self.send_header("Cache-Control", cache_control)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Accept-Ranges", "bytes")
         if ranged:

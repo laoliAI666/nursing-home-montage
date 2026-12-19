@@ -365,14 +365,16 @@ class PublishService:
             )
             if prod is None:
                 raise ValueError("所选归档成品不存在或已被删除。")
+            from media_variants import find_cover_file
             ws = self.app.archive.workspace_media(task_id, index, ver) if archive_manifest.get("workspace") else None
             if ws:
                 folder = ws[0]
-                video_path, cover_path, copy_path = folder / "final.mp4", folder / "cover.png", folder / "发布文案.txt"
             else:
                 folder = self.app.archive.root / task_id / str(index) / ver
-                video_path, cover_path, copy_path = folder / "final.mp4", folder / "cover.png", folder / "发布文案.txt"
-            if not video_path.is_file() or not cover_path.is_file():
+            video_path = folder / "final.mp4"
+            cover_path = find_cover_file(folder)
+            copy_path = folder / "发布文案.txt"
+            if not video_path.is_file() or cover_path is None or not cover_path.is_file():
                 raise ValueError("归档成品的视频或封面文件缺失，无法发布。")
             raw_copy = copy_path.read_text(encoding="utf-8") if copy_path.is_file() else ""
             title = str(prod.get("title") or archive_manifest.get("title") or "养老院探访")
@@ -380,7 +382,7 @@ class PublishService:
             from product_archive import sha as file_sha
             hashes = prod.get("sha256") or {}
             video_sha = str(hashes.get("final.mp4") or "").strip() or file_sha(video_path)
-            cover_sha = str(hashes.get("cover.png") or "").strip() or file_sha(cover_path)
+            cover_sha = str(hashes.get(cover_path.name) or hashes.get("cover.jpg") or hashes.get("cover.png") or "").strip() or file_sha(cover_path)
             return {
                 "productKey": product_key(task_id, index, ver),
                 "taskId": task_id,
@@ -397,7 +399,7 @@ class PublishService:
                 "videoSha256": video_sha,
                 "coverSha256": cover_sha,
                 "copy": parse_publication_text(raw_copy, fallback_title=title),
-                "coverUrl": f"/media/archive/{task_id}/{index}/{ver}/cover?v={cover_sha[:12]}",
+                "coverUrl": f"/media/archive/{task_id}/{index}/{ver}/cover-thumb?v={cover_sha[:12]}",
             }
 
         if not task:
@@ -417,13 +419,15 @@ class PublishService:
         d_folder = delivery_folder(task, index, ver)
         raw_copy = ""
         title = str(task.get("title") or "养老院探访")
-        if d_folder is not None and (d_folder / "final.mp4").is_file() and (d_folder / "cover.png").is_file():
-            video_path, cover_path, copy_path = d_folder / "final.mp4", d_folder / "cover.png", d_folder / "发布文案.txt"
+        from media_variants import find_cover_file
+        d_cover = find_cover_file(d_folder) if d_folder is not None else None
+        if d_folder is not None and (d_folder / "final.mp4").is_file() and d_cover is not None:
+            video_path, cover_path, copy_path = d_folder / "final.mp4", d_cover, d_folder / "发布文案.txt"
         else:
             ws = self.app.edits.workspace_media(task_id, index, ver)
             if ws is not None:
                 folder, title = ws
-                video_path, cover_path, copy_path = folder / "final.mp4", folder / "cover.png", folder / "发布文案.txt"
+                video_path, cover_path, copy_path = folder / "final.mp4", find_cover_file(folder), folder / "发布文案.txt"
             else:
                 video_path = Path(self.app.edits.media(task_id, index, "video", ver))
                 cover_path = Path(self.app.edits.media(task_id, index, "cover", ver))
@@ -433,7 +437,7 @@ class PublishService:
                 if not copy_path.is_file() and pub:
                     from publish_assets import publication_text
                     raw_copy = publication_text(pub)
-        if not video_path.is_file() or not cover_path.is_file():
+        if not video_path.is_file() or cover_path is None or not cover_path.is_file():
             raise ValueError("成品视频或封面文件缺失，无法发布。")
         if copy_path.is_file():
             raw_copy = copy_path.read_text(encoding="utf-8")
@@ -459,7 +463,7 @@ class PublishService:
             "videoSha256": video_sha,
             "coverSha256": cover_sha,
             "copy": parsed_copy,
-            "coverUrl": f"/media/video/{task_id}/{index}/cover?version={ver}",
+            "coverUrl": f"/media/video/{task_id}/{index}/cover-thumb?version={ver}",
         }
 
     def prepare_publish(self, selections: list[dict[str, Any]], *, refresh_accounts: bool = False) -> dict[str, Any]:

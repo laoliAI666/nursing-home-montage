@@ -612,6 +612,13 @@ class MaterialPreparation:
                     probed[asset["id"]] = (stored, details)
                     if asset["kind"] == "video":
                         self._enqueue_mezzanine(stored, asset.get("sha256"))
+                        try:
+                            from media_variants import schedule_video_preview
+                            sha_tag = str(asset.get("sha256") or asset["id"])[:12]
+                            preview_dst = self.app.library.path(ident).parent / "previews" / f"{asset['id']}_{sha_tag}.mp4"
+                            schedule_video_preview(stored, preview_dst)
+                        except Exception:
+                            pass
 
                 state_lock = threading.Lock()
 

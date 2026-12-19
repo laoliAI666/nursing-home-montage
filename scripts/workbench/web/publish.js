@@ -424,6 +424,7 @@ function collectWorksCatalog(institutionFilter = '') {
         personName: r.personName || t.personName || '',
         updated: t.updated,
         cover: r.cover,
+        coverThumb: r.coverThumb || '',
         packageUrl: r.package,
         previewUrl: `#preview/${t.id}/${r.index}`,
         task: t,
@@ -453,6 +454,7 @@ function collectWorksCatalog(institutionFilter = '') {
         personName: r.personName || a.personName || '',
         updated: a.updated,
         cover: r.cover,
+        coverThumb: r.coverThumb || '',
         packageUrl: r.package,
         previewUrl: `#preview/archive/${a.id}/${r.index}/${r.version}`,
         archive: a,
@@ -493,15 +495,18 @@ function renderSingleWorkCard(item) {
     institutionName: item.institutionName,
     personName: item.personName,
     video: item.result?.video || '',
+    videoPreview: item.result?.videoPreview || '',
     cover: item.cover || '',
+    coverThumb: item.coverThumb || '',
     package: item.packageUrl || '',
     key: item.key,
   });
 
   if (item.source === 'archive') {
+    const coverDisplay = item.coverThumb || item.cover;
     return `<article class="work-card ${selected ? 'is-publish-selected' : ''}" data-work-key="${E(item.key)}">
       ${topBar}
-      <button type="button" class="work-art" ${trigger} aria-label="播放${E(item.title)}"><img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button>
+      <button type="button" class="work-art" ${trigger} aria-label="播放${E(item.title)}"><img src="${E(coverDisplay)}" alt="${E(item.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button>
       <h2><button type="button" class="work-title-trigger" ${trigger}>${E(item.title)}</button></h2>
       <p>${E(item.institutionName)} · ${E(item.personName)} · ${dateText(item.updated)}</p>
       ${badges}
@@ -510,9 +515,10 @@ function renderSingleWorkCard(item) {
   }
 
   const t = item.task, r = item.result;
+  const rCoverDisplay = r.coverThumb || r.cover;
   const artwork = r.deletionPending
     ? `<div class="work-art">${icon('video')}</div>`
-    : `<button type="button" class="work-art" ${trigger} aria-label="播放${E(item.title)}">${r.cover ? `<img src="${E(r.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="play-button">${icon('play')}</span></button>`;
+    : `<button type="button" class="work-art" ${trigger} aria-label="播放${E(item.title)}">${rCoverDisplay ? `<img src="${E(rCoverDisplay)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="play-button">${icon('play')}</span></button>`;
   const actions = r.deletionPending
     ? ''
     : `<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a><button type="button" class="secondary" ${trigger}>${icon('play')} 播放视频</button>`;

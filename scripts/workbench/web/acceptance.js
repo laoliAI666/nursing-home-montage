@@ -726,12 +726,15 @@ function archivedCards(institution = '') {
           institutionName: t.institutionName || '未关联机构',
           personName: r.personName || t.personName || '',
           video: r.video,
+          videoPreview: r.videoPreview || '',
           cover: r.cover,
+          coverThumb: r.coverThumb || '',
           package: r.package,
         };
         const inlineTrigger = workPlayerTriggerAttrs(meta, 'play-work-inline');
         const modalTrigger = workPlayerTriggerAttrs(meta, 'play-work');
-        return `<article class="work-card"><div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(r.title)}"><img src="${E(r.cover)}" alt="${E(r.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button></div><h2><button type="button" class="work-title-trigger" ${modalTrigger}>${E(r.title)}</button></h2><p>${E(t.institutionName || '未关联机构')} · ${E(r.personName || t.personName || '')}</p><div class="work-card-actions">${editActions(t.id, r.index)}<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a>${deleteProductButton(t, r)}</div></article>`;
+        const coverDisplay = r.coverThumb || r.cover;
+        return `<article class="work-card"><div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(r.title)}"><img src="${E(coverDisplay)}" alt="${E(r.title)}封面" loading="lazy"><span class="play-button">${icon('play')}</span></button></div><h2><button type="button" class="work-title-trigger" ${modalTrigger}>${E(r.title)}</button></h2><p>${E(t.institutionName || '未关联机构')} · ${E(r.personName || t.personName || '')}</p><div class="work-card-actions">${editActions(t.id, r.index)}<a href="${E(r.package)}" class="primary" download>${icon('download')} 下载发布包</a>${deleteProductButton(t, r)}</div></article>`;
       })
     )
     .join('');

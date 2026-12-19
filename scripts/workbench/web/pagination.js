@@ -428,9 +428,10 @@ function renderPagedWorkCard(item) {
   const inlineTrigger = workPlayerTriggerAttrs(item, 'play-work-inline');
   const modalTrigger = workPlayerTriggerAttrs(item, 'play-work');
 
+  const coverDisplay = item.coverThumb || item.cover;
   const artwork = item.deletionPending
     ? `<div class="work-art">${icon('video')}</div>`
-    : `<div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(item.title)}">${item.cover ? `<img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="play-button">${icon('play')}</span></button></div>`;
+    : `<div class="work-art"><button type="button" class="work-art-trigger" ${inlineTrigger} aria-label="播放${E(item.title)}">${coverDisplay ? `<img src="${E(coverDisplay)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="play-button">${icon('play')}</span></button></div>`;
   const actions = item.deletionPending
     ? ''
     : `${editActions(item.taskId, item.index)}<a href="${E(item.package)}" class="primary" download>${icon('download')} 下载发布包</a>`;
@@ -479,7 +480,7 @@ function renderPagedWorkRow(item) {
     <div class="work-list-title-cell">
       ${item.deletionPending
         ? `<div class="work-list-thumb">${icon('video')}</div>`
-        : `<button type="button" class="work-list-thumb" ${modalTrigger} aria-label="播放${E(item.title)}">${item.cover ? `<img src="${E(item.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="work-list-play">${icon('play')}</span></button>`}
+        : `<button type="button" class="work-list-thumb" ${modalTrigger} aria-label="播放${E(item.title)}">${(item.coverThumb || item.cover) ? `<img src="${E(item.coverThumb || item.cover)}" alt="${E(item.title)}封面" loading="lazy">` : icon('video')}<span class="work-list-play">${icon('play')}</span></button>`}
       <div class="work-list-title-text">
         <h3 title="${E(item.title)}">${item.deletionPending ? `<span class="work-list-title-plain">${E(item.title)}</span>` : `<button type="button" class="work-title-trigger" ${modalTrigger} title="${E(item.title)}">${E(item.title)}</button>`}</h3>
         <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
@@ -507,7 +508,9 @@ function renderReferenceRow(x) {
     institutionName: x.name,
     personName: '税嘉',
     video: '/media/reference/video',
+    videoPreview: '/media/reference/preview',
     cover: state.reference.cover,
+    coverThumb: state.reference.cover,
     package: '',
   }, 'play-work');
   const metaText = `${x.name} · ${state.reference.duration || ''} 秒 · 已认可样片受保护`;

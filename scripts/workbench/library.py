@@ -73,12 +73,17 @@ class Library:
             result["materialPrep"] = prep.summary(value, prep_data)
         result['completedCount']+=sum(len(a['results']) for a in self.app.archive.public() if a.get('institutionId')==ident and not any(t['id']==a['id'] for t in tasks))
         if detail:
-            result["assets"] = [{k: v for k, v in a.items() if k != "stored"} | {
-                "url": f"/media/library/{ident}/{a['id']}/file",
-                "thumbnail": f"/media/library/{ident}/{a['id']}/thumb" if a["kind"] != "text" else None,
-                "textUrl": f"/api/library/{ident}/text/{a['id']}" if a["kind"] == "text" else None,
-                **({"analysis": prep.asset_view(ident, a, prep_data)} if prep else {}),
-            } for a in current]
+            def _asset_view(a):
+                v_tag = str(a.get("sha256") or "")[:12]
+                vq = f"?v={v_tag}" if v_tag else ""
+                return {k: v for k, v in a.items() if k != "stored"} | {
+                    "url": f"/media/library/{ident}/{a['id']}/file",
+                    "previewUrl": f"/media/library/{ident}/{a['id']}/preview{vq}" if a["kind"] == "video" else None,
+                    "thumbnail": f"/media/library/{ident}/{a['id']}/thumb{vq}" if a["kind"] != "text" else None,
+                    "textUrl": f"/api/library/{ident}/text/{a['id']}" if a["kind"] == "text" else None,
+                    **({"analysis": prep.asset_view(ident, a, prep_data)} if prep else {}),
+                }
+            result["assets"] = [_asset_view(a) for a in current]
             result["history"] = value.get("history", [])[-30:]
             result["sources"] = value.get("sources", [])
             result["tasks"] = [self.app.public_task(t) for t in tasks]

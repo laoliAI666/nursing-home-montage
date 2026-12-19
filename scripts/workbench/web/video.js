@@ -320,7 +320,9 @@ function workPlayerTriggerAttrs(meta, action = 'play-work') {
     `data-institution="${E(meta.institutionName || '')}"`,
     `data-person="${E(meta.personName || '')}"`,
     `data-video="${E(meta.video || '')}"`,
+    `data-video-preview="${E(meta.videoPreview || '')}"`,
     `data-cover="${E(meta.cover || '')}"`,
+    `data-cover-thumb="${E(meta.coverThumb || '')}"`,
     `data-package="${E(meta.package || '')}"`,
     `data-key="${E(meta.key || '')}"`,
   ].join(' ');
@@ -356,13 +358,14 @@ function startInlinePlayer(container, meta) {
   if (!container) return;
   stopAllInlinePlayers(container);
   if (container.classList.contains('is-playing')) return;
-  const videoSrc = meta.video || (meta.taskId === 'reference' ? '/media/reference/video' : '');
+  const videoSrc = meta.videoPreview || meta.video || (meta.taskId === 'reference' ? '/media/reference/preview' : '');
+  const posterSrc = meta.coverThumb || meta.cover || '';
   if (!videoSrc) return;
   container.dataset.coverHtml = container.innerHTML;
   container.classList.add('is-playing');
   container.innerHTML = `
     <video class="work-inline-video" controls autoplay playsinline preload="metadata"
-      ${meta.cover ? `poster="${E(meta.cover)}"` : ''}
+      ${posterSrc ? `poster="${E(posterSrc)}"` : ''}
       src="${E(videoSrc)}"></video>
     <button type="button" class="work-inline-close" data-action="stop-work-inline" aria-label="关闭播放并返回封面">×</button>
   `;
@@ -378,10 +381,13 @@ function openWorkPlayerModal(meta, opener) {
   const version = String(meta.version || 'original');
   const isRef = taskId === 'reference';
   const title = meta.title || (isRef ? '已认可的项目样片' : '成品视频');
-  const videoSrc = meta.video || (isRef ? '/media/reference/video' : '');
-  const coverSrc = meta.cover || (isRef ? '/media/reference/cover' : '');
+  const fullVideoSrc = meta.video || (isRef ? '/media/reference/video' : '');
+  const playVideoSrc = meta.videoPreview || fullVideoSrc || (isRef ? '/media/reference/preview' : '');
+  const fullCoverSrc = meta.cover || (isRef ? '/media/reference/cover' : '');
+  const posterCoverSrc = meta.coverThumb || fullCoverSrc;
   const pkgSrc = meta.package || '';
-  const videoDownload = videoSrc ? `${videoSrc}${videoSrc.includes('?') ? '&' : '?'}download=1` : '';
+  const videoDownload = fullVideoSrc ? `${fullVideoSrc}${fullVideoSrc.includes('?') ? '&' : '?'}download=1` : '';
+  const coverDownload = fullCoverSrc ? `${fullCoverSrc}${fullCoverSrc.includes('?') ? '&' : '?'}download=1` : '';
   const canPublish = !isRef && (!window.hasAnyPerm || window.hasAnyPerm('publish.create_private', 'publish.create_public'));
   const canEditCover = !window.hasPerm || window.hasPerm('works.update');
 
@@ -392,8 +398,8 @@ function openWorkPlayerModal(meta, opener) {
     <div class="work-player-shell">
       <div class="work-player-stage">
         <video class="work-player-video" controls autoplay playsinline preload="metadata"
-          ${coverSrc ? `poster="${E(coverSrc)}"` : ''}
-          ${videoSrc ? `src="${E(videoSrc)}"` : ''}></video>
+          ${posterCoverSrc ? `poster="${E(posterCoverSrc)}"` : ''}
+          ${playVideoSrc ? `src="${E(playVideoSrc)}"` : ''}></video>
       </div>
       <aside class="work-player-sidebar">
         <div class="work-player-head">
@@ -417,7 +423,7 @@ function openWorkPlayerModal(meta, opener) {
           ${canEditCover && taskId ? `<a class="secondary" id="work-player-edit-cover" href="#video/${E(taskId)}/${index}/cover">${icon('image')} 修改封面</a>` : ''}
           ${pkgSrc ? `<a class="secondary" id="work-player-pkg" href="${E(pkgSrc)}" download>${icon('download')} 下载发布包</a>` : ''}
           ${videoDownload ? `<a class="secondary" id="work-player-dl-video" href="${E(videoDownload)}" download>${icon('download')} 下载视频</a>` : ''}
-          ${coverSrc && !isRef ? `<a class="secondary" id="work-player-dl-cover" href="${E(coverSrc)}" download>下载封面</a>` : ''}
+          ${coverDownload && !isRef ? `<a class="secondary" id="work-player-dl-cover" href="${E(coverDownload)}" download>下载封面</a>` : ''}
         </div>
       </aside>
     </div>
@@ -456,9 +462,9 @@ function openWorkPlayerModal(meta, opener) {
       if (detail.title) dialog.querySelector('#work-player-title').textContent = detail.title;
       const metaParts = [detail.institutionName, detail.personName, formatVideoDuration(detail.duration)].filter(Boolean);
       dialog.querySelector('#work-player-meta').textContent = metaParts.join(' · ');
-      if (!videoSrc && detail.video && videoEl) {
-        videoEl.src = detail.video;
-        if (detail.cover) videoEl.poster = detail.cover;
+      if (!playVideoSrc && (detail.videoPreview || detail.video) && videoEl) {
+        videoEl.src = detail.videoPreview || detail.video;
+        if (detail.coverThumb || detail.cover) videoEl.poster = detail.coverThumb || detail.cover;
       }
       const copyEl = dialog.querySelector('#work-player-copy');
       const copyBtn = dialog.querySelector('#work-player-copy-btn');
@@ -523,7 +529,9 @@ document.addEventListener('click', e => {
       index: Number(inlineTrigger.dataset.index || 0),
       version: inlineTrigger.dataset.version || 'original',
       video: inlineTrigger.dataset.video || '',
+      videoPreview: inlineTrigger.dataset.videoPreview || '',
       cover: inlineTrigger.dataset.cover || '',
+      coverThumb: inlineTrigger.dataset.coverThumb || '',
     });
     return;
   }
@@ -540,7 +548,9 @@ document.addEventListener('click', e => {
       institutionName: trigger.dataset.institution || '',
       personName: trigger.dataset.person || '',
       video: trigger.dataset.video || '',
+      videoPreview: trigger.dataset.videoPreview || '',
       cover: trigger.dataset.cover || '',
+      coverThumb: trigger.dataset.coverThumb || '',
       package: trigger.dataset.package || '',
       key: trigger.dataset.key || '',
     },

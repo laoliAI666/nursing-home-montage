@@ -36,7 +36,8 @@ def write_batch_packages_zip(stream, entries):
             if video and Path(video).is_file():
                 archive.write(Path(video), f'{prefix}{safe}.mp4')
                 if cover and Path(cover).is_file():
-                    archive.write(Path(cover), f'{prefix}{safe}_封面.png')
+                    from media_variants import cover_arcname
+                    archive.write(Path(cover), f'{prefix}{cover_arcname(safe, cover)}')
                 if copy_path and Path(copy_path).is_file():
                     archive.write(Path(copy_path), f'{prefix}{safe}_发布文案.txt')
                 elif copy_text is not None:
@@ -114,11 +115,13 @@ class ProductArchive:
                 hashes = p.get('sha256') or {}
                 bust = int(p.get('coverUpdatedAt') or item.get('updated') or 0)
                 v_tag = (hashes.get('final.mp4') or '')[:12] or (str(bust) if bust else '')
-                c_tag = (hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
+                c_tag = (hashes.get('cover.jpg') or hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
                 vq = f"?v={v_tag}" if v_tag else ""
                 cq = f"?v={c_tag}" if c_tag else ""
                 row['video'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/video{vq}"
+                row['videoPreview'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/preview{vq}"
                 row['cover'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/cover{cq}"
+                row['coverThumb'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/cover-thumb{cq}"
                 row['package'] = f"/media/archive/{item['id']}/{p['index']}/{p['version']}/package"
                 versions.append(row)
             for index in sorted({p['index'] for p in versions}):
@@ -141,24 +144,60 @@ class ProductArchive:
         item, product = self.product(ident,index,version)
         if not item.get('workspace'):
             return None
+        from media_variants import find_cover_file
         from workspace import delivery_folder, owned_batch
         owned_batch(self.app, item)
         folder = delivery_folder(item,product['index'],product['version'])
-        if folder.resolve() != folder.absolute() or not all((folder/name).is_file() and not (folder/name).is_symlink()
-                for name in ('final.mp4','cover.png','发布文案.txt')):
+        if folder.resolve() != folder.absolute() or not (folder/'final.mp4').is_file() or (folder/'final.mp4').is_symlink() or not (folder/'发布文案.txt').is_file() or (folder/'发布文案.txt').is_symlink() or find_cover_file(folder) is None:
             raise ValueError('工作区的归档成品缺失')
         return folder, product['title']
 
     def media(self,ident,index,version,kind):
+        from media_variants import ensure_cover_thumb, find_cover_file, get_ready_video_preview, schedule_video_preview
         item, product = self.product(ident,index,version)
         workspace = self.workspace_media(ident,index,version) if item.get('workspace') else None
         if workspace:
-            if kind == 'video':return workspace[0]/'final.mp4'
-            if kind == 'cover':return workspace[0]/'cover.png'
+            folder = workspace[0]
+            if kind == 'video':return folder/'final.mp4'
+            if kind == 'preview':
+                ready = get_ready_video_preview(folder/'final.mp4')
+                if ready is not None:
+                    return ready
+                schedule_video_preview(folder/'final.mp4')
+                return folder/'final.mp4'
+            if kind == 'cover':
+                cover = find_cover_file(folder)
+                if cover is None:raise ValueError('归档封面缺失')
+                return cover
+            if kind == 'cover-thumb':
+                cover = find_cover_file(folder)
+                if cover is None:raise ValueError('归档封面缺失')
+                return ensure_cover_thumb(cover)
             raise ValueError('请通过下载入口生成发布包')
-        names={'video':'final.mp4','cover':'cover.png','package':'发布包.zip'}
-        if not product or kind not in names:raise ValueError('归档成品不存在')
-        path=self.root/ident/str(product['index'])/product['version']/names[kind]
+        if not product or kind not in ('video','preview','cover','cover-thumb','package'):
+            raise ValueError('归档成品不存在')
+        prod_dir = self.root/ident/str(product['index'])/product['version']
+        if prod_dir.is_symlink() or not prod_dir.resolve().is_relative_to(self.root.resolve()):
+            raise ValueError('成品路径无效')
+        if kind == 'video':
+            path = prod_dir/'final.mp4'
+        elif kind == 'preview':
+            video_path = prod_dir/'final.mp4'
+            ready = get_ready_video_preview(video_path)
+            if ready is not None:
+                path = ready
+            else:
+                schedule_video_preview(video_path)
+                path = video_path
+        elif kind == 'cover':
+            path = find_cover_file(prod_dir) or (prod_dir/'cover.png')
+        elif kind == 'cover-thumb':
+            cover = find_cover_file(prod_dir)
+            if cover is None:
+                raise ValueError('归档封面缺失')
+            path = ensure_cover_thumb(cover)
+        else:
+            path = prod_dir/'发布包.zip'
         if path.is_symlink() or not path.resolve().is_relative_to(self.root.resolve()):raise ValueError('成品路径无效')
         return path
 
@@ -237,24 +276,26 @@ class ProductArchive:
             publication = plan.get('publication', {}) or {}
             verify_doc = self.read(job / 'verification.json', {}) or {}
             notices = review_notices(job, self.read)
+            from media_variants import ensure_cover_thumb, find_cover_file, save_delivery_cover, schedule_video_preview
             target = delivery_folder(task_snapshot, index, 'original')
             if target is not None:
                 owned_batch(self.app, task_snapshot)
                 from publish_assets import workspace_product
                 workspace_product(job, target, {'title': task_snapshot['title'], **publication}, verify_doc['sha256'])
-                hashes = {name: sha(target / name) for name in ('final.mp4', 'cover.png', '发布文案.txt')}
+                saved_cover = find_cover_file(target) or (target / 'cover.png')
+                hashes = {name: sha(target / name) for name in ('final.mp4', saved_cover.name, '发布文案.txt')}
                 verify_root = target
             else:
                 from publish_assets import publication_text
-                package = self.app.edits.package(job, job / 'final.mp4', job / 'cover.png', plan, job / 'delivery/发布包.zip')
                 target = self.root / ident / str(index) / 'original'
+                target.mkdir(parents=True, exist_ok=True)
+                saved_cover = save_delivery_cover(find_cover_file(job) or (job / 'cover.png'), target)
+                video_hash = self.copy_product(job / 'final.mp4', target / 'final.mp4')
+                package = self.app.edits.package(job, target / 'final.mp4', saved_cover, plan, job / 'delivery/发布包.zip')
                 hashes = {
-                    name: self.copy_product(source, target / name)
-                    for name, source in (
-                        ('final.mp4', job / 'final.mp4'),
-                        ('cover.png', job / 'cover.png'),
-                        ('发布包.zip', package),
-                    )
+                    'final.mp4': video_hash,
+                    saved_cover.name: sha(saved_cover),
+                    '发布包.zip': self.copy_product(package, target / '发布包.zip'),
                 }
                 copy_file = target / '发布文案.txt'
                 copy_file.write_text(publication_text(publication), encoding='utf-8')
@@ -265,6 +306,13 @@ class ProductArchive:
                 fp = verify_root / name
                 if fp.is_symlink() or not fp.is_file() or sha(fp) != digest_val:
                     raise ValueError(f'成品归档校验失败（{name}），暂保留中间工程')
+
+            # Generate lightweight web thumbnail (~40-100 KB) now & 540p preview MP4 in background.
+            try:
+                ensure_cover_thumb(saved_cover)
+                schedule_video_preview(verify_root / 'final.mp4')
+            except Exception:
+                pass
 
             # Preserve lightweight cover-input.json (~1-3 MB) so cover editing still works after purging 工程/
             cover_input_data = self.read(job / 'cover-input.json')
@@ -675,12 +723,15 @@ class ProductArchive:
                 raise ValueError('成品不存在，无法更新封面')
 
         # Phase 2: stage full new revision directory & verify hashes BEFORE flipping pointer.
+        from media_variants import ensure_cover_thumb, save_delivery_cover, schedule_video_preview
         staged_hashes = None
+        staged_cover_name = 'cover.png'
         if use_manifest:
             new_dir.mkdir(parents=True, exist_ok=True)
             try:
                 _replace_file(new_video, new_dir / 'final.mp4')
-                _replace_file(new_cover, new_dir / 'cover.png')
+                saved_cover = save_delivery_cover(new_cover, new_dir)
+                staged_cover_name = saved_cover.name
                 old_copy = old_dir / '发布文案.txt'
                 if old_copy.is_file():
                     _replace_file(old_copy, new_dir / '发布文案.txt')
@@ -690,16 +741,21 @@ class ProductArchive:
                     (new_dir / '发布文案.txt').write_text(publication_text(pub_doc), encoding='utf-8')
                 if not ws_mode:
                     plan_for_pkg = new_plan or {'publication': self.read(self.root / ident / str(index) / 'publication.json', {})}
-                    self.app.edits.package(new_dir, new_dir / 'final.mp4', new_dir / 'cover.png', plan_for_pkg, new_dir / '发布包.zip')
+                    self.app.edits.package(new_dir, new_dir / 'final.mp4', saved_cover, plan_for_pkg, new_dir / '发布包.zip')
                 staged_hashes = {
                     'final.mp4': sha(new_dir / 'final.mp4'),
-                    'cover.png': sha(new_dir / 'cover.png'),
+                    saved_cover.name: sha(saved_cover),
                     '发布文案.txt': sha(new_dir / '发布文案.txt'),
                 }
                 if (new_dir / '发布包.zip').is_file():
                     staged_hashes['发布包.zip'] = sha(new_dir / '发布包.zip')
-                if staged_hashes['final.mp4'] != sha(new_video) or staged_hashes['cover.png'] != sha(new_cover):
+                if staged_hashes['final.mp4'] != sha(new_video) or not saved_cover.is_file() or saved_cover.stat().st_size == 0:
                     raise ValueError('新封面成品哈希校验不一致，已保留旧版本')
+                try:
+                    ensure_cover_thumb(saved_cover)
+                    schedule_video_preview(new_dir / 'final.mp4')
+                except Exception:
+                    pass
             except Exception:
                 self.remove_tree(new_dir)
                 raise
@@ -746,7 +802,7 @@ class ProductArchive:
                     trace['coverUpdatedAt'] = now_ts
                     trace.setdefault('fingerprints', {}).update({
                         'videoSha256': staged_hashes['final.mp4'],
-                        'coverSha256': staged_hashes['cover.png'],
+                        'coverSha256': staged_hashes[staged_cover_name],
                     })
                     self.write(trace_path, trace)
 
@@ -759,7 +815,14 @@ class ProductArchive:
                 df = delivery_folder(task, index, 'original')
                 if df is not None and df.is_dir():
                     _replace_file(new_video, df / 'final.mp4')
-                    _replace_file(new_cover, df / 'cover.png')
+                    saved_df_cover = save_delivery_cover(new_cover, df)
+                    (df / 'preview.mp4').unlink(missing_ok=True)
+                    (df / 'cover-thumb.jpg').unlink(missing_ok=True)
+                    try:
+                        ensure_cover_thumb(saved_df_cover)
+                        schedule_video_preview(df / 'final.mp4')
+                    except Exception:
+                        pass
                 if job.is_dir():
                     _replace_file(new_video, job / 'final.mp4')
                     _replace_file(new_cover, job / 'cover.png')
@@ -793,7 +856,7 @@ class ProductArchive:
             old_path, files_only = cleanup_old_dir
             try:
                 if files_only:
-                    for fname in ('final.mp4', 'cover.png', '发布文案.txt', '发布包.zip', '发布包.json'):
+                    for fname in ('final.mp4', 'preview.mp4', 'cover.png', 'cover.jpg', 'cover-thumb.jpg', '发布文案.txt', '发布包.zip', '发布包.json'):
                         (old_path / fname).unlink(missing_ok=True)
                 else:
                     self.remove_tree(old_path)
@@ -820,7 +883,9 @@ class ProductArchive:
                 'personName': '税嘉',
                 'duration': ref.get('duration'),
                 'video': '/media/reference/video',
+                'videoPreview': '/media/reference/preview',
                 'cover': '/media/reference/cover',
+                'coverThumb': '/media/reference/cover',
                 'package': '',
                 'copyText': '真实已认可的历史交付样片（受保护，仅作参考）。',
                 'reviewNotices': [],
@@ -855,7 +920,7 @@ class ProductArchive:
             hashes = prod.get('sha256') or {}
             bust = int(prod.get('coverUpdatedAt') or manifest.get('updated') or 0)
             v_tag = (hashes.get('final.mp4') or '')[:12] or (str(bust) if bust else '')
-            c_tag = (hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
+            c_tag = (hashes.get('cover.jpg') or hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
             vq = f'?v={v_tag}' if v_tag else ''
             cq = f'?v={c_tag}' if c_tag else ''
             return {
@@ -872,7 +937,9 @@ class ProductArchive:
                 'personName': prod.get('personName') or manifest.get('personName') or task.get('personName') or '',
                 'duration': prod.get('duration'),
                 'video': f'/media/archive/{ident}/{index}/{ver}/video{vq}',
+                'videoPreview': f'/media/archive/{ident}/{index}/{ver}/preview{vq}',
                 'cover': f'/media/archive/{ident}/{index}/{ver}/cover{cq}',
+                'coverThumb': f'/media/archive/{ident}/{index}/{ver}/cover-thumb{cq}',
                 'package': f'/media/archive/{ident}/{index}/{ver}/package',
                 'copyText': copy_text,
                 'reviewNotices': prod.get('reviewNotices') or [],
@@ -923,7 +990,9 @@ class ProductArchive:
             'personName': spec.get('personName') or task.get('personName') or '',
             'duration': verify_doc.get('duration'),
             'video': f'/media/video/{ident}/{index}/video?version={ver}',
+            'videoPreview': f'/media/video/{ident}/{index}/preview?version={ver}',
             'cover': f'/media/video/{ident}/{index}/cover?version={ver}',
+            'coverThumb': f'/media/video/{ident}/{index}/cover-thumb?version={ver}',
             'package': f'/media/video/{ident}/{index}/package?version={ver}',
             'copyText': copy_text,
             'reviewNotices': review_notices(job, self.read) if job.is_dir() else [],
@@ -972,7 +1041,7 @@ class ProductArchive:
             trees = [archive_folder]
             if task:
                 trees.extend((self.app.edits.root / ident / str(index), job / 'delivery'))
-                files.extend(job / name for name in ('final.mp4', 'renders/final.mp4', 'cover.png',
+                files.extend(job / name for name in ('final.mp4', 'preview.mp4', 'renders/final.mp4', 'cover.png', 'cover.jpg', 'cover-thumb.jpg',
                                                      '发布文案.txt', 'delivery.json'))
             for record in (task, manifest):
                 if not record.get('workspace'):
@@ -985,7 +1054,7 @@ class ProductArchive:
                 for output in (folder, *editions):
                     if output.resolve() != output.absolute() or (output.exists() and not output.is_dir()):
                         raise ValueError('工作区的交付目录无效')
-                    files.extend(output / name for name in ('final.mp4', 'cover.png', '发布文案.txt', '发布包.zip', '发布包.json'))
+                    files.extend(output / name for name in ('final.mp4', 'preview.mp4', 'cover.png', 'cover.jpg', 'cover-thumb.jpg', '发布文案.txt', '发布包.zip', '发布包.json'))
 
             baseline = self.read(self.app.project / '项目状态.json', {})
             protected = [Path(p).resolve() for p in (
@@ -1043,6 +1112,7 @@ class ProductArchive:
             if product is not None:
                 title = str(product.get('title') or manifest.get('title') or '养老院探访')
                 if manifest.get('workspace'):
+                    from media_variants import find_cover_file
                     folder, ws_title = self.workspace_media(ident, index, product['version'])
                     return {
                         'taskId': ident,
@@ -1050,7 +1120,7 @@ class ProductArchive:
                         'version': product['version'],
                         'title': str(ws_title or title),
                         'video': folder / 'final.mp4',
-                        'cover': folder / 'cover.png',
+                        'cover': find_cover_file(folder),
                         'copy_path': folder / '发布文案.txt',
                         'copy_text': None,
                         'package_zip': None,
@@ -1058,8 +1128,9 @@ class ProductArchive:
                 prod_dir = self.root / ident / str(product['index']) / product['version']
                 if prod_dir.is_symlink() or not prod_dir.resolve().is_relative_to(self.root.resolve()):
                     raise ValueError('成品路径无效')
+                from media_variants import find_cover_file
                 video = prod_dir / 'final.mp4'
-                cover = prod_dir / 'cover.png'
+                cover = find_cover_file(prod_dir) or (prod_dir / 'cover.png')
                 copy_path = prod_dir / '发布文案.txt'
                 pkg = prod_dir / '发布包.zip'
                 for p in (video, cover, copy_path, pkg):
@@ -1105,6 +1176,7 @@ class ProductArchive:
             raise ValueError('所选成品不存在或已删除，请刷新成品库后重试')
         ws = self.app.edits.workspace_media(ident, index, ver or None)
         if ws is not None:
+            from media_variants import find_cover_file
             folder, ws_title = ws
             return {
                 'taskId': ident,
@@ -1112,7 +1184,7 @@ class ProductArchive:
                 'version': ver or 'original',
                 'title': str(ws_title or task.get('title') or '养老院探访'),
                 'video': folder / 'final.mp4',
-                'cover': folder / 'cover.png',
+                'cover': find_cover_file(folder),
                 'copy_path': folder / '发布文案.txt',
                 'copy_text': None,
                 'package_zip': None,
@@ -1306,18 +1378,28 @@ class ProductArchive:
                 if not report.get('fullDecode') or report.get('sha256')!=sha(job/'final.mp4'):raise ValueError('封面成品尚未核验')
             plan=self.read(job/'plan.json',{})
             publication=plan.get('publication',{})
+            from media_variants import ensure_cover_thumb, find_cover_file, save_delivery_cover, schedule_video_preview
             target=delivery_folder(task,index,version)
             if target is not None:
                 from publish_assets import workspace_product
                 digest = self.read(job/'verification.json',{})['sha256']
                 workspace_product(job,target,{'title':task['title'], **publication},digest)
-                hashes = {name:sha(target/name) for name in ('final.mp4','cover.png','发布文案.txt')}
+                saved_cover = find_cover_file(target) or (target/'cover.png')
+                hashes = {name:sha(target/name) for name in ('final.mp4',saved_cover.name,'发布文案.txt')}
             else:
                 from publish_assets import publication_text
-                package=self.app.edits.package(job,job/'final.mp4',job/'cover.png',plan,job/'delivery/发布包.zip')
                 target=self.root/ident/str(index)/version
-                hashes={name:self.copy_product(source,target/name) for name,source in [('final.mp4',job/'final.mp4'),('cover.png',job/'cover.png'),('发布包.zip',package)]}
+                target.mkdir(parents=True, exist_ok=True)
+                saved_cover = save_delivery_cover(find_cover_file(job) or (job/'cover.png'), target)
+                video_hash = self.copy_product(job/'final.mp4', target/'final.mp4')
+                package=self.app.edits.package(job,target/'final.mp4',saved_cover,plan,job/'delivery/发布包.zip')
+                hashes={'final.mp4':video_hash,saved_cover.name:sha(saved_cover),'发布包.zip':self.copy_product(package,target/'发布包.zip')}
                 (target/'发布文案.txt').write_text(publication_text(publication),encoding='utf-8')
+            try:
+                ensure_cover_thumb(saved_cover)
+                schedule_video_preview(target/'final.mp4')
+            except Exception:
+                pass
             # Keep lightweight cover-input.json if available so cover editing stays usable
             cover_dst = self.root / ident / str(index) / 'cover-input.json'
             if not cover_dst.is_file():

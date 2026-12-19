@@ -168,6 +168,14 @@ server {
     proxy_read_timeout 600s;
     proxy_send_timeout 600s;
 
+    # 开启文本/JSON/前端静态资源压缩，降低高频状态轮询与页面加载流量
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_min_length 1024;
+    gzip_comp_level 5;
+    gzip_types text/plain text/css application/json application/javascript text/javascript application/xml image/svg+xml;
+
     # 仅限内部 X-Accel-Redirect 跳转，鉴权仍由 Python 工作台完成，视频 Range 流由 Nginx 零拷贝直出
     location /_internal_media/ {
         internal;

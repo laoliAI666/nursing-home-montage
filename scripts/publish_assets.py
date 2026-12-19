@@ -9,6 +9,9 @@ import uuid
 import zipfile
 
 
+from media_variants import cover_arcname, find_cover_file, save_delivery_cover
+
+
 def publication_text(value):
     return str(value.get('title') or '养老院探访')+'\n\n'+str(value.get('description',''))+'\n\n'+' '.join('#'+str(x).lstrip('#') for x in value.get('topics',[]))
 
@@ -29,7 +32,7 @@ def publish_zip(video, cover, publication, target):
     try:
         with zipfile.ZipFile(temp,'w',zipfile.ZIP_DEFLATED,compresslevel=1) as archive:
             archive.write(video,safe+'.mp4')
-            if cover and cover.is_file():archive.write(cover,safe+'_封面.png')
+            if cover and cover.is_file():archive.write(cover,cover_arcname(safe,cover))
             archive.writestr(safe+'_发布文案.txt',text)
         with zipfile.ZipFile(temp) as archive:
             if archive.testzip():raise ValueError('发布包完整性检查失败')
@@ -76,20 +79,24 @@ def workspace_product(job, output, publication, verified_hash):
     if output.resolve() != output.absolute():
         raise ValueError('交付产物目录不能经过链接')
     output.mkdir(parents=True, exist_ok=True)
-    video, cover = job/'final.mp4', job/'cover.png'
-    if not video.is_file() or file_digest(video) != verified_hash or not cover.is_file():
+    video, cover = job/'final.mp4', find_cover_file(job)
+    if not video.is_file() or file_digest(video) != verified_hash or cover is None or not cover.is_file():
         raise ValueError('交付源文件缺失或与核验记录不一致')
-    for source, target in ((video, output/'final.mp4'), (cover, output/'cover.png')):
-        link_or_copy(source, target)
+    link_or_copy(video, output/'final.mp4')
+    saved_cover = save_delivery_cover(cover, output)
     write_publication(output/'发布文案.txt', publication_text(publication))
     return {'mode': 'workspace', 'folder': str(output), 'files': 3,
-            'name': publication['title'], 'videoSha256': verified_hash}
+            'name': publication['title'], 'videoSha256': verified_hash,
+            'coverFile': saved_cover.name, 'coverSha256': file_digest(saved_cover)}
 
 
 def workspace_zip(stream, folder, title):
-    """Build a ZIP on request. MP4 and PNG already contain compressed data."""
+    """Build a ZIP on request. MP4 and JPG/PNG already contain compressed data."""
     safe = re.sub(r'[^\w\-\u3400-\u9fff（）()]', '_', title or '养老院探访')[:70]
+    folder = Path(folder)
+    cover = find_cover_file(folder)
     with zipfile.ZipFile(stream, 'w', zipfile.ZIP_STORED) as archive:
-        for name, arcname in (('final.mp4', safe+'.mp4'), ('cover.png', safe+'_封面.png'),
-                              ('发布文案.txt', safe+'_发布文案.txt')):
-            archive.write(Path(folder)/name, arcname)
+        archive.write(folder/'final.mp4', safe+'.mp4')
+        if cover is not None and cover.is_file():
+            archive.write(cover, cover_arcname(safe, cover))
+        archive.write(folder/'发布文案.txt', safe+'_发布文案.txt')

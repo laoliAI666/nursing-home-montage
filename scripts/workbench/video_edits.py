@@ -122,32 +122,50 @@ class VideoEdits:
         output = delivery_folder(task,index,edition['id'])
         if output is None or self.read(root/'delivery.json', {}).get('mode') != 'workspace':
             return None
-        if output.resolve() != output.absolute() or not all((output/name).is_file()
-                and not (output/name).is_symlink() for name in ('final.mp4','cover.png','发布文案.txt')):
+        from media_variants import find_cover_file
+        if output.resolve() != output.absolute() or not (output/'final.mp4').is_file() or (output/'final.mp4').is_symlink() or not (output/'发布文案.txt').is_file() or (output/'发布文案.txt').is_symlink() or find_cover_file(output) is None:
             raise ValueError('工作区的交付产物缺失')
         return output, self.read(root/'plan.json', {}).get('publication', {}).get('title', task['title'])
 
     def media(self, ident, index, kind, version=None):
+        from media_variants import ensure_cover_thumb, find_cover_file, get_ready_video_preview, schedule_video_preview
         task, job, video, folder, edition = self.current(ident, index, version)
         edited = edition['id'] != 'original'
         root = Path(edition['job']) if edited else job
         product = self.workspace_media(ident,index,edition['id'])
         if product is not None:
-            folder, _ = product
-            if kind == 'video':return folder/'final.mp4'
-            if kind == 'cover':return folder/'cover.png'
+            pfolder, _ = product
+            cover = find_cover_file(pfolder)
+            if kind == 'video':return pfolder/'final.mp4'
+            if kind == 'preview':
+                ready_preview = get_ready_video_preview(pfolder/'final.mp4')
+                if ready_preview is not None:
+                    return ready_preview
+                schedule_video_preview(pfolder/'final.mp4')
+                return pfolder/'final.mp4'
+            if kind == 'cover':return cover
+            if kind == 'cover-thumb':return ensure_cover_thumb(cover) if cover else cover
             if kind == 'package':
-                return self.package(root, folder/'final.mp4', folder/'cover.png',
-                                    self.read(root/'plan.json',{}), folder/'发布包.zip')
+                return self.package(root, pfolder/'final.mp4', cover,
+                                    self.read(root/'plan.json',{}), pfolder/'发布包.zip')
         if kind == 'video':
             return video
-        if kind == 'cover':
-            cover = root / 'cover.png'
-            if not cover.is_file() or (ident == 'reference' and not edited):
+        if kind == 'preview':
+            preview_target = (folder / 'reference-preview.mp4') if (ident == 'reference' and not edited) else (Path(video).parent / 'preview.mp4')
+            ready_preview = get_ready_video_preview(Path(video), preview_target)
+            if ready_preview is not None:
+                return ready_preview
+            schedule_video_preview(Path(video), preview_target)
+            return video
+        if kind in ('cover', 'cover-thumb'):
+            cover = find_cover_file(root)
+            if cover is None or (ident == 'reference' and not edited):
                 cover = folder / 'original-cover.png'
                 if not cover.is_file():
                     cover.parent.mkdir(parents=True, exist_ok=True)
                     self.checked(['ffmpeg','-v','error','-y','-i',str(video),'-frames:v','1',str(cover)])
+            if kind == 'cover-thumb':
+                return ensure_cover_thumb(cover, folder / ('reference-cover-thumb.jpg' if ident == 'reference' and not edited else 'cover-thumb.jpg'))
             return cover
         if kind == 'package':
             target = root/'delivery'/'发布包.zip' if ident != 'reference' else root/'delivery'/'workbench'/'发布包.zip' if edited else folder/'original-package'/'发布包.zip'
@@ -329,7 +347,27 @@ class VideoEdits:
             if (v['width'],v['height'])!=(1080,1920):
                 raise ValueError('当前仅支持工作台的 1080 × 1920 竖版视频')
             final=out/'final.mp4'
-            self.checked(['ffmpeg','-v','error','-y','-i',str(source),'-i',str(out/'cover.png'),'-filter_complex',"[1:v]setsar=1[c];[0:v][c]overlay=0:0:enable='eq(n,0)':eof_action=repeat[v]",'-map','[v]','-map','0:a?','-c:v','libx264','-preset','fast','-crf','18','-pix_fmt','yuv420p','-c:a','copy','-fps_mode','passthrough','-movflags','+faststart',str(final)])
+            render_cfg = {}
+            try:
+                render_cfg = self.app.pc.resolved(out).get('render') or {}
+            except Exception:
+                render_cfg = {}
+            crf_val = str(render_cfg.get('crf', 21))
+            max_br = str(render_cfg.get('max_bitrate') or '4M')
+            buf_sz = str(render_cfg.get('buffer_size') or '8M')
+            encode_cmd = [
+                'ffmpeg','-v','error','-y','-i',str(source),'-i',str(out/'cover.png'),
+                '-filter_complex',"[1:v]setsar=1[c];[0:v][c]overlay=0:0:enable='eq(n,0)':eof_action=repeat[v]",
+                '-map','[v]','-map','0:a?',
+                '-c:v','libx264','-preset','fast','-crf',crf_val,
+            ]
+            if float(crf_val) > 15:
+                if max_br:
+                    encode_cmd += ['-maxrate', max_br]
+                if buf_sz:
+                    encode_cmd += ['-bufsize', buf_sz]
+            encode_cmd += ['-pix_fmt','yuv420p','-c:a','copy','-fps_mode','passthrough','-movflags','+faststart',str(final)]
+            self.checked(encode_cmd)
             self.write(folder/'operation.json',dict(operation,status='running',message='正在检查首帧、时长与音轨…'))
             self.checked(['ffmpeg','-v','error','-i',str(final),'-f','null','-'])
             after=self.probe(final);a=next(s for s in after['streams'] if s['codec_type']=='video')

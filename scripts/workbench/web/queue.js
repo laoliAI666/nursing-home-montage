@@ -246,14 +246,14 @@ function overviewResults() {
     for (const r of task.results) products.set(`${task.id}/${r.index}`,{
       taskId:task.id, index:r.index, version:r.version||'original', title:r.title,
       institutionName:task.institutionName||'', personName:r.personName||task.personName||'',
-      video:r.video, cover:r.cover, package:r.package, time:task.updated
+      video:r.video, videoPreview:r.videoPreview||'', cover:r.cover, coverThumb:r.coverThumb||'', package:r.package, time:task.updated
     });
   }
   for (const task of state.tasks) {
     for (const r of task.results.filter(result=>result.video)) products.set(`${task.id}/${r.index}`,{
       taskId:task.id, index:r.index, version:r.currentVersion||'original', title:r.title,
       institutionName:task.institutionName||'', personName:r.personName||task.personName||'',
-      video:r.video, cover:r.cover, package:r.package, time:task.updated
+      video:r.video, videoPreview:r.videoPreview||'', cover:r.cover, coverThumb:r.coverThumb||'', package:r.package, time:task.updated
     });
   }
   return [...products.values()].sort((a,b)=>b.time-a.time).slice(0,2);
@@ -493,11 +493,14 @@ function batchItems(t) {
       institutionName: t.institutionName || '',
       personName,
       video: r.video,
+      videoPreview: r.videoPreview || '',
       cover: r.cover,
+      coverThumb: r.coverThumb || '',
       package: r.package,
     } : null;
-    const thumbHtml = hasVideo && r.cover
-      ? `<button type="button" class="batch-video-thumb" ${workPlayerTriggerAttrs(playerMeta)} aria-label="播放 ${E(titleText)}"><img src="${E(r.cover)}" alt="" loading="lazy"><span class="batch-thumb-play">${icon('play')}</span></button>`
+    const thumbSrc = r?.coverThumb || r?.cover;
+    const thumbHtml = hasVideo && thumbSrc
+      ? `<button type="button" class="batch-video-thumb" ${workPlayerTriggerAttrs(playerMeta)} aria-label="播放 ${E(titleText)}"><img src="${E(thumbSrc)}" alt="" loading="lazy"><span class="batch-thumb-play">${icon('play')}</span></button>`
       : `<div class="batch-video-thumb is-placeholder" aria-hidden="true">${icon('clapper')}</div>`;
     const titleEl = hasVideo
       ? `<button type="button" class="batch-video-title-btn" ${workPlayerTriggerAttrs(playerMeta)}>${E(titleText)}</button>`

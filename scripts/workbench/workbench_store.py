@@ -982,9 +982,12 @@ class WorkbenchStore:
             [*params, page_size, offset],
         ).fetchall()
 
+        from media_variants import derive_cover_thumb_url, derive_video_preview_url
         items = []
         for r in rows:
             pub_obj = json.loads(r["publish_json"]) if r["publish_json"] else {}
+            cover_url = r["cover_url"]
+            video_url = r["video_url"]
             items.append({
                 "key": r["product_key"],
                 "taskId": r["task_id"],
@@ -1000,8 +1003,10 @@ class WorkbenchStore:
                 "deletionPending": bool(r["deletion_pending"]),
                 "publishOverall": r["publish_overall"],
                 "pubInfo": pub_obj if pub_obj else None,
-                "cover": r["cover_url"],
-                "video": r["video_url"],
+                "cover": cover_url,
+                "coverThumb": derive_cover_thumb_url(cover_url),
+                "video": video_url,
+                "videoPreview": derive_video_preview_url(video_url),
                 "package": r["package_url"],
                 "previewUrl": r["preview_url"],
                 "label": r["label"],

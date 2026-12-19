@@ -46,9 +46,9 @@
   },
   "render": {
     "cli_version": "0.9.44",
-    "crf": 18,
-    "max_bitrate": "7M",
-    "buffer_size": "14M",
+    "crf": 21,
+    "max_bitrate": "4M",
+    "buffer_size": "8M",
     "workers": 4,
     "browser_sandbox": "inherit"
   },
