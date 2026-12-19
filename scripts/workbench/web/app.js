@@ -2,10 +2,12 @@
 const $ = (s, r = document) => r.querySelector(s);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const E = escapeHTML;
-function personPortraitUrl(p) {
+function personPortraitUrl(p, { full = false } = {}) {
   if (!p || !p.id) return '';
-  const v = p.portraitVersion ? ('?v=' + encodeURIComponent(p.portraitVersion)) : '';
-  return `/media/person/${encodeURIComponent(p.id)}${v}`;
+  const qs = [];
+  if (!full) qs.push('size=thumb');
+  if (p.portraitVersion) qs.push('v=' + encodeURIComponent(p.portraitVersion));
+  return `/media/person/${encodeURIComponent(p.id)}${qs.length ? '?' + qs.join('&') : ''}`;
 }
 window.personPortraitUrl = personPortraitUrl;
 const paths = {
@@ -1700,7 +1702,7 @@ function renderPeople() {
       styleLine = `封面：${cName} · 视频：${vName}`;
     }
     const dialectPrefix = p.voice_dialect ? `方言：${dialectLabel(p.voice_dialect, true)} · ` : '';
-    return `<article class="person-card"><div class="portrait-area">${p.hasPortrait ? `<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片">` : ''}${p.isDefault ? badge('默认出镜') : ''}</div><div class="person-card-content"><h2>${E(p.name)} <span data-person-ready="${E(p.id)}">${personReadiness(p)}</span></h2><div class="person-card-opening" data-person-opening-badge="${E(p.id)}">${openingStatusBadge(p)}</div><p class="person-card-styles">${E(dialectPrefix + styleLine)}</p><button class="secondary" data-action="edit-person" data-id="${E(p.id)}">编辑人物资料 ${icon('arrow-right')}</button></div></article>`;
+    return `<article class="person-card"><div class="portrait-area">${p.hasPortrait ? `<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片" loading="lazy" decoding="async">` : ''}${p.isDefault ? badge('默认出镜') : ''}</div><div class="person-card-content"><h2>${E(p.name)} <span data-person-ready="${E(p.id)}">${personReadiness(p)}</span></h2><div class="person-card-opening" data-person-opening-badge="${E(p.id)}">${openingStatusBadge(p)}</div><p class="person-card-styles">${E(dialectPrefix + styleLine)}</p><button class="secondary" data-action="edit-person" data-id="${E(p.id)}">编辑人物资料 ${icon('arrow-right')}</button></div></article>`;
   }).join('')}<button class="add-person" data-action="add-person">${icon('plus')}<strong>添加一位新数字人</strong><small>形象、声音、风格、配乐与平台账号<br>一次绑好，做片直接复用。</small></button></div>`;
   scheduleOpeningPrebakePoll();
   if (editPerson !== undefined && (!personEditorDialog || !personEditorDialog.isConnected)) {
@@ -1712,7 +1714,7 @@ function personPortraitEditor(p) {
     <label class="field-label">人物图片</label>
     <div class="person-portrait-row">
       <div class="person-portrait-preview" id="person-portrait-preview">
-        ${p.hasPortrait ? `<img src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片">` : icon('person')}
+        ${p.hasPortrait ? `<img src="${E(personPortraitUrl(p))}" alt="${E(p.name)}的数字人照片" loading="lazy" decoding="async">` : icon('person')}
       </div>
       <div class="person-portrait-controls">
         <div class="person-portrait-actions">
@@ -1878,7 +1880,7 @@ function personEditor() {
                   <button type="button" class="secondary" data-action="start-voice-training">复刻</button>
                 </div>
                 <p id="person-voice-status" class="form-help" role="status"></p>
-                <audio id="person-clone-demo" controls preload="metadata" aria-label="试听原录音" hidden></audio>
+                <audio id="person-clone-demo" controls preload="none" aria-label="试听原录音" hidden></audio>
                 <p id="person-selected-recording" class="form-help" hidden></p>
               </div>
               ${p?`<details id="voice-preview" class="form-group" ${p.speaker?'':'hidden'}>

@@ -11,6 +11,7 @@ import json
 import mimetypes
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("font/otf", ".otf")
+mimetypes.add_type("font/woff2", ".woff2")
 mimetypes.add_type("image/svg+xml", ".svg")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("image/x-icon", ".ico")
@@ -725,7 +726,7 @@ class App:
                 "vRoom": "/media/style-demo/video-room.jpg",
                 "vGarden": "/media/style-demo/video-garden.jpg",
                 "vLobby": "/media/style-demo/video-lobby.jpg",
-                "font": "/media/style-demo/font.otf",
+                "font": "/media/style-demo/font.woff2",
             },
         }
 
@@ -3036,9 +3037,18 @@ class Handler(BaseHTTPRequestHandler):
         path = custom if custom is not None else (HERE / "web" / "brand-icon.svg")
         if not path.is_file():
             raise ValueError("工作台图标不存在")
+        etag = self._file_etag(path)
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if inm == etag or inm == f"W/{etag}":
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            return
         data = path.read_bytes()
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        extra = [("Cache-Control", "no-cache")]
+        extra = [("Cache-Control", "no-cache"), ("ETag", etag)]
         if ctype == "image/svg+xml":
             extra.append(("Content-Security-Policy", "sandbox"))
         self.send_response(200)
@@ -3204,6 +3214,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.file(ready)
                 schedule_video_preview(view_path, preview_dst)
                 return self.file(view_path, cacheable_override=False)
+            if kind == "preview" and asset["kind"] == "image":
+                from media_variants import ensure_cover_thumb
+                sha_tag = str(asset.get("sha256") or aid)[:12]
+                preview_dst = self.app.library.path(ident).parent / "previews" / f"{aid}_{sha_tag}.jpg"
+                return self.file(ensure_cover_thumb(view_path, preview_dst, max_width=1440, quality=4))
             if kind == "thumb" and asset["kind"] in ("image", "video"):
                 query = parse_qs(urlsplit(self.path).query)
                 seek_sec = None
@@ -3235,16 +3250,19 @@ class Handler(BaseHTTPRequestHandler):
                     cmd = ["ffmpeg", "-v", "error", "-y"]
                     if asset["kind"] == "video" and effective_seek is not None and effective_seek > 0:
                         cmd += ["-ss", f"{effective_seek:.2f}"]
-                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", str(thumb)]
+                    cmd += ["-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", "-q:v", "6", str(thumb)]
                     run_command(cmd, capture_output=True, timeout=30)
                     # Fallback to first frame if seeking past EOF or odd container failed to emit a frame.
                     if asset["kind"] == "video" and (not thumb.is_file() or thumb.stat().st_size == 0):
-                        fallback_cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", str(thumb)]
+                        fallback_cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(view_path), "-frames:v", "1", "-vf", "scale=720:480:force_original_aspect_ratio=decrease", "-q:v", "6", str(thumb)]
                         run_command(fallback_cmd, capture_output=True, timeout=30)
                 return self.file(thumb)
             raise ValueError("不支持这种素材预览")
         if parts[2] == "style-demo" and len(parts) == 4:
             demo_name = parts[3]
+            if demo_name == "font.woff2":
+                subset = self.app.skill / "assets/styles/demo/style-demo-font.woff2"
+                return self.file(subset if subset.is_file() else (self.app.skill / "assets/NotoSansSC-Black.otf"))
             if demo_name == "font.otf":
                 return self.file(self.app.skill / "assets/NotoSansSC-Black.otf")
             allowed_demo = {
@@ -3257,7 +3275,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.file(self.app.skill / "assets/styles/demo" / demo_name)
         if parts[2] == "person" and len(parts) == 4:
             p = self.app.pc.load()["people"].get(parts[3], {})
-            return self.file(self.app.pc.asset_path(p.get("portrait")))
+            portrait = self.app.pc.asset_path(p.get("portrait"))
+            size_param = (parse_qs(urlsplit(self.path).query).get("size") or [""])[0].strip().lower()
+            if size_param == "thumb" and portrait and Path(portrait).is_file():
+                from media_variants import ensure_cover_thumb
+                p_path = Path(portrait)
+                thumb_dst = p_path.parent / f"{p_path.stem}-thumb.jpg"
+                return self.file(ensure_cover_thumb(p_path, thumb_dst, max_width=480, quality=6))
+            return self.file(portrait)
         if parts[2] == "person" and len(parts) == 5 and parts[4] == "opening-preview":
             cfg = self.app.pc.load()
             p = cfg["people"].get(parts[3])
@@ -3386,15 +3411,18 @@ class Handler(BaseHTTPRequestHandler):
             return "no-store"
         parsed = urlsplit(self.path)
         path = parsed.path
+        v = (parse_qs(parsed.query).get("v") or [""])[0].strip()
+        has_ver = bool(re.fullmatch(r"[0-9a-fA-F]{8,64}|\d{8,24}", v))
         if path.startswith("/media/archive/"):
-            v = (parse_qs(parsed.query).get("v") or [""])[0].strip()
-            if re.fullmatch(r"[0-9a-fA-F]{8,64}|\d{8,16}", v):
-                return "private, max-age=86400"
-            return "no-store"
+            return "private, max-age=86400" if has_ver else "no-store"
+        if path.startswith("/media/person/"):
+            return "private, max-age=86400" if has_ver else "no-cache"
+        if path.startswith("/media/music/"):
+            return "private, max-age=86400"
         if path.startswith("/media/library/") and path.rsplit("/", 1)[-1] in ("thumb", "preview"):
             return "private, max-age=86400"
         if path.startswith("/media/style-demo/"):
-            return "public, max-age=86400"
+            return "public, max-age=604800"
         if path in ("/media/reference/cover", "/media/reference/preview"):
             return "private, max-age=3600"
         if not path.startswith("/media/") and not path.startswith("/api/"):

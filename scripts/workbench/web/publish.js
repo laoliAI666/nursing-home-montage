@@ -697,7 +697,7 @@ async function openPublishDialog(itemsToPublish, opener) {
 
       return `<div class="publish-dialog-item" data-dlg-card="${idx}">
         <div class="publish-dialog-item-top">
-          <div class="publish-item-thumb">${item.coverUrl ? `<img src="${E(item.coverUrl)}" alt="">` : icon('video')}</div>
+          <div class="publish-item-thumb">${item.coverUrl ? `<img src="${E(item.coverUrl)}" alt="" loading="lazy" decoding="async">` : icon('video')}</div>
           <div style="min-width:0;flex:1">
             <strong>${E(item.title)}</strong>
             <p class="publish-item-sub">${E(item.institutionName || '未关联机构')} · 数字人：${E(item.personName || '未识别')}</p>
@@ -793,7 +793,7 @@ function publishItemRowHtml(batch, item) {
     : '';
 
   return `<div class="publish-item-row">
-    <div class="publish-item-thumb">${item.coverUrl ? `<img src="${E(item.coverUrl)}" alt="">` : icon('video')}</div>
+    <div class="publish-item-thumb">${item.coverUrl ? `<img src="${E(item.coverUrl)}" alt="" loading="lazy" decoding="async">` : icon('video')}</div>
     <div class="publish-item-info">
       <strong title="${E(item.title)}">${E(item.title)}</strong>
       <p class="publish-item-sub">${E(item.institutionName || '未关联机构')} · ${E(item.personName || '')}</p>

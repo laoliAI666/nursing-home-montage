@@ -1,7 +1,8 @@
 /* Style Library (风格库) & Digital Human Visual Style Bindings */
 @font-face {
   font-family: 'StyleDemoBlack';
-  src: url('/media/style-demo/font.otf') format('opentype');
+  src: url('/media/style-demo/font.woff2') format('woff2'),
+       url('/media/style-demo/font.otf') format('opentype');
   font-weight: 900;
   font-display: swap;
 }

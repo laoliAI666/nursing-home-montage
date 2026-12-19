@@ -52,7 +52,7 @@ function buildDemoCoverInput(entry, scale = 1 / 3) {
     identity: { person_id: 'demo', person_name: '林小暖', social_media_name: '林暖带你看' },
     avatar: demo.host || '/media/style-demo/virtual-host.png',
     avatar_box: [365, 750, 680, 955],
-    font: demo.font || '/media/style-demo/font.otf',
+    font: demo.font || '/media/style-demo/font.woff2',
     photos: [
       { data: demo.room || '/media/style-demo/scene-room.jpg' },
       { data: demo.garden || '/media/style-demo/scene-garden.jpg' },
@@ -330,8 +330,8 @@ function videoPreviewHtml(entry, uid = 'v') {
   const side = entry.videoSpec?.avatarSide === 'right' ? 'side-right' : 'side-left';
   return `<div class="video-stage-wrap">
     <div class="video-stage-inner">
-      <img class="video-stage-bg" src="${E(bgUrl)}" alt="">
-      <img class="video-stage-host ${side}" src="${E(demo.host || '/media/style-demo/virtual-host.png')}" alt="">
+      <img class="video-stage-bg" src="${E(bgUrl)}" alt="" loading="lazy" decoding="async">
+      <img class="video-stage-host ${side}" src="${E(demo.host || '/media/style-demo/virtual-host.png')}" alt="" loading="lazy" decoding="async">
       ${videoStyleSvg(entry, uid)}
     </div>
   </div>`;

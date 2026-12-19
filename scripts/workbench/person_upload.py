@@ -205,6 +205,7 @@ def replace_person_portrait(app, ident, filename, photo_data, run):
                     continue
                 if resolved.is_file():
                     resolved.unlink(missing_ok=True)
+                    (resolved.parent / f'{resolved.stem}-thumb.jpg').unlink(missing_ok=True)
             except OSError:
                 pass
     return {'id': ident, 'name': person_name, 'portraitVersion': portrait_version}

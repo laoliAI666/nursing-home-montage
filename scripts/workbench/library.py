@@ -60,9 +60,13 @@ class Library:
         cover, cover_time, cover_focus_y = resolve_institution_cover(value, prep_data)
         thumb_url = None
         if cover:
-            thumb_url = f"/media/library/{ident}/{cover['id']}/thumb"
+            thumb_params = []
             if cover.get("kind") == "video" and cover_time is not None:
-                thumb_url += f"?t={cover_time:.2f}"
+                thumb_params.append(f"t={cover_time:.2f}")
+            c_ver = str(cover.get("sha256") or "")[:12]
+            if c_ver:
+                thumb_params.append(f"v={c_ver}")
+            thumb_url = f"/media/library/{ident}/{cover['id']}/thumb" + (f"?{'&'.join(thumb_params)}" if thumb_params else "")
         result = {k: value.get(k) for k in ("id", "name", "address", "description", "created", "updated", "revision", "reference", "coverAsset", "createdByName", "updatedByName")}
         result.update(counts={k: sum(a["kind"] == k for a in enabled) for k in ("video", "image", "text")},
                       fileCount=len(current), enabledCount=len(enabled), taskCount=len(tasks),
@@ -78,7 +82,7 @@ class Library:
                 vq = f"?v={v_tag}" if v_tag else ""
                 return {k: v for k, v in a.items() if k != "stored"} | {
                     "url": f"/media/library/{ident}/{a['id']}/file",
-                    "previewUrl": f"/media/library/{ident}/{a['id']}/preview{vq}" if a["kind"] == "video" else None,
+                    "previewUrl": f"/media/library/{ident}/{a['id']}/preview{vq}" if a["kind"] in ("video", "image") else None,
                     "thumbnail": f"/media/library/{ident}/{a['id']}/thumb{vq}" if a["kind"] != "text" else None,
                     "textUrl": f"/api/library/{ident}/text/{a['id']}" if a["kind"] == "text" else None,
                     **({"analysis": prep.asset_view(ident, a, prep_data)} if prep else {}),
