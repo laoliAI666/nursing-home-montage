@@ -1,5 +1,5 @@
 {
-  "version": "3.42.2",
+  "version": "3.42.3",
   "config_schema": 1,
   "minimum_python": "3.11",
   "hyperframes": "0.9.44",

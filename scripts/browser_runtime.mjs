@@ -21,6 +21,13 @@ export async function acquireLockedBrowser(packageFile,width=1400,height=1000){
  if(!modulePath)throw new Error('Pinned engine browser exports missing; reinstall the pinned package, do not patch its cache');
  const runtime=await import(pathToFileURL(modulePath));
  if(!runtime.acquireBrowser||!runtime.buildChromeArgs)throw new Error('Pinned browser API mismatch');
- const lease=await runtime.acquireBrowser(runtime.buildChromeArgs({width,height},{browserGpuMode:'software'}),{enableBrowserPool:false});
+ const BEGIN_FRAME_CONTROL_FLAGS=new Set([
+  '--deterministic-mode',
+  '--enable-begin-frame-control',
+  '--run-all-compositor-stages-before-draw',
+  '--disable-new-content-rendering-timeout',
+ ]);
+ const chromeArgs=runtime.buildChromeArgs({width,height},{browserGpuMode:'software'}).filter((flag)=>!BEGIN_FRAME_CONTROL_FLAGS.has(flag));
+ const lease=await runtime.acquireBrowser(chromeArgs,{enableBrowserPool:false});
  return {browser:lease.browser,close:()=>lease.release()};
 }
