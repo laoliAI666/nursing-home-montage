@@ -563,6 +563,51 @@ class Pipeline:
         if not entry.is_file(): raise ValueError('原冻结引擎缺失，不改用新版继续付费生成')
         return entry
 
+    def _refresh_pre_setup_runtime(self, job, journal):
+        """If setup has never finished and no paid/render artifacts exist, unfreeze stale engine after workbench upgrade."""
+        job = Path(job)
+        steps = set(journal.get('steps') or [])
+        if 'setup' in steps or not steps.issubset({'validate-plan', 'content-review'}):
+            return None
+        runtime_path = job / 'runtime.json'
+        if not runtime_path.is_file():
+            return None
+        for paid_marker in ('voice.json', 'avatars.json', 'cover.png', 'renders', 'runs'):
+            if (job / paid_marker).exists():
+                return None
+        runtime = self.read(runtime_path, {})
+        if not isinstance(runtime, dict):
+            return None
+        version_file = self.app.skill / 'VERSION'
+        current_version = version_file.read_text(encoding='utf-8').strip() if version_file.is_file() else ''
+        frozen_version = str(runtime.get('version') or '').strip()
+        frozen_engine = Path(runtime.get('engine') or '')
+        lock_differs = False
+        try:
+            cur_lock = self.app.skill / 'assets/render-project/package-lock.json'
+            old_lock = frozen_engine / 'assets/render-project/package-lock.json'
+            if cur_lock.is_file() and old_lock.is_file() and fingerprint(cur_lock) != fingerprint(old_lock):
+                lock_differs = True
+        except OSError:
+            lock_differs = True
+        if not lock_differs and (not current_version or frozen_version == current_version):
+            return None
+        runtime_path.unlink(missing_ok=True)
+        for rel in (
+            'package.json',
+            'package-lock.json',
+            'hyperframes.json',
+            'dependencies-cache.json',
+            'assets/gsap.min.js',
+        ):
+            p = job / rel
+            if p.exists() or p.is_symlink():
+                p.unlink(missing_ok=True)
+        nm = job / 'node_modules'
+        if nm.is_symlink():
+            nm.unlink(missing_ok=True)
+        return {'fromVersion': frozen_version or 'unknown', 'toVersion': current_version or 'current'}
+
     def command(self, entry, *args):
         if getattr(self.app,'service_mode','standalone')=='host':
             # Retain the target's declared uv environment and the narrow mkdir
@@ -1117,6 +1162,16 @@ class Pipeline:
                 self.write(job / 'state.json', {**self.read(job / 'state.json', {}), 'phase': 'rendered', 'next': 'Verify rendered frames and loudness'})
                 (job / 'speculative-render.json').unlink(missing_ok=True)
             else:
+                if step == 'setup' and not self.invoke_override:
+                    refreshed = self._refresh_pre_setup_runtime(job, journal)
+                    if refreshed:
+                        self.app.queue.report(
+                            ident,
+                            lease,
+                            PHASE[step],
+                            'running',
+                            f"检测到工作台已更新至 v{refreshed['toVersion']}，自动刷新引擎后继续执行 setup",
+                        )
                 if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
                     pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
                     if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):

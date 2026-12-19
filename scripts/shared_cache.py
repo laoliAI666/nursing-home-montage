@@ -195,6 +195,20 @@ class SharedCache:
         return value, hit, content_hash
 
 
+def _copy_writable(source, target):
+    """Atomically write a user-writable copy even if source or existing target is 0400 read-only."""
+    source, target = Path(source), Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f'.{target.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        shutil.copyfile(source, temp)
+        if os.name != 'nt':
+            temp.chmod(0o644)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def install_dependencies(project, job, template, run):
     """Install one pinned dependency tree per lockfile/platform, then share it."""
     import platform
@@ -206,7 +220,7 @@ def install_dependencies(project, job, template, run):
         marker=pool/'installed.json'
         if not marker.is_file() or not (pool/'node_modules').is_dir():
             pool.mkdir(parents=True,exist_ok=True)
-            for name in ('package.json','package-lock.json'):shutil.copy2(template/name,pool/name)
+            for name in ('package.json','package-lock.json'):_copy_writable(template/name,pool/name)
             run(['npm','ci','--ignore-scripts','--no-audit','--no-fund'],cwd=pool)
             marker.write_text(json.dumps({'key':key,'lock':file_hash(pool/'package-lock.json')}))
         elif json.loads(marker.read_text()).get('lock')!=file_hash(pool/'package-lock.json'):

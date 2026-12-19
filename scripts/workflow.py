@@ -109,7 +109,9 @@ def copy_asset(src,dst):
     src=Path(src).resolve();dst=Path(dst);dst.parent.mkdir(parents=True,exist_ok=True)
     if dst.exists():
         if sha(src)!=sha(dst):raise RuntimeError('Asset changed; use a new output directory: '+str(dst))
-    elif src!=dst:shutil.copy2(src,dst)
+    elif src!=dst:
+        shutil.copyfile(src,dst)
+        if os.name!='nt':dst.chmod(0o644)
     return dst
 def extract_text(path):
     path=Path(path);ext=path.suffix.lower()
