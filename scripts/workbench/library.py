@@ -133,39 +133,115 @@ class Library:
         if hasattr(self.app, "store"):
             self.app.store.sync_institution(value["id"])
 
+    def _unique_asset_name(self, value, rel_name):
+        used = {str(a.get("name") or "").lower() for a in value.get("assets", []) if a.get("current")}
+        if rel_name.lower() not in used:
+            return rel_name
+        rel = Path(rel_name)
+        stem, suffix, parent = rel.stem, rel.suffix, rel.parent
+        idx = 2
+        while True:
+            candidate_name = f"{stem} ({idx}){suffix}"
+            candidate = (parent / candidate_name).as_posix() if str(parent) != "." else candidate_name
+            if candidate.lower() not in used:
+                return candidate
+            idx += 1
+
     def add_source(self, ident, folder, record_source=True):
         source = self.app.scan(folder)
         if not source["files"]:
             raise ValueError("文件夹中没有可用的视频、照片或介绍文档")
+        staged_root = (self.app.data / "uploads").resolve()
+        source_path = Path(source["folder"]).resolve()
+        staged = source_path.is_relative_to(staged_root)
         with self.app.transaction():
             value = self.get(ident)
-            source_versions = value.setdefault("sourceVersions", {}).setdefault(source["folder"], {})
+            source_versions = None if staged else value.setdefault("sourceVersions", {}).setdefault(source["folder"], {})
             assets_dir = self.path(ident).parent / "assets"
             assets_dir.mkdir(exist_ok=True)
             added = changed = skipped = 0
             for row in source["files"]:
                 path = Path(source["folder"]) / row["name"]
                 sha = fingerprint(path)
-                old = next((a for a in value["assets"] if a["current"] and a["name"] == row["name"]), None)
-                if source_versions.get(row["name"]) == sha:
+                if not staged and source_versions.get(row["name"]) == sha:
                     skipped += 1
                     continue
-                source_versions[row["name"]] = sha
-                if old and old["sha256"] == sha:
+                old = None
+                if not staged:
+                    old = next(
+                        (a for a in value["assets"]
+                         if a["current"] and a.get("sourceFolder") == source["folder"] and a.get("sourceRelName") == row["name"]),
+                        None,
+                    )
+                    if old is None and row["name"] in source_versions:
+                        old = next((a for a in value["assets"] if a["current"] and a["name"] == row["name"]), None)
+                if old is not None:
+                    source_versions[row["name"]] = sha
+                    if old["sha256"] == sha:
+                        skipped += 1
+                        continue
+                    aid = uuid.uuid4().hex[:12]
+                    stored = aid + path.suffix.lower()
+                    shutil.copy2(path, assets_dir / stored)
+                    old["current"] = False
+                    changed += 1
+                    entry = {
+                        "id": aid,
+                        "name": old["name"],
+                        "kind": row["kind"],
+                        "bytes": row["bytes"],
+                        "sha256": sha,
+                        "stored": stored,
+                        "current": True,
+                        "enabled": True,
+                        "version": old["version"] + 1,
+                        "added": time.time(),
+                        "sourceFolder": source["folder"],
+                        "sourceRelName": row["name"],
+                    }
+                    if old.get("originalName"):
+                        entry["originalName"] = old["originalName"]
+                    value["assets"].append(entry)
+                    continue
+                dup = next(
+                    (a for a in value["assets"]
+                     if a["current"] and a["sha256"] == sha and (
+                         a["name"] == row["name"]
+                         or a.get("originalName") == row["name"]
+                         or a.get("sourceRelName") == row["name"]
+                     )),
+                    None,
+                )
+                if dup is not None:
+                    if not staged:
+                        source_versions[row["name"]] = sha
                     skipped += 1
                     continue
+                if not staged:
+                    source_versions[row["name"]] = sha
                 aid = uuid.uuid4().hex[:12]
                 stored = aid + path.suffix.lower()
                 shutil.copy2(path, assets_dir / stored)
-                if old:
-                    old["current"] = False
-                    changed += 1
-                else:
-                    added += 1
-                value["assets"].append({"id": aid, "name": row["name"], "kind": row["kind"], "bytes": row["bytes"], "sha256": sha, "stored": stored, "current": True, "enabled": True, "version": old["version"] + 1 if old else 1, "added": time.time()})
-            staged_root = (self.app.data / "uploads").resolve()
-            source_path = Path(source["folder"]).resolve()
-            staged = source_path.is_relative_to(staged_root)
+                asset_name = self._unique_asset_name(value, row["name"])
+                added += 1
+                entry = {
+                    "id": aid,
+                    "name": asset_name,
+                    "kind": row["kind"],
+                    "bytes": row["bytes"],
+                    "sha256": sha,
+                    "stored": stored,
+                    "current": True,
+                    "enabled": True,
+                    "version": 1,
+                    "added": time.time(),
+                }
+                if asset_name != row["name"]:
+                    entry["originalName"] = row["name"]
+                if not staged:
+                    entry["sourceFolder"] = source["folder"]
+                    entry["sourceRelName"] = row["name"]
+                value["assets"].append(entry)
             if record_source and not staged and source["folder"] not in value["sources"]:
                 value["sources"].append(source["folder"])
             if added or changed:
@@ -241,15 +317,22 @@ class Library:
             destination = self.app.task_path(task_id).parent / "source"
             destination.mkdir(parents=True, exist_ok=True)
             manifest = []
+            used_dests = set()
             for a in selected:
                 src = self.path(ident).parent / "assets" / a["stored"]
                 if not src.is_file() or fingerprint(src) != a["sha256"]:
                     raise ValueError("素材文件缺失或被修改，请重新导入：" + a["name"])
-                dest = destination / a["name"]
+                snap_name = a["name"]
+                if snap_name.lower() in used_dests:
+                    rel = Path(snap_name)
+                    candidate = f"{rel.stem}_{a['id'][:6]}{rel.suffix}"
+                    snap_name = (rel.parent / candidate).as_posix() if str(rel.parent) != "." else candidate
+                used_dests.add(snap_name.lower())
+                dest = destination / snap_name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 from publish_assets import link_or_copy
                 link_or_copy(src, dest)
-                manifest.append({k: a[k] for k in ("id", "name", "sha256", "version")})
+                manifest.append({"id": a["id"], "name": snap_name, "sha256": a["sha256"], "version": a["version"]})
             introduction = "机构名称：" + value["name"] + ("\n机构位置：" + value["address"] if value["address"] else "") + ("\n用户确认的机构介绍：\n" + value["description"] if value["description"] else "")
             (destination / ("000_机构资料_" + ident + ".txt")).write_text(introduction, encoding="utf-8")
             return {"institutionId": ident, "institutionName": value["name"], "institutionRevision": value["revision"], "source": str(destination), "materialSnapshot": manifest, "counts": {**counts, "text": counts["text"] + 1}}

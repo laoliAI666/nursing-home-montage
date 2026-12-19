@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+import json
 import os
 import shutil
 import subprocess
@@ -188,6 +189,90 @@ def ensure_cover_thumb(
     return cover_path
 
 
+def preview_skip_marker_path(preview_path: Path) -> Path:
+    """Return the hidden sidecar marker recording that transcoding did not reduce size."""
+    p = Path(preview_path)
+    return p.with_name(f".{p.name}.skip.json")
+
+
+def clear_video_preview_skip_marker(preview_path: Path) -> None:
+    try:
+        preview_skip_marker_path(preview_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _video_preview_signature(
+    video_path: Path,
+    *,
+    max_width: int,
+    crf: int,
+    maxrate: str,
+    bufsize: str,
+) -> dict | None:
+    try:
+        st = Path(video_path).stat()
+    except OSError:
+        return None
+    return {
+        "srcSize": int(st.st_size),
+        "srcMtimeNs": int(st.st_mtime_ns),
+        "maxWidth": int(max_width),
+        "crf": int(crf),
+        "maxrate": str(maxrate),
+        "bufsize": str(bufsize),
+    }
+
+
+def _write_video_preview_skip_marker(preview_path: Path, signature: dict, *, candidate_size: int) -> None:
+    marker = preview_skip_marker_path(preview_path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_name(f"{marker.name}.{uuid.uuid4().hex[:8]}.tmp")
+    payload = {
+        "reason": "not_smaller",
+        "signature": signature,
+        "candidateSize": int(candidate_size),
+    }
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(marker)
+    except OSError:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def is_video_preview_skipped(
+    video_path: Path,
+    preview_path: Path | None = None,
+    *,
+    max_width: int = DEFAULT_VIDEO_PREVIEW_MAX_WIDTH,
+    crf: int = DEFAULT_VIDEO_PREVIEW_CRF,
+    maxrate: str = DEFAULT_VIDEO_PREVIEW_MAXRATE,
+    bufsize: str = DEFAULT_VIDEO_PREVIEW_BUFSIZE,
+) -> bool:
+    """Return True if a previous successful transcode for this exact source & params did not save >=10% size."""
+    video_path = Path(video_path)
+    dst = Path(preview_path) if preview_path is not None else (video_path.parent / VIDEO_PREVIEW_FILENAME)
+    marker = preview_skip_marker_path(dst)
+    try:
+        if not marker.is_file() or marker.is_symlink():
+            return False
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("reason") != "not_smaller":
+            return False
+        sig = _video_preview_signature(
+            video_path,
+            max_width=max_width,
+            crf=crf,
+            maxrate=maxrate,
+            bufsize=bufsize,
+        )
+        return sig is not None and data.get("signature") == sig
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def ensure_video_preview(
     video_path: Path,
     preview_path: Path | None = None,
@@ -209,6 +294,22 @@ def ensure_video_preview(
     with lock:
         if _is_fresh(dst, video_path):
             return dst
+        sig = _video_preview_signature(
+            video_path,
+            max_width=max_width,
+            crf=crf,
+            maxrate=maxrate,
+            bufsize=bufsize,
+        )
+        if sig is not None and is_video_preview_skipped(
+            video_path,
+            dst,
+            max_width=max_width,
+            crf=crf,
+            maxrate=maxrate,
+            bufsize=bufsize,
+        ):
+            return None
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4")
         try:
@@ -241,8 +342,11 @@ def ensure_video_preview(
             src_size = video_path.stat().st_size
             dst_size = tmp.stat().st_size
             if src_size > 0 and dst_size >= src_size * 0.9:
+                if sig is not None:
+                    _write_video_preview_skip_marker(dst, sig, candidate_size=dst_size)
                 return None
             tmp.replace(dst)
+            clear_video_preview_skip_marker(dst)
             return dst
         except (OSError, subprocess.SubprocessError):
             return None
@@ -274,6 +378,15 @@ def schedule_video_preview(
         return False
     dst = Path(preview_path) if preview_path is not None else (video_path.parent / VIDEO_PREVIEW_FILENAME)
     if _is_fresh(dst, video_path):
+        return False
+    if is_video_preview_skipped(
+        video_path,
+        dst,
+        max_width=max_width,
+        crf=crf,
+        maxrate=maxrate,
+        bufsize=bufsize,
+    ):
         return False
     key = str(dst.resolve() if dst.parent.exists() else dst)
     with _LOCKS_GUARD:

@@ -723,7 +723,7 @@ class ProductArchive:
                 raise ValueError('成品不存在，无法更新封面')
 
         # Phase 2: stage full new revision directory & verify hashes BEFORE flipping pointer.
-        from media_variants import ensure_cover_thumb, save_delivery_cover, schedule_video_preview
+        from media_variants import clear_video_preview_skip_marker, ensure_cover_thumb, save_delivery_cover, schedule_video_preview
         staged_hashes = None
         staged_cover_name = 'cover.png'
         if use_manifest:
@@ -817,6 +817,7 @@ class ProductArchive:
                     _replace_file(new_video, df / 'final.mp4')
                     saved_df_cover = save_delivery_cover(new_cover, df)
                     (df / 'preview.mp4').unlink(missing_ok=True)
+                    clear_video_preview_skip_marker(df / 'preview.mp4')
                     (df / 'cover-thumb.jpg').unlink(missing_ok=True)
                     try:
                         ensure_cover_thumb(saved_df_cover)

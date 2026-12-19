@@ -21,6 +21,7 @@ class MaterialPreparation:
         self.lock = threading.RLock()
         self.threads = {}
         self.active_runs = {}
+        self._pending_rerun = set()
         self._mezz_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mezz-prep")
         self._mezz_inflight = set()
         self._mezz_lock = threading.Lock()
@@ -388,8 +389,10 @@ class MaterialPreparation:
             existing = self.threads.get(ident)
             if existing and existing.is_alive():
                 if auto:
+                    self._pending_rerun.add(ident)
                     return self.summary(value)
                 raise ValueError("这家机构正在后台整理素材，请等待当前整理完成。")
+            self._pending_rerun.discard(ident)
 
             data = self._load(ident)
             items = data.setdefault("items", {})
@@ -542,25 +545,118 @@ class MaterialPreparation:
 
     def _worker(self, ident, run_id, mode, asset_id):
         try:
-            value = self.app.library.get(ident)
+            current_mode = mode
+            current_asset_id = asset_id
+            max_followup_rounds = 20
+            rounds = 0
+            while True:
+                value = self.app.library.get(ident)
+                data = self._load(ident)
+                items = data.setdefault("items", {})
+
+                if current_mode == "single":
+                    targets = [a for a in value.get("assets", []) if a.get("current") and a["id"] == current_asset_id]
+                else:
+                    targets = [a for a in value.get("assets", []) if a.get("current") and a.get("enabled")]
+
+                if current_mode == "incremental":
+                    pending = [a for a in targets if not self._asset_ready(a, items.get(a["sha256"]))]
+                else:
+                    pending = list(targets)
+
+                if rounds > 0:
+                    if not pending:
+                        with self.lock:
+                            if ident in self._pending_rerun and rounds < max_followup_rounds:
+                                self._pending_rerun.discard(ident)
+                                rounds += 1
+                                continue
+                            now = time.time()
+                            data.update(
+                                status="ready",
+                                processed=len(targets),
+                                total=len(targets),
+                                currentName="",
+                                currentStage="done",
+                                completedAt=now,
+                                error=None,
+                                needsModel=False,
+                                targetAssetId=None,
+                            )
+                            self._save(ident, data)
+                            if self.active_runs.get(ident) == run_id:
+                                self.active_runs.pop(ident, None)
+                                self.threads.pop(ident, None)
+                            return
+                    needs_vision = any(a["kind"] in MEDIA_KINDS for a in pending)
+                    model_ok = bool(self.app.models.public().get("configured"))
+                    if needs_vision and not model_ok:
+                        self._extract_local_only(ident, pending, data)
+                        data.update(
+                            status="failed",
+                            mode="incremental",
+                            error="请先在「设置」中填写制作模型的 API Key，再整理实拍画面。",
+                            needsModel=True,
+                            currentName="",
+                            currentStage="needs_model",
+                            targetAssetId=None,
+                            total=len(pending),
+                            processed=0,
+                        )
+                        self._save(ident, data)
+                        return
+
+                total = len(pending)
+                processed = 0
+                data.update(mode=current_mode, total=total, processed=0, currentStage="metadata", error=None, needsModel=False, targetAssetId=current_asset_id)
+                self._save(ident, data)
+
+                self._run_prep_round(ident, data, items, pending)
+
+                with self.lock:
+                    if ident in self._pending_rerun and rounds < max_followup_rounds:
+                        self._pending_rerun.discard(ident)
+                        rounds += 1
+                        current_mode = "incremental"
+                        current_asset_id = None
+                        continue
+                    now = time.time()
+                    data.update(
+                        status="ready",
+                        processed=total,
+                        currentName="",
+                        currentStage="done",
+                        completedAt=now,
+                        error=None,
+                        needsModel=False,
+                        targetAssetId=None,
+                    )
+                    self._save(ident, data)
+                    if self.active_runs.get(ident) == run_id:
+                        self.active_runs.pop(ident, None)
+                        self.threads.pop(ident, None)
+                    break
+        except Exception as exc:
+            msg = self.app.redact(str(exc))[:500] or "素材整理出现异常，请重试。"
             data = self._load(ident)
-            items = data.setdefault("items", {})
+            data.update(
+                status="failed",
+                error=msg,
+                needsModel="API Key" in msg or "模型" in msg and "配置" in msg,
+                currentStage="failed",
+                targetAssetId=None,
+            )
+            self._save(ident, data)
+        finally:
+            with self.lock:
+                if self.active_runs.get(ident) == run_id:
+                    self.active_runs.pop(ident, None)
+                    self.threads.pop(ident, None)
+                    self._pending_rerun.discard(ident)
 
-            if mode == "single":
-                targets = [a for a in value.get("assets", []) if a.get("current") and a["id"] == asset_id]
-            else:
-                targets = [a for a in value.get("assets", []) if a.get("current") and a.get("enabled")]
-
-            if mode == "incremental":
-                pending = [a for a in targets if not self._asset_ready(a, items.get(a["sha256"]))]
-            else:
-                pending = list(targets)
-
+    def _run_prep_round(self, ident, data, items, pending):
             total = len(pending)
             processed = 0
-            data.update(total=total, processed=0, currentStage="metadata", error=None, needsModel=False)
-            self._save(ident, data)
-
             text_assets = [a for a in pending if a["kind"] == "text"]
             media_assets = [a for a in pending if a["kind"] in MEDIA_KINDS]
 
@@ -748,36 +844,6 @@ class MaterialPreparation:
                 self._refresh_auto_cover(ident, data, client=client, probed=probed)
             except Exception:
                 pass
-
-            # Finalize status.
-            now = time.time()
-            data.update(
-                status="ready",
-                processed=total,
-                currentName="",
-                currentStage="done",
-                completedAt=now,
-                error=None,
-                needsModel=False,
-                targetAssetId=None,
-            )
-            self._save(ident, data)
-        except Exception as exc:
-            msg = self.app.redact(str(exc))[:500] or "素材整理出现异常，请重试。"
-            data = self._load(ident)
-            data.update(
-                status="failed",
-                error=msg,
-                needsModel="API Key" in msg or "模型" in msg and "配置" in msg,
-                currentStage="failed",
-                targetAssetId=None,
-            )
-            self._save(ident, data)
-        finally:
-            with self.lock:
-                if self.active_runs.get(ident) == run_id:
-                    self.active_runs.pop(ident, None)
-                    self.threads.pop(ident, None)
 
     def _refresh_auto_cover(self, ident, data, *, client=None, probed=None):
         """Select and persist an automatic representative cover without overriding manual selection."""

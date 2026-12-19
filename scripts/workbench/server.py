@@ -3137,7 +3137,12 @@ class Handler(BaseHTTPRequestHandler):
                 if product is not None:
                     return self.package_file(*product)
             media_path = self.app.archive.media(parts[3],int(parts[4]),parts[5],parts[6])
-            is_fallback_preview = (parts[6] == 'preview' and Path(media_path).name != 'preview.mp4')
+            from media_variants import is_video_preview_skipped
+            is_fallback_preview = (
+                parts[6] == 'preview'
+                and Path(media_path).name != 'preview.mp4'
+                and not is_video_preview_skipped(Path(media_path))
+            )
             return self.file(
                 media_path,
                 download=(parts[6] == 'package') or bool(query.get('download')),
@@ -3173,7 +3178,12 @@ class Handler(BaseHTTPRequestHandler):
                         if product is not None:
                             return self.package_file(*product)
                     path = self.app.archive.media(parts[3], int(parts[4]), ver_key, parts[5])
-                    is_fallback_preview = (parts[5] == 'preview' and Path(path).name != 'preview.mp4')
+                    from media_variants import is_video_preview_skipped
+                    is_fallback_preview = (
+                        parts[5] == 'preview'
+                        and Path(path).name != 'preview.mp4'
+                        and not is_video_preview_skipped(Path(path))
+                    )
                     return self.file(
                         path,
                         download=(parts[5] == 'package') or bool(query.get('download')),
@@ -3186,7 +3196,12 @@ class Handler(BaseHTTPRequestHandler):
                 if product is not None:
                     return self.package_file(*product)
             path = self.app.edits.media(parts[3],int(parts[4]),parts[5],version)
-            is_fallback_preview = (parts[5] == 'preview' and not Path(path).name.endswith('preview.mp4'))
+            from media_variants import is_video_preview_skipped
+            is_fallback_preview = (
+                parts[5] == 'preview'
+                and not Path(path).name.endswith('preview.mp4')
+                and not is_video_preview_skipped(Path(path))
+            )
             return self.file(
                 path,
                 download=(parts[5] == 'package') or bool(query.get('download')),
@@ -3206,12 +3221,14 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "file":
                 return self.file(view_path)
             if kind == "preview" and asset["kind"] == "video":
-                from media_variants import get_ready_video_preview, schedule_video_preview
+                from media_variants import get_ready_video_preview, is_video_preview_skipped, schedule_video_preview
                 sha_tag = str(asset.get("sha256") or aid)[:12]
                 preview_dst = self.app.library.path(ident).parent / "previews" / f"{aid}_{sha_tag}.mp4"
                 ready = get_ready_video_preview(view_path, preview_dst)
                 if ready is not None:
                     return self.file(ready)
+                if is_video_preview_skipped(view_path, preview_dst):
+                    return self.file(view_path)
                 schedule_video_preview(view_path, preview_dst)
                 return self.file(view_path, cacheable_override=False)
             if kind == "preview" and asset["kind"] == "image":

@@ -51,7 +51,12 @@ class VideoEdits:
             from product_archive import product_deletion
             manifest = self.read(self.app.archive.root / ident / 'manifest.json', {}) or {}
             task = self.read(self.app.task_path(ident), {}) or {}
-            prod = next((p for p in (manifest.get('products') or []) if int(p.get('index', -1)) == index), None)
+            products = manifest.get('products') or []
+            cur_ver = (manifest.get('currentVersions') or {}).get(str(index))
+            prod = (
+                next((p for p in products if int(p.get('index', -1)) == index and p.get('version') == cur_ver), None)
+                if cur_ver else None
+            ) or next((p for p in products if int(p.get('index', -1)) == index), None)
             if task and product_deletion(task, index):
                 raise ValueError('这条成品已删除或正在清理')
             if prod is not None:

@@ -79,7 +79,9 @@ function renderProductPublishStatusChip(info) {
       ? `发布中（${info.publishedCount}/${info.totalPlatforms}）`
       : info.overall === 'partial'
         ? `部分发布（${info.publishedCount}/${info.totalPlatforms}）`
-        : '发布失败';
+        : info.overall === 'needs_verification'
+          ? '待核实'
+          : '发布失败';
   return `<span class="publish-chip ${publishChipClass(info.overall)}">${E(overallLabel)}</span>`;
 }
 
@@ -87,7 +89,13 @@ function renderProductPublishPlatformChips(info) {
   const list = Object.values(info?.platforms || {});
   if (!list.length) return '<span class="work-list-empty">—</span>';
   return list.map(p => {
-    const suffix = p.status === 'published' ? ' ✓' : p.status === 'failed' ? ' 失败' : ' 发布中';
+    const suffix = p.status === 'published'
+      ? ' ✓'
+      : p.status === 'needs_verification'
+        ? ' 待核实'
+        : p.status === 'failed'
+          ? ' 失败'
+          : ' 发布中';
     const vis = p.visibility === 'private' ? '·私密' : '';
     return `<a href="#publish" class="publish-chip is-link ${publishChipClass(p.status)}" title="${E(p.accountName ? p.accountName + ' · ' + p.message : p.message)}">${E(p.platformName)}${vis}${suffix}</a>`;
   }).join('');

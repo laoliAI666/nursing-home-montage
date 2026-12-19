@@ -638,6 +638,12 @@ class PublishService:
                     item["message"] = "提交发布时工作台重启或未收到任务回执，无法确认是否已发帖。请先登录蚁小二后台核实，再选择登记单号或确认未发出后强制重发。"
                     item["updated"] = time.time()
                     changed = True
+                elif st == "failed" and item.get("step") == "查询超时" and item.get("taskSetId"):
+                    item["status"] = "needs_verification"
+                    item["step"] = "查询超时 · 待核实"
+                    item["message"] = "等待平台回传超时（超过 15 分钟），原任务仍可能在平台处理中，已拦截直接重试。请点击「刷新状态」或在蚁小二后台核实后再登记单号或确认重发。"
+                    item["updated"] = time.time()
+                    changed = True
             if changed:
                 self._save_batch(batch)
 
@@ -674,12 +680,12 @@ class PublishService:
         cfg = self.app.pc.load()
         people = cfg.get("people") or {}
         accounts = self.cached_accounts()["items"]
-        existing_statuses = self.product_statuses()
 
         batch_id = uuid.uuid4().hex[:12]
         now = time.time()
         atomic_items: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
+        resolved_titles: dict[tuple[str, str], str] = {}
 
         for entry in entries:
             task_id = str(entry.get("taskId") or "").strip()
@@ -703,12 +709,7 @@ class PublishService:
                 if pair in seen_pairs:
                     continue
                 seen_pairs.add(pair)
-
-                existing = ((existing_statuses.get(prod["productKey"]) or {}).get("platforms") or {}).get(pkey)
-                if existing and existing.get("status") in ACTIVE_ITEM_STATUSES:
-                    raise ValueError(f"「{prod['title']}」在{PLATFORM_KEY_TO_CN[pkey]}已有发布任务进行中，请勿重复提交。")
-                if existing and existing.get("status") == "needs_verification":
-                    raise ValueError(f"「{prod['title']}」在{PLATFORM_KEY_TO_CN[pkey]}存在状态不明待核实的发布记录，请先在发布任务中核实，避免重复发帖。")
+                resolved_titles[pair] = prod["title"]
 
                 override_account_id = str((entry.get("accountIds") or {}).get(pkey) or "").strip()
                 binding = bindings.get(pkey)
@@ -783,9 +784,33 @@ class PublishService:
             "items": atomic_items,
         }
         with self.app.transaction():
+            existing_statuses = self.product_statuses()
+            for item in atomic_items:
+                pkey = item["platform"]
+                pk = item["productKey"]
+                existing = ((existing_statuses.get(pk) or {}).get("platforms") or {}).get(pkey)
+                prod_title = resolved_titles.get((pk, pkey)) or item["title"]
+                if existing and existing.get("status") in ACTIVE_ITEM_STATUSES:
+                    raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}已有发布任务进行中，请勿重复提交。")
+                if existing and existing.get("status") == "needs_verification":
+                    raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}存在状态不明待核实的发布记录，请先在发布任务中核实，避免重复发帖。")
             self._save_batch(batch)
         self.tick()
         return self.public_batch(batch)
+
+    def _assert_no_conflicting_publish_locked(self, product_key_val: str, platform_key: str, *, exclude_item_id: str = "") -> None:
+        """Must be called inside self.app.transaction()."""
+        for b in self.batches():
+            for other in b.get("items") or []:
+                if exclude_item_id and other.get("id") == exclude_item_id:
+                    continue
+                if other.get("productKey") != product_key_val or other.get("platform") != platform_key:
+                    continue
+                st = other.get("status")
+                if st in ACTIVE_ITEM_STATUSES:
+                    raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}已有发布任务进行中，请勿重复提交。")
+                if st == "needs_verification":
+                    raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}存在待核实的发布记录，请先核实结果，避免重复发帖。")
 
     def retry_item(self, batch_id: str, item_id: str) -> dict[str, Any]:
         with self.app.transaction():
@@ -799,8 +824,9 @@ class PublishService:
                 raise ValueError("该条正在发布中，无需重复重试。")
             if item.get("status") == "published":
                 raise ValueError("该条已发布成功，无需重试。")
-            if item.get("status") == "needs_verification":
-                raise ValueError("该条发布状态不明，禁止一键盲目重试。请先核实蚁小二后台，再选择「标记已提交/填单号」或「确认未发出·强制重发」。")
+            if item.get("status") == "needs_verification" or (item.get("taskSetId") and item.get("step") == "查询超时"):
+                raise ValueError("该条发布状态不明，禁止一键盲目重试。请先点击「刷新状态」或核实蚁小二后台，再选择「标记已提交/填单号」或「确认未发出·强制重发」。")
+            self._assert_no_conflicting_publish_locked(item.get("productKey", ""), item.get("platform", ""), exclude_item_id=item_id)
             now = time.time()
             item.update(
                 status="queued",
@@ -889,6 +915,7 @@ class PublishService:
                 raise ValueError("发布子项不存在。")
             if item.get("status") != "needs_verification":
                 raise ValueError("仅状态不明·待核实的发布项需要强制重发。")
+            self._assert_no_conflicting_publish_locked(item.get("productKey", ""), item.get("platform", ""), exclude_item_id=item_id)
             now = time.time()
             item.update(
                 status="queued",
@@ -1208,12 +1235,12 @@ class PublishService:
                 self._update_item(
                     batch_id,
                     item_id,
-                    status="failed",
-                    step="查询超时",
-                    message="等待平台回传超时（超过 15 分钟），请点击「刷新状态」或在蚁小二客户端查看实际发布结果。",
+                    status="needs_verification",
+                    step="查询超时 · 待核实",
+                    message="等待平台回传超时（超过 15 分钟），原任务仍可能在平台处理中，已拦截直接重试。请点击「刷新状态」或在蚁小二后台核实后再登记单号或确认重发。",
                     remoteStatus=result.get("rawStatus"),
-                    event="平台状态查询超时，已暂停自动轮询",
-                    event_kind="error",
+                    event="平台状态查询超时（已保留原任务单号），已转入待核实防重复发帖",
+                    event_kind="warning",
                 )
             else:
                 self._update_item(
@@ -1298,7 +1325,12 @@ class PublishService:
                 }
                 if prev is None:
                     bucket[plat] = entry
-                elif prev["status"] != "published" and entry["status"] == "published" and prev["status"] not in ACTIVE_ITEM_STATUSES:
+                elif (
+                    prev["status"] != "published"
+                    and entry["status"] == "published"
+                    and prev["status"] not in ACTIVE_ITEM_STATUSES
+                    and prev["status"] != "needs_verification"
+                ):
                     bucket[plat] = entry
 
         out: dict[str, dict[str, Any]] = {}
@@ -1306,6 +1338,7 @@ class PublishService:
             vals = list(plat_map.values())
             published_n = sum(1 for v in vals if v["status"] == "published")
             active_n = sum(1 for v in vals if v["status"] in ACTIVE_ITEM_STATUSES)
+            needs_verify_n = sum(1 for v in vals if v["status"] == "needs_verification")
             failed_n = sum(1 for v in vals if v["status"] == "failed")
             if active_n:
                 overall = "publishing"
@@ -1313,6 +1346,8 @@ class PublishService:
                 overall = "published"
             elif published_n:
                 overall = "partial"
+            elif needs_verify_n:
+                overall = "needs_verification"
             elif failed_n:
                 overall = "failed"
             else:
@@ -1321,6 +1356,7 @@ class PublishService:
                 "overall": overall,
                 "publishedCount": published_n,
                 "activeCount": active_n,
+                "needsVerificationCount": needs_verify_n,
                 "failedCount": failed_n,
                 "totalPlatforms": len(vals),
                 "platforms": plat_map,
