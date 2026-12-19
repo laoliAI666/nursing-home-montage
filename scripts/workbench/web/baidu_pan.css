@@ -1,0 +1,461 @@
+/* Baidu Netdisk official OAuth settings, directory picker & import progress banner */
+
+.baidu-pan-card .baidu-pan-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-alt, #f4f7f5);
+  border: 1px solid var(--border, #dce5e1);
+  margin-bottom: 14px;
+}
+
+.baidu-pan-status-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.baidu-pan-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.baidu-pan-path-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid var(--border, #dce5e1);
+  font-size: 12px;
+  color: var(--ink, #172723);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.baidu-pan-steps {
+  display: grid;
+  gap: 14px;
+}
+
+.baidu-pan-step {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border, #dce5e1);
+  background: var(--surface, #ffffff);
+}
+
+.baidu-pan-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.baidu-pan-step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--brand, #163d37);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.baidu-pan-step-head strong {
+  font-size: 14px;
+}
+
+.baidu-pan-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.baidu-pan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.baidu-pan-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.baidu-pan-code-row .input {
+  flex: 1 1 240px;
+}
+
+/* New institution Baidu Pan source selector */
+.baidu-pan-source-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.baidu-pan-source-select {
+  border-style: dashed;
+}
+
+.baidu-pan-source-select.is-selected {
+  border-style: solid;
+  border-color: var(--brand, #163d37);
+  background: rgba(22, 61, 55, 0.04);
+}
+
+.baidu-pan-selected-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-alt, #f4f7f5);
+  font-size: 13px;
+}
+
+.baidu-pan-selected-meta label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+/* Institution detail import banner */
+.baidu-pan-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border, #dce5e1);
+  background: #f6faf8;
+  margin-bottom: 16px;
+}
+
+.baidu-pan-banner.is-failed {
+  background: #fff5f5;
+  border-color: #f3c4c4;
+}
+
+.baidu-pan-banner.is-completed {
+  background: #f1f9f5;
+  border-color: #b7dccb;
+}
+
+.baidu-pan-banner-main {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.baidu-pan-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.baidu-pan-banner-detail {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted, #556761);
+  word-break: break-all;
+}
+
+.baidu-pan-banner-error {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #b42318;
+}
+
+.baidu-pan-banner-warn {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #8a5600;
+}
+
+.baidu-pan-banner-progress {
+  margin-top: 8px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(22, 61, 55, 0.12);
+  overflow: hidden;
+}
+
+.baidu-pan-banner-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand, #163d37);
+  transition: width 0.25s ease;
+}
+
+.baidu-pan-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Directory picker modal */
+dialog.baidu-pan-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+  padding: 0;
+  border: 1px solid var(--border, #dce5e1);
+  border-radius: 18px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #172723);
+  box-shadow: 0 24px 60px rgba(10, 32, 27, 0.22);
+  overflow: hidden;
+}
+
+dialog.baidu-pan-dialog::backdrop {
+  background: rgba(15, 33, 29, 0.45);
+  backdrop-filter: blur(3px);
+}
+
+.baidu-pan-dialog-inner {
+  display: flex;
+  flex-direction: column;
+  max-height: min(86vh, 760px);
+}
+
+.baidu-pan-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--border, #dce5e1);
+}
+
+.baidu-pan-dialog-head h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.baidu-pan-dialog-head p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--muted, #556761);
+}
+
+.baidu-pan-dialog-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 20px;
+  background: var(--surface-alt, #f4f7f5);
+  border-bottom: 1px solid var(--border, #dce5e1);
+}
+
+.baidu-pan-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.baidu-pan-crumbs button {
+  background: transparent;
+  border: 0;
+  padding: 3px 6px;
+  border-radius: 6px;
+  color: var(--brand, #163d37);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.baidu-pan-crumbs button:hover {
+  background: rgba(22, 61, 55, 0.08);
+}
+
+.baidu-pan-crumbs button[aria-current="location"] {
+  color: var(--ink, #172723);
+  cursor: default;
+}
+
+.baidu-pan-crumbs span.sep {
+  color: var(--muted, #7a8b85);
+}
+
+.baidu-pan-dialog-tools-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.baidu-pan-dialog-tools-right input[type="search"] {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #dce5e1);
+  font-size: 13px;
+  width: 170px;
+  background: #ffffff;
+}
+
+.baidu-pan-list-wrap {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 260px;
+  padding: 8px 12px;
+}
+
+.baidu-pan-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background 0.15s ease;
+}
+
+.baidu-pan-item:hover {
+  background: var(--surface-alt, #f4f7f5);
+}
+
+.baidu-pan-item.is-selected {
+  background: rgba(22, 61, 55, 0.07);
+  border-color: rgba(22, 61, 55, 0.25);
+}
+
+.baidu-pan-item.is-disabled {
+  opacity: 0.55;
+}
+
+.baidu-pan-item-check {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.baidu-pan-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.baidu-pan-dir-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--ink, #172723);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.baidu-pan-dir-btn:hover {
+  color: var(--brand, #163d37);
+  text-decoration: underline;
+}
+
+.baidu-pan-file-name {
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.baidu-pan-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted, #556761);
+  flex-shrink: 0;
+}
+
+.baidu-pan-kind-tag {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(22, 61, 55, 0.08);
+  color: var(--brand, #163d37);
+}
+
+.baidu-pan-kind-tag.is-archive {
+  background: #f0f2f1;
+  color: #5f6f6a;
+}
+
+.baidu-pan-kind-tag.is-unsupported {
+  background: #f3f3f3;
+  color: #777777;
+}
+
+.baidu-pan-empty {
+  padding: 42px 20px;
+  text-align: center;
+  color: var(--muted, #556761);
+}
+
+.baidu-pan-empty strong {
+  display: block;
+  color: var(--ink, #172723);
+  margin-bottom: 6px;
+}
+
+.baidu-pan-dialog-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--border, #dce5e1);
+  background: var(--surface, #ffffff);
+}
+
+.baidu-pan-foot-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.baidu-pan-foot-left label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.baidu-pan-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

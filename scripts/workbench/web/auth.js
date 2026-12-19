@@ -536,7 +536,7 @@ function applyPagePermissions() {
 
   // Library permissions
   if (!window.hasPerm('library.create')) {
-    hide('a[href="#institution-new"], [data-action="new-institution-folder"], [data-action="upload-institution-folder"], [data-action="add-folder"], [data-action="add-files"]');
+    hide('a[href="#institution-new"], [data-action="new-institution-folder"], [data-action="upload-institution-folder"], [data-action="new-institution-baidu-pan"], [data-action="add-folder"], [data-action="add-files"], [data-action="add-baidu-pan"]');
   }
   if (!window.hasPerm('library.update')) {
     hide('[data-action="sync-materials"], [data-action="set-institution-cover"], [data-action="prep-institution"], [data-action="prep-asset"], [data-action="edit-asset-analysis"]');
@@ -609,7 +609,7 @@ function applyPagePermissions() {
         window.mountAuthSettingsPanel?.(form);
       } else {
         form.querySelectorAll('input, select, textarea').forEach(el => { el.disabled = true; });
-        form.querySelectorAll('.sticky-actions, [data-test-service], [data-action="reveal"], [data-action="check-agent"], [data-brand-icon-action]').forEach(el => { el.hidden = true; });
+        form.querySelectorAll('.sticky-actions, [data-test-service], [data-action="reveal"], [data-action="check-agent"], [data-brand-icon-action], #bp-save-config-btn, #bp-authorize-btn, #bp-test-btn, #bp-disconnect-btn, #bp-open-auth-link').forEach(el => { el.hidden = true; });
         if (!form.querySelector('.readonly-settings-banner')) {
           form.insertAdjacentHTML('afterbegin', '<p class="inline-note readonly-settings-banner" style="margin-bottom:16px">当前账号仅可查看工作台配置状态（已脱敏），修改全局服务设置需超级管理员权限。</p>');
         }

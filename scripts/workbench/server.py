@@ -388,6 +388,8 @@ class App:
         self.archive = ProductArchive(self, read, write)
         from publish_service import PublishService
         self.publish = PublishService(self, read, write, recover=recover)
+        from baidu_pan import BaiduPanService
+        self.baidu_pan = BaiduPanService(self, read, write, recover=recover)
         from workbench_store import WorkbenchStore
         self.store = WorkbenchStore(self, read)
         from auth import AuthService
@@ -437,6 +439,8 @@ class App:
                 return '正在复刻音色，请等复刻处理完再退出。'
             if self.material_prep.active_any():
                 return '正在后台整理机构素材，请等整理完成后再退出。'
+            if self.baidu_pan.active_any():
+                return '正在从百度网盘拉取机构素材，请等拉取完成后再退出。'
             if self.publish.has_blocking_active():
                 return '正在上传或提交多平台发布任务，请等当前发布步骤完成后再退出。'
         return None
@@ -506,6 +510,10 @@ class App:
                 text = text.replace(value, "[凭据已隐藏]")
         if hasattr(self, "publish"):
             for value in self.publish.secret_values():
+                if value and len(value) > 5:
+                    text = text.replace(value, "[凭据已隐藏]")
+        if hasattr(self, "baidu_pan"):
+            for value in self.baidu_pan.secret_values():
                 if value and len(value) > 5:
                     text = text.replace(value, "[凭据已隐藏]")
         return re.sub(r"(?i)(Bearer\s+)[\w.\-]+", r"\1[已隐藏]", text)
@@ -2137,6 +2145,17 @@ class Handler(BaseHTTPRequestHandler):
             "music": self.app.music.public() if can_music else {"tracks": [], "defaultId": ""},
             "institutions": self.app.store.list_institutions_fast() if (can_lib or can_tasks) else [],
             "materialPreps": self.app.material_prep.all_jobs() if (can_lib or can_tasks) else [],
+            "baiduPan": (
+                self.app.baidu_pan.public_settings()
+                if actor.can("settings.read")
+                else {
+                    k: self.app.baidu_pan.public_settings()[k]
+                    for k in ("configured", "authorized", "appDir", "rootPath", "displayPath", "accountName", "vipType", "vipLabel", "isSvip", "defaultArchiveAfterImport")
+                }
+                if can_lib
+                else {"configured": False, "authorized": False}
+            ),
+            "baiduPanImports": self.app.baidu_pan.all_jobs()[:20] if (can_lib or can_tasks) else [],
             "draft": self.app.auth.get_draft(actor.user_id) if actor.can("tasks.create") else {},
             "selectedSource": "" if self.app.deploy_mode == "server" else read(self.app.data / "selected-source.json", {}).get("folder", ""),
             "currentUser": actor.public_user(int(self.app.auth.get_settings().get("reauthWindowSeconds", 300))),
@@ -2161,6 +2180,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/music.js": "music.js", "/controls.js": "controls.js", "/queue.js": "queue.js",
                 "/styles.js": "styles.js", "/styles.css": "styles.css", "/text_styles.js": "text_styles.js", "/materials.js": "materials.js",
                 "/materials.css": "materials.css", "/publish.js": "publish.js", "/publish.css": "publish.css",
+                "/baidu_pan.js": "baidu_pan.js", "/baidu_pan.css": "baidu_pan.css",
                 "/pagination.js": "pagination.js", "/style.css": "style.css", "/controls.css": "controls.css",
                 "/queue.css": "queue.css", "/acceptance.js": "acceptance.js", "/acceptance.css": "acceptance.css",
                 "/auth.js": "auth.js", "/auth.css": "auth.css", "/admin.js": "admin.js",
@@ -2306,6 +2326,23 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/publish/state":
                 self.require_perm(actor, "publish.read")
                 return self.reply(200, self.app.store.publish_overview_for_state(15))
+            if url.path == "/api/settings/baidu-pan":
+                self.require_perm(actor, "settings.read")
+                return self.reply(200, self.app.baidu_pan.public_settings())
+            if url.path == "/api/baidu-pan/list":
+                self.require_perm(actor, "library.read")
+                return self.reply(200, self.app.baidu_pan.list_dir(
+                    query.get("path", [""])[0],
+                    start=int(query.get("start", [0])[0] or 0),
+                    limit=int(query.get("limit", [200])[0] or 200),
+                ))
+            if url.path == "/api/baidu-pan/imports":
+                self.require_perm(actor, "library.read")
+                return self.reply(200, {"items": self.app.baidu_pan.all_jobs()})
+            match = re.fullmatch(r"/api/baidu-pan/imports/([a-f0-9]{12})", url.path)
+            if match:
+                self.require_perm(actor, "library.read")
+                return self.reply(200, self.app.baidu_pan.get_job(match[1]))
             match = re.fullmatch(r"/api/products/batch-download/([a-f0-9]{32})", url.path)
             if match:
                 self.require_perm(actor, "works.read")
@@ -2663,9 +2700,59 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/library":
                 self.require_perm(actor, "library.create")
                 self.assert_upload_folder_allowed(actor, str(v.get("folder") or ""))
+                baidu_spec = v.get("baiduPan")
+                baidu_paths = None
+                if isinstance(baidu_spec, dict) and baidu_spec.get("paths"):
+                    baidu_paths = self.app.baidu_pan.validate_import_request(baidu_spec.get("paths"))
                 res = self.app.library.save(v, actor=actor)
-                self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=f"新建机构档案「{res.get('name', '')}」", ip=ip)
+                if baidu_paths:
+                    job = self.app.baidu_pan.start_import(
+                        res["id"],
+                        baidu_paths,
+                        archive_after_import=baidu_spec.get("archiveAfterImport"),
+                        actor=actor,
+                    )
+                    res["baiduPanImport"] = job
+                    self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=f"新建机构档案「{res.get('name', '')}」并从百度网盘导入 {len(baidu_paths)} 项", ip=ip)
+                else:
+                    self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=f"新建机构档案「{res.get('name', '')}」", ip=ip)
                 return self.reply(201, res)
+            match = re.fullmatch(r"/api/library/([a-f0-9]{12})/import/baidu-pan", url.path)
+            if match:
+                self.require_perm(actor, "library.create")
+                ident = match[1]
+                job = self.app.baidu_pan.start_import(
+                    ident,
+                    v.get("paths") or [],
+                    archive_after_import=v.get("archiveAfterImport"),
+                    actor=actor,
+                )
+                self.app.auth.log_audit(actor, action="library.baidu_pan_import", resource_type="institution", resource_id=ident, summary=f"从百度网盘导入 {len(job.get('paths') or [])} 项到「{job.get('institutionName', ident)}」", ip=ip)
+                return self.reply(202, job)
+            match = re.fullmatch(r"/api/baidu-pan/imports/([a-f0-9]{12})/cancel", url.path)
+            if match:
+                self.require_any_perm(actor, "library.create", "library.update")
+                job = self.app.baidu_pan.cancel_import(match[1])
+                self.app.auth.log_audit(actor, action="library.baidu_pan_cancel", resource_type="institution", resource_id=job.get("institutionId", ""), summary=f"取消百度网盘导入任务（{match[1]}）", ip=ip)
+                return self.reply(200, job)
+            if url.path == "/api/settings/baidu-pan/config":
+                self.require_perm(actor, "settings.update")
+                res = self.app.baidu_pan.save_config(v)
+                self.app.auth.log_audit(actor, action="settings.baidu_pan_config", resource_type="settings", summary=f"保存百度网盘应用配置（目录：{res.get('appDir', '')}）", ip=ip)
+                return self.reply(200, res)
+            if url.path == "/api/settings/baidu-pan/authorize":
+                self.require_perm(actor, "settings.update")
+                res = self.app.baidu_pan.authorize(v.get("code", ""))
+                self.app.auth.log_audit(actor, action="settings.baidu_pan_authorize", resource_type="settings", summary=f"授权绑定百度网盘账号「{res.get('settings', {}).get('accountName', '')}」", ip=ip)
+                return self.reply(200, res)
+            if url.path == "/api/settings/baidu-pan/test":
+                self.require_perm(actor, "settings.update")
+                return self.reply(200, self.app.baidu_pan.test_connection(ensure_dir=bool(v.get("ensureDir"))))
+            if url.path == "/api/settings/baidu-pan/disconnect":
+                self.require_perm(actor, "settings.update")
+                res = self.app.baidu_pan.disconnect()
+                self.app.auth.log_audit(actor, action="settings.baidu_pan_disconnect", resource_type="settings", summary="解除百度网盘账号绑定", ip=ip)
+                return self.reply(200, res)
             match = re.fullmatch(r"/api/library/([a-f0-9]{12})(?:/(import|sync|asset|prep|asset-analysis))?", url.path)
             if match:
                 ident, action = match.groups()

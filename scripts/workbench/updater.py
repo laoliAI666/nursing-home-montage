@@ -483,6 +483,28 @@ class WorkbenchUpdater:
                         "route": "#library",
                     })
 
+            # 2.5 Baidu Netdisk background imports
+            if hasattr(app, "baidu_pan") and app.baidu_pan.active_any():
+                added_bp = False
+                for job in app.baidu_pan.all_jobs():
+                    if job.get("status") in ("queued", "scanning", "downloading", "importing"):
+                        inst_id = job.get("institutionId") or ""
+                        inst_name = job.get("institutionName") or inst_id or "机构"
+                        blockers.append({
+                            "kind": "网盘导入",
+                            "title": f"{inst_name} · 百度网盘拉取",
+                            "detail": job.get("phaseText") or "正在从百度网盘拉取机构素材",
+                            "route": f"#institution/{inst_id}" if inst_id else "#library",
+                        })
+                        added_bp = True
+                if not added_bp:
+                    blockers.append({
+                        "kind": "网盘导入",
+                        "title": "百度网盘素材拉取",
+                        "detail": "正在后台从百度网盘下载机构素材",
+                        "route": "#library",
+                    })
+
             # 3. Multi-platform publishing (uploading / submitting)
             if app.publish.has_blocking_active():
                 pub_added = False
