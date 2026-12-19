@@ -1,6 +1,6 @@
-# NOTE: Remote SSH auto-deploy in this workflow is STRICTLY for development / staging
-# test servers ONLY. Formal production servers MUST NOT use CI push-overwrites and
-# should upgrade exclusively via the workbench's built-in GitHub Release updater.
+# NOTE: Push & Release events ONLY run syntax/import preflight verification.
+# Remote SSH deployment is strictly manual (`workflow_dispatch` / "Run workflow").
+# Routine version upgrades should be performed by users via the workbench's built-in updater.
 name: Verify & Deploy Linux Workbench
 
 on:
@@ -62,13 +62,10 @@ jobs:
           bash -n scripts/deploy/setup-linux.sh scripts/deploy/remote-deploy.sh
 
   deploy:
-    name: Deploy to Linux Server
+    name: Deploy to Linux Server (Manual Only)
     needs: verify
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'release' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && vars.AUTO_DEPLOY_ON_PUSH != 'false')
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
