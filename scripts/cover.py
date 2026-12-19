@@ -70,6 +70,45 @@ def browser_package(cfg,job):
         if read(p).get('version')==cfg['render']['cli_version']:return p
     raise RuntimeError('请先准备锁定的 HyperFrames 渲染环境')
 
+def _generate_cover_avatar_cutout(job, portrait, avatar):
+    """Generate a transparent cover portrait cutout, preferring local Python ONNX matting."""
+    avatar = Path(avatar)
+    avatar.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != 'nt':
+        try:
+            avatar.parent.parent.chmod(0o755)
+            avatar.parent.chmod(0o755)
+        except OSError:
+            pass
+    direct_ok = False
+    if os.environ.get('MONTAGE_DISABLE_DIRECT_CUTOUT') != '1':
+        try:
+            import cover_matting as _cm
+            _cm.remove_portrait_background(portrait, avatar, allow_download=True)
+            direct_ok = avatar.is_file() and avatar.stat().st_size > 0
+        except ImportError:
+            from runtime_env import ensure_shared_venv, python_command
+            from workflow import project_root
+            proj = project_root()
+            shared_py = ensure_shared_venv(SKILL / 'scripts/montage.py', project_root=proj)
+            if shared_py is not None:
+                cmd = [str(shared_py), str(SKILL / 'scripts/cover_matting.py'), '--portrait-cutout', str(portrait), '--output', str(avatar)]
+            else:
+                cmd = python_command(
+                    SKILL / 'scripts/cover_matting.py',
+                    '--portrait-cutout', portrait,
+                    '--output', avatar,
+                    project_root=proj,
+                )
+            res = run(cmd, cwd=job, check=False)
+            direct_ok = res.returncode == 0 and avatar.is_file() and avatar.stat().st_size > 0
+        except (FileNotFoundError, RuntimeError):
+            direct_ok = False
+    if not direct_ok:
+        from workflow import hyperframes
+        hyperframes(job, ['remove-background', portrait, '-o', avatar, '--device', 'auto', '--json'])
+
+
 def _resolve_cover_avatar(job, cfg, *, allow_generate=True):
     person=cfg['person'];avatar=person.get('coverPortrait')
     if not avatar:
@@ -78,9 +117,7 @@ def _resolve_cover_avatar(job, cfg, *, allow_generate=True):
         if not avatar.is_file():
             if not allow_generate:
                 return None, None
-            cache.mkdir(parents=True,exist_ok=True)
-            from workflow import hyperframes
-            hyperframes(job,['remove-background',portrait,'-o',avatar,'--device','auto','--json'])
+            _generate_cover_avatar_cutout(job, portrait, avatar)
     avatar=Path(avatar)
     if not avatar.is_file():
         return None, None

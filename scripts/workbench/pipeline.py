@@ -608,6 +608,65 @@ class Pipeline:
             nm.unlink(missing_ok=True)
         return {'fromVersion': frozen_version or 'unknown', 'toVersion': current_version or 'current'}
 
+    def _ensure_cover_avatar_cached(self, job):
+        """Pre-populate person cover-cache with current local ONNX matting before cover runs.
+
+        Ensures both new jobs and pre-upgrade jobs frozen on older engines bypass the slow
+        `hyperframes remove-background` (npm install onnxruntime-node) fallback.
+        """
+        if os.environ.get('MONTAGE_DISABLE_DIRECT_CUTOUT') == '1':
+            return False
+        job = Path(job)
+        runtime = self.read(job / 'runtime.json', {})
+        cfg = runtime.get('settings') if isinstance(runtime, dict) else None
+        if not isinstance(cfg, dict):
+            return False
+        if not (cfg.get('cover') or {}).get('enabled'):
+            return False
+        person = cfg.get('person') or {}
+        if person.get('coverPortrait'):
+            return False
+        person_id = str(person.get('id') or '').strip()
+        portrait_raw = (cfg.get('avatar') or {}).get('portrait')
+        if not person_id or not portrait_raw:
+            return False
+        portrait = Path(str(portrait_raw))
+        if not portrait.is_file():
+            return False
+        cache_dir = self.app.project / '.montage' / 'people' / person_id / 'cover-cache' / fingerprint(portrait)
+        target = cache_dir / 'portrait.png'
+        if target.is_file() and target.stat().st_size > 0:
+            return False
+        script = self.app.skill / 'scripts/cover_matting.py'
+        if not script.is_file():
+            return False
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != 'nt':
+            try:
+                cache_dir.parent.chmod(0o755)
+                cache_dir.chmod(0o755)
+            except OSError:
+                pass
+        env = dict(os.environ)
+        env['MONTAGE_PROJECT_ROOT'] = str(self.app.project)
+        uv_cache = self.app.data / 'uv-cache'
+        env['UV_CACHE_DIR'] = str(uv_cache)
+        try:
+            from runtime_env import ensure_shared_venv
+            shared_py = ensure_shared_venv(
+                self.app.skill / 'scripts/montage.py',
+                project_root=self.app.project,
+                uv_cache_dir=uv_cache,
+            )
+            if shared_py is not None:
+                cmd = [str(shared_py), str(script), '--portrait-cutout', str(portrait), '--output', str(target)]
+            else:
+                cmd = self.command(script, '--portrait-cutout', str(portrait), '--output', str(target))
+            res = subprocess.run(cmd, cwd=str(job), env=env, capture_output=True, text=True, timeout=180)
+            return res.returncode == 0 and target.is_file() and target.stat().st_size > 0
+        except Exception:
+            return False
+
     def command(self, entry, *args):
         if getattr(self.app,'service_mode','standalone')=='host':
             # Retain the target's declared uv environment and the narrow mkdir
@@ -1172,6 +1231,8 @@ class Pipeline:
                             'running',
                             f"检测到工作台已更新至 v{refreshed['toVersion']}，自动刷新引擎后继续执行 setup",
                         )
+                if step == 'cover' and not self.invoke_override:
+                    self._ensure_cover_avatar_cached(job)
                 if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
                     pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
                     if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):
@@ -1193,6 +1254,7 @@ class Pipeline:
                         if 'cover' not in journal['steps'] and (job / 'orange-font-match.json').is_file():
                             def _run_cover_prep():
                                 try:
+                                    self._ensure_cover_avatar_cached(job)
                                     c_code, _ = self.invoke(row, lease, 'cover-generate', job=job, lock_suffix='cover')
                                     if c_code == 0:
                                         pre_done['cover'] = True
