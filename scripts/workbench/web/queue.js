@@ -40,8 +40,9 @@ renderCreate=function(){
   const people=state.config.people,oldPicker=$('.person-picker'),oldCount=$('#count-input');
   const fallback=createDraft.person||state.config.defaultPerson||people[0]?.id;
   const selections=createDraft.people||[{id:fallback,count:Number(createDraft.count)||1}];
-  const preferenceMap={...(createDraft.videoPreferenceMap||{})};let slots=[];
-  if(!Object.keys(preferenceMap).length){let n=0;for(const p of selections)for(let i=0;i<p.count;i++)preferenceMap[p.id+':'+i]=createDraft.videoPreferences?.[n++]||'';}
+  delete createDraft.videoPreferences;
+  delete createDraft.videoPreferenceMap;
+  let slots=[];
   const label=oldPicker.closest('.form-group').querySelector('.label-row>label');if(label)label.outerHTML='<span class="field-label">出镜数字人与每人数量</span>';
   oldPicker.outerHTML=`<fieldset class="batch-people"><legend class="sr-only">选择出镜数字人与每人制作数量</legend>${people.map(p=>{const s=selections.find(x=>x.id===p.id);const tags=[];if(p.cover_template_id){const cv=state.styles?.covers?.find(x=>x.id===p.cover_template_id);if(cv)tags.push('封面：'+cv.name);}if(p.video_style_id){const vd=state.styles?.videos?.find(x=>x.id===p.video_style_id);if(vd)tags.push('视频：'+vd.name);}if(p.music_track_id){const tr=(state.music?.tracks||[]).find(t=>!t.archived&&t.id===p.music_track_id);tags.push(tr?'配乐：'+tr.name:'配乐待重选');}if(p.opening_avatar_enabled===false)tags.push('无开场数字人');else if(p.openingAsset?.status==='ready')tags.push('开场视频就绪');else if(p.opening_hook_text)tags.push('已绑片头');if(p.closing_hook)tags.push('已绑片尾');const platformCount=[p.xiaohongshu_account_id||p.platform_bindings?.xiaohongshu?.accountId,p.douyin_account_id||p.platform_bindings?.douyin?.accountId,p.channels_account_id||p.platform_bindings?.channels?.accountId,p.kuaishou_account_id||p.platform_bindings?.kuaishou?.accountId].filter(Boolean).length;if(platformCount)tags.push(platformCount+' 个平台账号');const subtitle=tags.length?tags.join(' · '):(p.ready?'已就绪 · 默认视觉风格':'待配置音色');return `<div class="batch-person ${s?'is-selected':''}"><label class="batch-person-choice"><input type="checkbox" data-queue-person="${E(p.id)}" aria-label="选择${E(p.name)}" ${s?'checked':''}>${p.hasPortrait?`<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="">`:icon('person')}<span><strong>${E(p.name)}</strong><small>${E(subtitle)}</small></span></label><div class="batch-person-count"><label class="sr-only" for="quantity-${E(p.id)}">${E(p.name)}制作数量</label><select data-search="false" id="quantity-${E(p.id)}" data-queue-count="${E(p.id)}" ${s?'':'disabled'}>${Array.from({length:20},(_,i)=>i+1).map(n=>`<option value="${n}" ${n===(s?.count||1)?'selected':''}>${n} 条</option>`).join('')}</select></div></div>`;}).join('')}</fieldset>`;
   const duration = oldCount.closest('.form-group');
@@ -57,7 +58,6 @@ renderCreate=function(){
     duration.hidden = true;
     duration.closest('.form-row').classList.add('batch-title-row');
   }
-  const capturePreferences=()=>f.querySelectorAll('[data-slot-key]').forEach(t=>preferenceMap[t.dataset.slotKey]=t.value);
   const chosen=()=>[...f.querySelectorAll('[data-queue-person]:checked')].map(x=>({id:x.dataset.queuePerson,count:Number(f.querySelector('[data-queue-count="'+CSS.escape(x.dataset.queuePerson)+'"]').value)}));
   const submit = f.querySelector('[type=submit]');
   $('#create-error').insertAdjacentHTML('beforebegin', '<p class="queue-connection" id="create-setup" role="status" hidden></p>');
@@ -68,27 +68,26 @@ renderCreate=function(){
     submit.formNoValidate = Boolean(setup);
     submit.innerHTML = setup ? E(setup.action) + icon('arrow-right') : icon('plus') + ` 提交 ${slots.length} 条，加入队尾 ` + icon('arrow-right');
   };
-  const paint=()=>{const selected=chosen();slots=[];for(const p of selected){const person=people.find(x=>x.id===p.id);for(let i=0;i<p.count;i++)slots.push({key:p.id+':'+i,name:person.name,number:i+1});}f.querySelectorAll('[data-queue-person]').forEach(x=>{const row=x.closest('.batch-person');row.classList.toggle('is-selected',x.checked);row.querySelector('select').disabled=!x.checked;});const area=$('#video-preference-fields');area.innerHTML=slots.map((x,i)=>`<div class="form-group"><label class="field-label" for="video-pref-${i}">${E(x.name)} · 本批第 ${i+1} 条</label><textarea id="video-pref-${i}" data-video-preference="${i}" data-slot-key="${E(x.key)}" rows="2" placeholder="留空按机构资料与所选口播写法制作。可指定这一条的重点，封面、标题、口播和镜头会一起适配。">${E(preferenceMap[x.key]||'')}</textarea></div>`).join('');let preview=$('#batch-order-preview');if(!preview){area.closest('details').insertAdjacentHTML('beforebegin','<div id="batch-order-preview" class="batch-order-preview"></div>');preview=$('#batch-order-preview');}preview.innerHTML=`<strong>本批次 ${slots.length} 条</strong><p>${selected.map(x=>E(people.find(p=>p.id===x.id).name)+' '+x.count+' 条').join(' → ')||'先选择出镜人物'}</p><small>按上方顺序追加到队尾，同一时刻只制作一条。</small>`;paintSubmission();window.refreshBatchMusicPreview?.();createDraft.people=selected;createDraft.person=selected[0]?.id;createDraft.count=slots.length;createDraft.videoPreferenceMap=preferenceMap;createDraft.videoPreferences=slots.map(x=>preferenceMap[x.key]||'');};
+  const paint=()=>{const selected=chosen();slots=[];for(const p of selected){const person=people.find(x=>x.id===p.id);for(let i=0;i<p.count;i++)slots.push({key:p.id+':'+i,name:person.name,number:i+1});}f.querySelectorAll('[data-queue-person]').forEach(x=>{const row=x.closest('.batch-person');row.classList.toggle('is-selected',x.checked);row.querySelector('select').disabled=!x.checked;});let preview=$('#batch-order-preview');if(!preview){duration.closest('.form-row').insertAdjacentHTML('afterend','<div id="batch-order-preview" class="batch-order-preview"></div>');preview=$('#batch-order-preview');}preview.innerHTML=`<strong>本批次 ${slots.length} 条</strong><p>${selected.map(x=>E(people.find(p=>p.id===x.id).name)+' '+x.count+' 条').join(' → ')||'先选择出镜人物'}</p><small>按上方顺序追加到队尾，同一时刻只制作一条。</small>`;paintSubmission();window.refreshBatchMusicPreview?.();createDraft.people=selected;createDraft.person=selected[0]?.id;createDraft.count=slots.length;};
   paint();const oldInput=f.oninput;
-  f.oninput=e=>{capturePreferences();oldInput(e);createDraft.people=chosen();createDraft.person=createDraft.people[0]?.id;createDraft.videoPreferenceMap=preferenceMap;if(e.target.matches('[data-queue-person],[data-queue-count]'))paint();createDraft.count=slots.length;createDraft.videoPreferences=slots.map(x=>preferenceMap[x.key]||'');saveDraft();};
+  f.oninput=e=>{oldInput(e);createDraft.people=chosen();createDraft.person=createDraft.people[0]?.id;if(e.target.matches('[data-queue-person],[data-queue-count]'))paint();createDraft.count=slots.length;saveDraft();};
   const note=f.querySelector('.inline-note');
   if(note&&state.config.agent.mode==='local')note.remove();
   else if(note&&hasServices()&&hasPerson())note.textContent=state.config.agent.mode==='local'?'提交后由本机工作台按顺序制作。':'提交后由 Agent 按顺序接单。';
   f.onsubmit = async event => {
     event.preventDefault();
     $('#create-error').textContent = '';
-    capturePreferences();
     await busy(submit, async () => {
       try {
         const people = chosen();
         const values = {...Object.fromEntries(new FormData(f)), people, person:people[0]?.id,
-                        count:slots.length, music:f.elements.music.checked,
-                        videoPreferences:slots.map(slot => preferenceMap[slot.key] || '')};
+                        count:slots.length, music:f.elements.music.checked};
         clearTimeout(draftTimer);
         draftTimer = undefined;
-        const draft = {...values, videoPreferenceMap:preferenceMap};
-        Object.assign(createDraft, draft);
-        await api('/api/draft', draft);
+        delete createDraft.videoPreferences;
+        delete createDraft.videoPreferenceMap;
+        Object.assign(createDraft, values);
+        await api('/api/draft', values);
         await refresh(false);
         const setup = creationSetup(people);
         if (setup) {

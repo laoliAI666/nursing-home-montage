@@ -2740,7 +2740,7 @@ function renderOnboarding() {
     {done:hasPerson(), name:'添加你的数字人', text:'准备人物照片，填好社媒署名，绑定已有音色或提供声音样本。',
       link:'people', button:'配置数字人'},
     {done:state.tasks.length > 0, name:'选好素材，制作第一条视频',
-      text:'先在机构资料库添加实拍与介绍，再选择人物、数量和本批偏好。', link:'create', button:'开始制作'},
+      text:'先在机构资料库添加实拍与介绍，再选择人物、数量和口播写法。', link:'create', button:'开始制作'},
   ];
   main.innerHTML = `<div class="onboarding-intro"><h1>欢迎，先把工作台准备好。</h1><p>准备好制作服务、数字人和机构素材，就可以提交第一条视频。</p></div><div class="onboarding-list">${steps.map((s,i)=>`<div class="onboard-step"><span class="step-number">${s.done ? icon('check') : i+1}</span><div class="step-content"><h2>${s.name} ${s.done ? badge('已准备') : ''}</h2><p>${s.text}</p></div><a href="#${s.link}" class="secondary">${s.button} ${icon('arrow-right')}</a></div>`).join('')}</div><div class="onboarding-bottom"><a href="#create" class="primary">进入制作工作台 ${icon('arrow-right')}</a><p>可以先看看界面，准备过程中随时回来继续。</p></div>`;
 }

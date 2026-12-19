@@ -1,43 +1,11 @@
 'use strict';
-// Per-video preferences on create form + cover-only editor (#video/:id/:index/cover)
+// Cover-only editor (#video/:id/:index/cover)
 // + inline 9:16 player (grid view) & modal video player (list view / task detail).
 
 labels.video = '修改封面';
 let videoPage = null, coverApp = null, coverInput = null, coverDraftTimer;
 const videoUrl = (id, index, action = '') => `/api/videos/${id}/${index}${action ? '/' + action : ''}`;
 const videoMedia = (id, index, kind, version) => `/media/video/${id}/${index}/${kind}?version=${encodeURIComponent(version || 'original')}`;
-
-const creationBeforeVideo = renderCreate;
-renderCreate = function () {
-  creationBeforeVideo();
-  const f = $('#create-form');
-  if (!f) return;
-  const count = $('#count-input');
-  if (!count) return;
-  const group = count.closest('.form-row');
-  group.insertAdjacentHTML(
-    'afterend',
-    '<details class="per-video-preferences" id="per-video-preferences"><summary>为每条视频补充偏好 <span>可选</span></summary><p class="form-help">可为每条视频单独指定内容重点；留空则按机构资料与所选口播写法自动制作。</p><div id="video-preference-fields"></div></details>'
-  );
-  const paint = () => {
-    $('#video-preference-fields').innerHTML = Array.from({ length: Number(count.value) }, (_, i) =>
-      `<div class="form-group"><label class="field-label" for="video-pref-${i}">第 ${i + 1} 条视频的偏好</label><textarea id="video-pref-${i}" data-video-preference="${i}" rows="2" placeholder="留空按机构资料与所选口播写法自动制作。例如：这一条着重展示花园散步，封面突出户外生活，口播从子女关心的问题切入。">${E(createDraft.videoPreferences?.[i] || '')}</textarea></div>`
-    ).join('');
-  };
-  paint();
-  if ((createDraft.videoPreferences || []).some(Boolean)) $('#per-video-preferences').open = true;
-  const previous = f.oninput;
-  f.oninput = e => {
-    const preferences = [...f.querySelectorAll('[data-video-preference]')].map(x => x.value);
-    previous(e);
-    createDraft.videoPreferences = preferences;
-    saveDraft();
-  };
-  count.onchange = () => {
-    paint();
-    if (Number(count.value) > 1) $('#per-video-preferences').open = true;
-  };
-};
 
 // Cover-only edit button (single revision & multi-version restore remain removed).
 function editActions(id, index) {
@@ -52,7 +20,7 @@ renderTask = function () {
   const t = state.tasks.find(x => x.id === selectedTask);
   if (!t) return;
   const brief = main.querySelector('.task-brief');
-  if (brief) {
+  if (brief && (t.videoPreferences || []).some(text => String(text || '').trim())) {
     brief.insertAdjacentHTML(
       'beforeend',
       `<h3>逐条偏好</h3>${(t.videoPreferences || []).map((text, i) => `<p>第 ${i + 1} 条：${E(text || '按机构资料与默认规范制作')}</p>`).join('')}`
