@@ -273,9 +273,17 @@ setInterval(async () => {
 function formatVideoDuration(sec) {
   const n = Number(sec);
   if (!Number.isFinite(n) || n <= 0) return '';
-  const m = Math.floor(n / 60);
-  const s = Math.round(n % 60);
+  const total = Math.max(1, Math.round(n));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   return m > 0 ? `${m} 分 ${String(s).padStart(2, '0')} 秒` : `${s} 秒`;
+}
+
+function formatVideoSizeMb(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const mb = n / (1024 * 1024);
+  return (mb < 0.1 ? mb.toFixed(2) : mb.toFixed(1)) + ' MB';
 }
 
 function workPlayerTriggerAttrs(meta, action = 'play-work') {
@@ -428,7 +436,7 @@ function openWorkPlayerModal(meta, opener) {
     api(detailUrl).then(detail => {
       if (!dialog.isConnected) return;
       if (detail.title) dialog.querySelector('#work-player-title').textContent = detail.title;
-      const metaParts = [detail.institutionName, detail.personName, formatVideoDuration(detail.duration)].filter(Boolean);
+      const metaParts = [detail.institutionName, detail.personName, formatVideoDuration(detail.duration), formatVideoSizeMb(detail.videoSizeBytes)].filter(Boolean);
       dialog.querySelector('#work-player-meta').textContent = metaParts.join(' · ');
       if (!playVideoSrc && (detail.videoPreview || detail.video) && videoEl) {
         videoEl.src = detail.videoPreview || detail.video;

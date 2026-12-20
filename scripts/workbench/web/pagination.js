@@ -446,12 +446,24 @@ function renderPagedWorkCard(item) {
   </article>`;
 }
 
+function renderWorkSpecCell(duration, videoSizeBytes, deletionPending = false) {
+  if (deletionPending) return '<span class="work-list-empty">—</span>';
+  const durText = typeof formatVideoDuration === 'function' ? formatVideoDuration(duration) : '';
+  const sizeText = typeof formatVideoSizeMb === 'function' ? formatVideoSizeMb(videoSizeBytes) : '';
+  if (!durText && !sizeText) return '<span class="work-list-empty">—</span>';
+  const parts = [];
+  if (durText) parts.push(`<span class="work-list-spec-duration">${E(durText)}</span>`);
+  if (sizeText) parts.push(`<span class="work-list-spec-size">${E(sizeText)}</span>`);
+  return parts.join('');
+}
+
 function worksListHeaderHtml(pageItems) {
   const publishable = (pageItems || []).filter(x => !x.deletionPending);
   const allChecked = publishable.length > 0 && publishable.every(x => publishSelection.has(x.key));
   return `<div class="works-list-head" role="row">
     <div class="work-list-select"><input type="checkbox" data-works-select-all-head aria-label="全选本页成品" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}></div>
     <div class="work-list-col-title">标题</div>
+    <div class="work-list-col-spec">时长 / 大小</div>
     <div class="work-list-col-time">时间</div>
     <div class="work-list-col-status">发布状态</div>
     <div class="work-list-col-platforms">发布平台</div>
@@ -486,6 +498,7 @@ function renderPagedWorkRow(item) {
         <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
       </div>
     </div>
+    <div class="work-list-spec" data-label="时长 / 大小">${renderWorkSpecCell(item.duration, item.videoSizeBytes, item.deletionPending)}</div>
     <div class="work-list-time" data-label="时间">${item.deletionPending ? '删除中' : dateText(item.updated)}</div>
     <div class="work-list-status" data-label="发布状态">${statusHtml}</div>
     <div class="work-list-platforms" data-label="发布平台">${platformsHtml}</div>
@@ -513,7 +526,7 @@ function renderReferenceRow(x) {
     coverThumb: state.reference.cover,
     package: '',
   }, 'play-work');
-  const metaText = `${x.name} · ${state.reference.duration || ''} 秒 · 已认可样片受保护`;
+  const metaText = `${x.name} · 已认可样片受保护`;
   return `<div class="work-list-row" role="row">
     <div class="work-list-select"></div>
     <div class="work-list-title-cell">
@@ -523,6 +536,7 @@ function renderReferenceRow(x) {
         <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
       </div>
     </div>
+    <div class="work-list-spec" data-label="时长 / 大小">${renderWorkSpecCell(state.reference?.duration, state.reference?.videoSizeBytes, false)}</div>
     <div class="work-list-time" data-label="时间">—</div>
     <div class="work-list-status" data-label="发布状态">${badge('历史交付', 'neutral')}</div>
     <div class="work-list-platforms" data-label="发布平台"><span class="work-list-empty">—</span></div>

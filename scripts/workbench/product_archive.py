@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import threading
 import time
 import uuid
@@ -64,6 +65,101 @@ def sha(path):
     return h.hexdigest()
 
 
+def safe_file_size(path) -> int | None:
+    if not path:
+        return None
+    p = Path(path)
+    try:
+        if p.is_symlink() or not p.is_file():
+            return None
+        size = p.stat().st_size
+        return int(size) if size > 0 else None
+    except OSError:
+        return None
+
+
+def mp4_duration_seconds(path) -> float | None:
+    """Fast zero-subprocess MP4 duration probe from the moov/mvhd box."""
+    if not path:
+        return None
+    p = Path(path)
+    try:
+        if p.is_symlink() or not p.is_file():
+            return None
+        file_size = p.stat().st_size
+        if file_size < 16:
+            return None
+        with p.open('rb') as f:
+            pos = 0
+            moov_range = None
+            for _ in range(128):
+                if pos + 8 > file_size:
+                    break
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                box_size, box_type = struct.unpack('>I4s', hdr)
+                header_len = 8
+                if box_size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    box_size = struct.unpack('>Q', ext)[0]
+                    header_len = 16
+                elif box_size == 0:
+                    box_size = file_size - pos
+                if box_size < header_len or pos + box_size > file_size:
+                    break
+                if box_type == b'moov':
+                    moov_range = (pos + header_len, pos + box_size)
+                    break
+                pos += box_size
+            if moov_range is None:
+                return None
+            cur, end = moov_range
+            for _ in range(256):
+                if cur + 8 > end:
+                    break
+                f.seek(cur)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                box_size, box_type = struct.unpack('>I4s', hdr)
+                header_len = 8
+                if box_size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    box_size = struct.unpack('>Q', ext)[0]
+                    header_len = 16
+                elif box_size == 0:
+                    box_size = end - cur
+                if box_size < header_len or cur + box_size > end:
+                    break
+                if box_type == b'mvhd':
+                    payload_len = min(box_size - header_len, 64)
+                    if payload_len < 20:
+                        return None
+                    data = f.read(payload_len)
+                    if len(data) < 20:
+                        return None
+                    ver = data[0]
+                    if ver == 0 and len(data) >= 20:
+                        timescale, duration = struct.unpack('>II', data[12:20])
+                    elif ver == 1 and len(data) >= 32:
+                        timescale, duration = struct.unpack('>IQ', data[20:32])
+                    else:
+                        return None
+                    if timescale > 0 and duration > 0:
+                        return round(duration / timescale, 2)
+                    return None
+                cur += box_size
+    except OSError:
+        return None
+    return None
+
+
 def product_deletion(task, index):
     return task.get('productDeletions', {}).get(str(index))
 
@@ -90,6 +186,30 @@ class ProductArchive:
     def records(self):
         return [self.read(p) for p in self.root.glob('*/manifest.json')]
 
+    def _resolve_video_path(self, item: dict, index: int, version: str) -> Path | None:
+        if item.get('workspace'):
+            try:
+                from workspace import delivery_folder
+                df = delivery_folder(item, int(index), str(version))
+                if df is not None:
+                    cand = df / 'final.mp4'
+                    if cand.is_file() and not cand.is_symlink():
+                        return cand
+            except Exception:
+                pass
+        ident = item.get('id')
+        if ident:
+            cand = self.root / str(ident) / str(int(index)) / str(version) / 'final.mp4'
+            if cand.is_file() and not cand.is_symlink():
+                return cand
+        return None
+
+    def video_size_bytes(self, item: dict, index: int, version: str) -> int | None:
+        return safe_file_size(self._resolve_video_path(item, index, version))
+
+    def video_duration_seconds(self, item: dict, index: int, version: str) -> float | None:
+        return mp4_duration_seconds(self._resolve_video_path(item, index, version))
+
     def public(self):
         result=[]
         for item in self.records():
@@ -102,8 +222,18 @@ class ProductArchive:
                     row['personId'] = p['personId']
                 if p.get('personName'):
                     row['personName'] = p['personName']
-                if p.get('duration') is not None:
-                    row['duration'] = p['duration']
+                duration = p.get('duration')
+                video_size = p.get('videoSizeBytes')
+                if duration is None or video_size is None:
+                    vpath = self._resolve_video_path(item, p['index'], p['version'])
+                    if video_size is None:
+                        video_size = safe_file_size(vpath)
+                    if duration is None and vpath is not None:
+                        duration = mp4_duration_seconds(vpath)
+                if duration is not None:
+                    row['duration'] = duration
+                if video_size is not None:
+                    row['videoSizeBytes'] = int(video_size)
                 if p.get('reviewNotices'):
                     row['reviewNotices'] = p['reviewNotices']
                 if p.get('needsManualCheck'):
@@ -333,6 +463,8 @@ class ProductArchive:
                 'verify_doc': verify_doc,
                 'notices': notices,
                 'hashes': hashes,
+                'video_size_bytes': safe_file_size(verify_root / 'final.mp4'),
+                'fallback_duration': mp4_duration_seconds(verify_root / 'final.mp4') if verify_doc.get('duration') is None else None,
                 'cover_input_data': cover_input_data if isinstance(cover_input_data, dict) else None,
                 'video_metrics': video_metrics,
                 'audit_trace': audit_trace,
@@ -370,7 +502,8 @@ class ProductArchive:
                     'title': publication.get('title') or task['title'],
                     'personId': p_id,
                     'personName': p_name,
-                    'duration': prepared['verify_doc'].get('duration'),
+                    'duration': prepared['verify_doc'].get('duration') if prepared['verify_doc'].get('duration') is not None else prepared.get('fallback_duration'),
+                    'videoSizeBytes': prepared.get('video_size_bytes'),
                     'reviewNotices': prepared['notices'],
                     'visualReviewStatus': vr.get('status') or 'passed',
                     'needsManualCheck': bool(vr.get('needsManualCheck')),
@@ -726,10 +859,12 @@ class ProductArchive:
         from media_variants import clear_video_preview_skip_marker, ensure_cover_thumb, save_delivery_cover, schedule_video_preview
         staged_hashes = None
         staged_cover_name = 'cover.png'
+        staged_video_size = None
         if use_manifest:
             new_dir.mkdir(parents=True, exist_ok=True)
             try:
                 _replace_file(new_video, new_dir / 'final.mp4')
+                staged_video_size = safe_file_size(new_dir / 'final.mp4')
                 saved_cover = save_delivery_cover(new_cover, new_dir)
                 staged_cover_name = saved_cover.name
                 old_copy = old_dir / '发布文案.txt'
@@ -781,6 +916,7 @@ class ProductArchive:
                     'version': new_ver,
                     'revision': new_rev,
                     'sha256': staged_hashes,
+                    **({'videoSizeBytes': staged_video_size} if staged_video_size is not None else {}),
                     'coverUpdatedAt': now_ts,
                     'hasCoverInput': (self.root / ident / str(index) / 'cover-input.json').is_file(),
                 }
@@ -883,6 +1019,7 @@ class ProductArchive:
                 'institutionName': inst.get('name') or '项目样片',
                 'personName': '税嘉',
                 'duration': ref.get('duration'),
+                'videoSizeBytes': ref.get('videoSizeBytes'),
                 'video': '/media/reference/video',
                 'videoPreview': '/media/reference/preview',
                 'cover': '/media/reference/cover',
@@ -924,6 +1061,12 @@ class ProductArchive:
             c_tag = (hashes.get('cover.jpg') or hashes.get('cover.png') or '')[:12] or (str(bust) if bust else '')
             vq = f'?v={v_tag}' if v_tag else ''
             cq = f'?v={c_tag}' if c_tag else ''
+            v_size = prod.get('videoSizeBytes')
+            if v_size is None:
+                v_size = safe_file_size(folder / 'final.mp4')
+            v_dur = prod.get('duration')
+            if v_dur is None:
+                v_dur = mp4_duration_seconds(folder / 'final.mp4')
             return {
                 'key': f'{ident}:{index}:{ver}',
                 'taskId': ident,
@@ -936,7 +1079,8 @@ class ProductArchive:
                 'institutionName': manifest.get('institutionName') or task.get('institutionName') or '未关联机构',
                 'personId': prod.get('personId') or '',
                 'personName': prod.get('personName') or manifest.get('personName') or task.get('personName') or '',
-                'duration': prod.get('duration'),
+                'duration': v_dur,
+                'videoSizeBytes': v_size,
                 'video': f'/media/archive/{ident}/{index}/{ver}/video{vq}',
                 'videoPreview': f'/media/archive/{ident}/{index}/{ver}/preview{vq}',
                 'cover': f'/media/archive/{ident}/{index}/{ver}/cover{cq}',
@@ -978,6 +1122,19 @@ class ProductArchive:
             pub_info = pub_map.get(f'{ident}:{index}:{ver}') or next(
                 (v for k, v in pub_map.items() if k.startswith(f'{ident}:{index}:')), None
             )
+        task_video_path = None
+        for cand in (
+            df / 'final.mp4' if df else None,
+            (self.app.edits.root / ident / str(index) / 'versions' / ver / 'final.mp4') if ver != 'original' else None,
+            job / 'final.mp4',
+        ):
+            if cand and cand.is_file() and not cand.is_symlink():
+                task_video_path = cand
+                break
+        task_v_dur = verify_doc.get('duration')
+        if task_v_dur is None and task_video_path is not None:
+            task_v_dur = mp4_duration_seconds(task_video_path)
+        task_v_size = safe_file_size(task_video_path)
         return {
             'key': f'{ident}:{index}:{ver}',
             'taskId': ident,
@@ -989,7 +1146,8 @@ class ProductArchive:
             'institutionName': task.get('institutionName') or '未关联机构',
             'personId': spec.get('person') or task.get('person') or '',
             'personName': spec.get('personName') or task.get('personName') or '',
-            'duration': verify_doc.get('duration'),
+            'duration': task_v_dur,
+            'videoSizeBytes': task_v_size,
             'video': f'/media/video/{ident}/{index}/video?version={ver}',
             'videoPreview': f'/media/video/{ident}/{index}/preview?version={ver}',
             'cover': f'/media/video/{ident}/{index}/cover?version={ver}',
@@ -1419,7 +1577,22 @@ class ProductArchive:
             p_info = vp[index] if 0 <= index < len(vp) and isinstance(vp[index], dict) else {}
             p_id = p_info.get('person') or task.get('person') or ''
             p_name = p_info.get('personName') or task.get('personName') or ''
-            products[key]={'index':index,'version':version,'label':label,'title':publication.get('title') or task['title'],'personId':p_id,'personName':p_name,'sha256':hashes}
+            v_report = self.read(job/'verification.json', {}) or {}
+            v_dur = v_report.get('duration')
+            if v_dur is None:
+                v_dur = mp4_duration_seconds(target/'final.mp4')
+            v_size = safe_file_size(target/'final.mp4')
+            products[key]={
+                'index':index,
+                'version':version,
+                'label':label,
+                'title':publication.get('title') or task['title'],
+                'personId':p_id,
+                'personName':p_name,
+                **({'duration': v_dur} if v_dur is not None else {}),
+                **({'videoSizeBytes': v_size} if v_size is not None else {}),
+                'sha256':hashes,
+            }
         for p in products.values():
             for name,fingerprint in p['sha256'].items():
                 folder=delivery_folder(task,p['index'],p['version']) or self.root/ident/str(p['index'])/p['version']

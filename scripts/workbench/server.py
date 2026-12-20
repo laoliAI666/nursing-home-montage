@@ -1691,6 +1691,15 @@ class App:
                 result['source'] = 'archive'
                 if arch_p.get('duration') is not None:
                     result['duration'] = arch_p['duration']
+                else:
+                    arch_dur = self.archive.video_duration_seconds(manifest, i, ver)
+                    if arch_dur is not None:
+                        result['duration'] = arch_dur
+                arch_size = arch_p.get('videoSizeBytes')
+                if arch_size is None:
+                    arch_size = self.archive.video_size_bytes(manifest, i, ver)
+                if arch_size is not None:
+                    result['videoSizeBytes'] = int(arch_size)
                 if arch_p.get('finalizedAt') is not None:
                     result['finalizedAt'] = arch_p['finalizedAt']
                 if arch_p.get('reviewNotices'):
@@ -1717,6 +1726,21 @@ class App:
                     verify_info = read(job / 'verification.json', {})
                     if isinstance(verify_info, dict) and verify_info.get('duration') is not None:
                         result['duration'] = verify_info['duration']
+                    from product_archive import mp4_duration_seconds, safe_file_size
+                    vid_path = (
+                        self.edits.root / t['id'] / str(i) / 'versions' / edition / 'final.mp4'
+                        if edition != 'original'
+                        else job / 'final.mp4'
+                    )
+                    if not vid_path.is_file():
+                        vid_path = job / 'final.mp4'
+                    vid_size = safe_file_size(vid_path)
+                    if vid_size is not None:
+                        result['videoSizeBytes'] = vid_size
+                    if result.get('duration') is None:
+                        vid_dur = mp4_duration_seconds(vid_path)
+                        if vid_dur is not None:
+                            result['duration'] = vid_dur
                     if edition == 'original':
                         from pipeline import review_notices
                         result['reviewNotices'] = review_notices(job, read)
@@ -1852,7 +1876,15 @@ class App:
         delivery = baseline.get("latestApprovedDelivery", {})
         path = Path(delivery.get("path", ""))
         current = read(self.edits.root / "reference/0/current.json", {}).get("version", "original")
-        return {"available": path.is_file(), "title": "已认可的项目样片" if current == "original" else "项目样片 · 封面修改版", "duration": delivery.get("durationSeconds"), "video": "/media/video/reference/0/video?version=" + current, "cover": "/media/video/reference/0/cover?version=" + current, "package": "/media/video/reference/0/package?version=" + current, "currentVersion": current}
+        ref_size = None
+        if path.is_file() and not path.is_symlink():
+            try:
+                sz = path.stat().st_size
+                if sz > 0:
+                    ref_size = int(sz)
+            except OSError:
+                ref_size = None
+        return {"available": path.is_file(), "title": "已认可的项目样片" if current == "original" else "项目样片 · 封面修改版", "duration": delivery.get("durationSeconds"), "videoSizeBytes": ref_size, "video": "/media/video/reference/0/video?version=" + current, "cover": "/media/video/reference/0/cover?version=" + current, "package": "/media/video/reference/0/package?version=" + current, "currentVersion": current}
 
     def create_batch_download_ticket(self, user_id: str, items) -> dict:
         from product_archive import safe_package_name

@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ACTIVE_TASK_STATUSES = ("draft", "queued", "running", "stopping", "needs_input", "interrupted", "failed")
 ACTIVE_PUBLISH_STATUSES = ("queued", "checking", "uploading", "validating", "submitting", "polling")
 
@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS products (
     package_url TEXT NOT NULL DEFAULT '',
     preview_url TEXT NOT NULL DEFAULT '',
     label TEXT NOT NULL DEFAULT '',
+    duration_seconds REAL,
+    video_size_bytes INTEGER,
     created_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0
 );
@@ -223,6 +225,26 @@ CREATE TABLE IF NOT EXISTS institutions_index (
 );
 CREATE INDEX IF NOT EXISTS idx_inst_updated ON institutions_index (updated_at DESC);
 """
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        v = float(value)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        v = int(value)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _dir_stamp(path: Path) -> int:
@@ -335,6 +357,8 @@ class WorkbenchStore:
                 self._ensure_column(conn, "publish_batches", col, "TEXT NOT NULL DEFAULT ''")
             for col in ("created_by_name", "updated_by_name"):
                 self._ensure_column(conn, "institutions_index", col, "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "products", "duration_seconds", "REAL")
+            self._ensure_column(conn, "products", "video_size_bytes", "INTEGER")
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 ("schema_version", str(SCHEMA_VERSION)),
@@ -569,8 +593,9 @@ class WorkbenchStore:
                     institution_id, institution_name, person_id, person_name,
                     accepted, deletion_pending, publish_overall, publish_json,
                     cover_url, video_url, package_url, preview_url, label,
+                    duration_seconds, video_size_bytes,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'task', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'task', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pk,
@@ -590,6 +615,8 @@ class WorkbenchStore:
                     str(r.get("package") or ""),
                     f"#preview/{tid}/{idx}",
                     "成品",
+                    _opt_float(r.get("duration")),
+                    _opt_int(r.get("videoSizeBytes")),
                     float(pub_t.get("created") or 0),
                     float(pub_t.get("updated") or 0),
                 ),
@@ -622,8 +649,9 @@ class WorkbenchStore:
                     institution_id, institution_name, person_id, person_name,
                     accepted, deletion_pending, publish_overall, publish_json,
                     cover_url, video_url, package_url, preview_url, label,
+                    duration_seconds, video_size_bytes,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'archive', ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'archive', ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pk,
@@ -642,6 +670,8 @@ class WorkbenchStore:
                     str(r.get("package") or ""),
                     f"#preview/archive/{tid}/{idx}/{ver}",
                     str(r.get("label") or "已归档"),
+                    _opt_float(r.get("duration")),
+                    _opt_int(r.get("videoSizeBytes")),
                     float(arch.get("created") or 0),
                     float(arch.get("updated") or 0),
                 ),
@@ -973,6 +1003,7 @@ class WorkbenchStore:
                    institution_id, institution_name, person_id, person_name,
                    accepted, deletion_pending, publish_overall, publish_json,
                    cover_url, video_url, package_url, preview_url, label,
+                   duration_seconds, video_size_bytes,
                    created_at, updated_at
             FROM products
             {where}
@@ -1010,6 +1041,8 @@ class WorkbenchStore:
                 "package": r["package_url"],
                 "previewUrl": r["preview_url"],
                 "label": r["label"],
+                "duration": r["duration_seconds"],
+                "videoSizeBytes": r["video_size_bytes"],
                 "created": r["created_at"],
                 "updated": r["updated_at"],
             })
