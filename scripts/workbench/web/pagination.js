@@ -68,7 +68,7 @@ function paginationBarHtml(kind, data) {
     </div>
     <label class="pagination-size">
       <span>每页</span>
-      <select class="input" data-native-select data-pager-size="${kind}" aria-label="每页显示条数">
+      <select class="input" data-compact data-search="false" data-pager-size="${kind}" aria-label="每页显示条数">
         ${sizes.map(s => `<option value="${s}" ${Number(pageSize) === s ? 'selected' : ''}>${s} ${unit}</option>`).join('')}
       </select>
     </label>

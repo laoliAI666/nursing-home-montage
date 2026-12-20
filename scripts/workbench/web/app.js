@@ -1057,7 +1057,7 @@ async function showVoiceSlots(opener, draft) {
       return;
     }
     body.insertAdjacentHTML('beforeend',`<label class="field-label" for="voice-slot-picker">音色槽位</label>
-      <select id="voice-slot-picker" data-native-select class="input"><option value="" ${empty?'':'disabled'} selected>${empty?'自动分配空槽位':'没有空槽位，请手动选择'}</option>
+      <select id="voice-slot-picker" class="input"><option value="" ${empty?'':'disabled'} selected>${empty?'自动分配空槽位':'没有空槽位，请手动选择'}</option>
       ${slots.map(slot=>`<option value="${E(slot.id)}" ${slot.selectable?'':'disabled'}>${E(label(slot))}</option>`).join('')}</select>
       <p class="form-help" data-slot-warning hidden></p>
       <label data-slot-consent hidden><input type="checkbox"> 我确认覆盖原音色</label>
@@ -1915,7 +1915,7 @@ function personEditor() {
                     <button type="button" class="text-button" id="btn-toggle-add-opening-hook">${icon('plus')} 新增片头钩子</button>
                   </div>
                 </div>
-                <select id="person-opening-hook-select" name="opening_hook_id" data-native-select>
+                <select id="person-opening-hook-select" name="opening_hook_id">
                   <option value="">不使用片头钩子（跟随全局文本风格配置）</option>
                   ${openingHooks.map(h => `<option value="${E(h.id)}" ${h.id === initOpeningId ? 'selected' : ''}>${E(h.text)}</option>`).join('')}
                   ${(!initOpeningId && initOpeningText) ? `<option value="__custom__" selected>${E(initOpeningText)}（当前自定义）</option>` : ''}
@@ -1938,7 +1938,7 @@ function personEditor() {
                     <button type="button" class="text-button" id="btn-toggle-add-closing-hook">${icon('plus')} 新增片尾钩子</button>
                   </div>
                 </div>
-                <select id="person-closing-hook-select" name="closing_hook_id" data-native-select>
+                <select id="person-closing-hook-select" name="closing_hook_id">
                   <option value="">不使用固定片尾钩子（由 AI 按文本风格生成）</option>
                   ${closingHooks.map(h => `<option value="${E(h.id)}" ${h.id === initClosingId ? 'selected' : ''}>${E(h.text)}</option>`).join('')}
                 </select>

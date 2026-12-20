@@ -196,23 +196,19 @@
   white-space: nowrap;
 }
 
-/* Miniature live 9:16 Video Style Preview Stage (native 1080x1920 scaled cleanly via container query / transform) */
+/* Miniature live 9:16 Video Style Preview Stage (pure percentage + responsive SVG viewBox, zero cqw/DPR scale distortion) */
 .video-stage-wrap {
   position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
   background: #141a18;
-  container-type: inline-size;
 }
 .video-stage-inner {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 1080px;
-  height: 1920px;
-  transform-origin: top left;
-  transform: scale(calc(100cqw / 1080px));
+  inset: 0;
+  width: 100%;
+  height: 100%;
   font-family: 'StyleDemoBlack', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   pointer-events: none;
   user-select: none;
@@ -223,24 +219,31 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+  display: block;
 }
 .video-stage-host {
   position: absolute;
-  bottom: 775px;
-  width: 400px;
-  height: 550px;
+  bottom: 40.3646%;
+  width: 37.037%;
+  height: 28.6458%;
   object-fit: contain;
   object-position: bottom center;
-  filter: drop-shadow(0 0 5px #fff) drop-shadow(0 8px 18px rgba(0, 0, 0, 0.34));
+  filter: drop-shadow(0 0 1.5px #fff) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.32));
   z-index: 4;
 }
-.video-stage-host.side-left { left: 48px; }
-.video-stage-host.side-right { right: 48px; }
+.style-detail-frame .video-stage-host {
+  filter: drop-shadow(0 0 2.5px #fff) drop-shadow(0 4px 10px rgba(0, 0, 0, 0.34));
+}
+.video-stage-host.side-left { left: 4.4444%; }
+.video-stage-host.side-right { right: 4.4444%; }
 .video-stage-svg {
   position: absolute;
   inset: 0;
-  width: 1080px;
-  height: 1920px;
+  width: 100%;
+  height: 100%;
+  display: block;
+  stroke: none;
+  stroke-width: 0;
   z-index: 5;
 }
 
@@ -1179,9 +1182,11 @@ dialog.ts-modal-dialog:not([open]) {
   gap: 8px;
   flex-wrap: wrap;
 }
-.ts-batch-top select {
-  flex: 1;
+.ts-batch-top select,
+.ts-batch-top .field-select {
+  flex: 1 1 220px;
   min-width: 200px;
+  width: auto;
 }
 
 @media (max-width: 760px) {

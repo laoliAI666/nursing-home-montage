@@ -109,13 +109,13 @@ function paintAdminUsers() {
   host.innerHTML = `
     <div class="admin-toolbar">
       <input type="search" class="input" id="admin-user-q" value="${E(st.q)}" placeholder="搜索用户名或姓名…">
-      <select class="input" data-native-select id="admin-user-role" aria-label="按角色筛选">
+      <select class="input" data-compact data-search="false" id="admin-user-role" aria-label="按角色筛选">
         <option value="">全部角色</option>
         ${window.currentUser?.isSuperAdmin ? `<option value="super_admin" ${st.role === 'super_admin' ? 'selected' : ''}>超级管理员</option>` : ''}
         <option value="admin" ${st.role === 'admin' ? 'selected' : ''}>管理员</option>
         <option value="operator" ${st.role === 'operator' ? 'selected' : ''}>运营</option>
       </select>
-      <select class="input" data-native-select id="admin-user-status" aria-label="按状态筛选">
+      <select class="input" data-compact data-search="false" id="admin-user-status" aria-label="按状态筛选">
         <option value="">全部状态</option>
         <option value="active" ${st.status === 'active' ? 'selected' : ''}>正常启用</option>
         <option value="disabled" ${st.status === 'disabled' ? 'selected' : ''}>已停用</option>
@@ -196,7 +196,7 @@ function openCreateUserDialog(opener) {
       </div>
       <div class="form-group">
         <label class="field-label" for="nu-role">分配角色</label>
-        <select id="nu-role" name="role" class="input" data-native-select>
+        <select id="nu-role" name="role" class="input" data-search="false">
           ${roles.map(r => `<option value="${E(r.code)}" ${r.code === 'operator' ? 'selected' : ''}>${E(r.name)}</option>`).join('')}
         </select>
       </div>
@@ -258,7 +258,7 @@ function openEditUserDialog(user, opener) {
       ${canChangeRole ? `
         <div class="form-group">
           <label class="field-label" for="eu-role">角色</label>
-          <select id="eu-role" name="role" class="input" data-native-select>
+          <select id="eu-role" name="role" class="input" data-search="false">
             ${roles.map(r => `<option value="${E(r.code)}" ${r.code === user.role ? 'selected' : ''}>${E(r.name)}</option>`).join('')}
           </select>
         </div>
@@ -520,7 +520,7 @@ function paintAdminAudit() {
   host.innerHTML = `
     <div class="admin-toolbar">
       <input type="search" class="input" id="admin-audit-q" value="${E(st.q)}" placeholder="搜索操作人、内容摘要…">
-      <select class="input" data-native-select id="admin-audit-action" aria-label="按操作类型筛选">
+      <select class="input" data-compact id="admin-audit-action" aria-label="按操作类型筛选">
         <option value="">全部操作类型</option>
         <option value="auth." ${st.action === 'auth.' ? 'selected' : ''}>登录与密码</option>
         <option value="library." ${st.action === 'library.' ? 'selected' : ''}>机构资料库</option>

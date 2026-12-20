@@ -2218,6 +2218,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/queue.css": "queue.css", "/acceptance.js": "acceptance.js", "/acceptance.css": "acceptance.css",
                 "/auth.js": "auth.js", "/auth.css": "auth.css", "/admin.js": "admin.js",
                 "/updater.js": "updater.js", "/updater.css": "updater.css",
+                "/mobile.js": "mobile.js", "/mobile.css": "mobile.css",
                 "/brand-icon.svg": "brand-icon.svg", "/favicon.svg": "favicon.svg",
             }.get(url.path)
             if filename:

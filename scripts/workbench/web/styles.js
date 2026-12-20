@@ -147,7 +147,7 @@ function videoStyleSvg(entry, uid = 'v') {
   const chapterText = '居室环境';
 
   if (entry.id === 'fullscreen-orange' || vspec.engine === 'fullscreen-orange') {
-    return `<svg class="video-stage-svg" viewBox="0 0 916 1717" preserveAspectRatio="none">
+    return `<svg class="video-stage-svg" viewBox="0 0 916 1717" preserveAspectRatio="xMidYMid meet">
       <g transform="translate(46 107) scale(0.9)">
         <text x="458" y="220" text-anchor="middle" font-size="82" font-weight="900" font-style="italic" fill="#FFFFFF" stroke="#14100C" stroke-width="10" paint-order="stroke fill" stroke-linejoin="round">${headline}</text>
         <path fill="#FF941F" d="M58 265L788 251L856 265L829 278L877 288L853 304L887 316L871 330L883 344L858 354L871 370L827 383L92 401L38 383L51 369L24 351L45 337L26 321L55 306L42 291L76 281Z"/>
@@ -318,7 +318,7 @@ function videoStyleSvg(entry, uid = 'v') {
     <text x="540" y="1466" text-anchor="middle" font-size="74" font-weight="900" fill="${capColor}" stroke="${capStroke}" stroke-width="${capSW}" paint-order="stroke fill" stroke-linejoin="round">房间采光很通透</text>
     <text x="540" y="1576" text-anchor="middle" font-size="74" font-weight="900" fill="${capColor}" stroke="${capStroke}" stroke-width="${capSW}" paint-order="stroke fill" stroke-linejoin="round">配备 ${focusTspan}</text>`;
 
-  return `<svg class="video-stage-svg" viewBox="0 0 1080 1920" preserveAspectRatio="none">
+  return `<svg class="video-stage-svg" viewBox="0 0 1080 1920" preserveAspectRatio="xMidYMid meet">
     ${defs ? `<defs>${defs}</defs>` : ''}${scrimSvg}${headerSvg}${chSvg}${capSvg}
   </svg>`;
 }

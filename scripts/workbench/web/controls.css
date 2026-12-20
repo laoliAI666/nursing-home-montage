@@ -20,6 +20,10 @@ select.field-select-source{position:absolute!important;width:1px!important;heigh
 .select-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.8}
 .select-trigger>svg{width:17px;height:17px;flex-shrink:0;color:var(--accent);transition:transform .15s}
 .select-trigger[aria-expanded=true]>svg{transform:rotate(180deg)}
+.field-select.is-compact{font-size:13px}
+.field-select.is-compact .select-trigger{min-height:38px;padding:7px 11px;gap:10px}
+.field-select.is-compact .select-value{line-height:1.5}
+.field-select.is-compact .select-trigger>svg{width:15px;height:15px}
 .person-picker>.field-select{flex:1;min-width:0}.person-picker .select-trigger{border:0;background:transparent;padding:4px 0}
 .page-tools>.field-select{max-width:300px}.institution-filter+.field-select{max-width:300px}
 .select-popover{position:fixed;z-index:150;background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:var(--floating-shadow);padding:7px;display:flex;flex-direction:column;overflow:hidden;max-height:350px;color:var(--ink);font-size:14px}

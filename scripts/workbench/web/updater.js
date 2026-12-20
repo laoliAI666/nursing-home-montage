@@ -663,7 +663,7 @@
       </div>
       <div class="form-group" style="margin-top:14px;max-width:280px">
         <label class="field-label" for="upd-check-interval">自动检查频率</label>
-        <select id="upd-check-interval" class="input" data-native-select data-upd-setting="checkIntervalMinutes">
+        <select id="upd-check-interval" class="input" data-search="false" data-upd-setting="checkIntervalMinutes">
           <option value="30" ${Number(settings.checkIntervalMinutes) === 30 ? 'selected' : ''}>每 30 分钟</option>
           <option value="60" ${Number(settings.checkIntervalMinutes) === 60 ? 'selected' : ''}>每 1 小时（推荐）</option>
           <option value="360" ${Number(settings.checkIntervalMinutes) === 360 ? 'selected' : ''}>每 6 小时</option>

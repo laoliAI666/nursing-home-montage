@@ -388,9 +388,11 @@
   flex: 1 1 210px;
   max-width: 320px;
 }
-.admin-toolbar select.input {
-  flex: 0 1 160px;
-  min-width: 140px;
+.admin-toolbar select.input,
+.admin-toolbar .field-select {
+  flex: 0 1 168px;
+  min-width: 144px;
+  width: auto;
 }
 
 /* User table */

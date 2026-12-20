@@ -327,7 +327,7 @@ window.mountPersonPublishBindings = function (form, person) {
           <strong>${p.label}</strong>
           ${statusBadge}
         </div>
-        <select class="input" data-native-select data-binding-select="${p.key}" aria-label="选择${p.label}蚁小二账号">${optionsHtml}</select>
+        <select class="input" data-compact data-binding-select="${p.key}" aria-label="选择${p.label}蚁小二账号">${optionsHtml}</select>
         <input type="hidden" name="${p.key}_binding" value="${E(hiddenVal)}">
         <details class="platform-manual-details" ${!bound && currentManual[p.key] ? 'open' : ''}>
           <summary>平台原始账号 ID（备注/兼容）</summary>
@@ -669,14 +669,14 @@ async function openPublishDialog(itemsToPublish, opener) {
     const optionsHtml = `<div class="publish-dialog-options">
       <div class="form-group" style="margin:0">
         <label class="field-label" for="dlg-publish-visibility">本次发布可见性</label>
-        <select id="dlg-publish-visibility" class="input" data-native-select>
+        <select id="dlg-publish-visibility" class="input" data-search="false">
           <option value="private" ${(settings.visibility || 'private') === 'private' ? 'selected' : ''}>私密发布（抖音/小红书/快手仅自己可见，视频号存草稿）</option>
           <option value="public" ${settings.visibility === 'public' ? 'selected' : ''}>公开发布</option>
         </select>
       </div>
       <div class="form-group" style="margin:0">
         <label class="field-label" for="dlg-publish-channel">本次发布通道</label>
-        <select id="dlg-publish-channel" class="input" data-native-select>
+        <select id="dlg-publish-channel" class="input" data-search="false">
           <option value="local" ${isLocal ? 'selected' : ''}>本机客户端发布${settings.clientId ? '' : '（未填 ClientID）'}</option>
           <option value="cloud" ${!isLocal ? 'selected' : ''}>云发布（需账号已配代理）</option>
         </select>

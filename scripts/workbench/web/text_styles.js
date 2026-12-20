@@ -883,7 +883,7 @@
       </div>
       <div class="ts-batch-box ${overridden ? 'is-overridden' : ''}">
         <div class="ts-batch-top">
-          <select id="batch-text-style-select" class="input" data-native-select>
+          <select id="batch-text-style-select" class="input" data-compact>
             ${list.map(s => `<option value="${E(s.id)}" ${s.id === base.id ? 'selected' : ''}>${E(s.num)} · ${E(s.name)}${s.isDefault ? '（当前全局默认）' : ''}${s.builtin ? '' : ' [自建]'}</option>`).join('')}
           </select>
           <button type="button" class="secondary ts-btn-sm" id="btn-batch-ts-tweak">只改这一批的写法</button>

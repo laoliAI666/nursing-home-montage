@@ -594,6 +594,7 @@ dialog.publish-dialog::backdrop {
 
 .paged-filters > *,
 .paged-filters .institution-filter,
+.paged-filters .field-select,
 .paged-filters .select-field,
 .paged-filters .custom-select {
   width: 180px;
@@ -677,11 +678,21 @@ dialog.publish-dialog::backdrop {
   color: var(--muted);
 }
 
-.pagination-size select.input {
+.pagination-size select.input,
+.pagination-size .field-select {
   width: auto;
+  min-width: 96px;
+}
+.pagination-size select.input {
   min-height: 36px;
   padding: 6px 10px;
   font-size: 12px;
+}
+.pagination-size .field-select .select-trigger {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12px;
+  gap: 8px;
 }
 
 @media (max-width: 640px) {
