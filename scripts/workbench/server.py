@@ -2741,6 +2741,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(baidu_spec, dict) and baidu_spec.get("paths"):
                     baidu_paths = self.app.baidu_pan.validate_import_request(baidu_spec.get("paths"))
                 res = self.app.library.save(v, actor=actor)
+                has_local_folder = bool(str(v.get("folder") or "").strip())
                 if baidu_paths:
                     job = self.app.baidu_pan.start_import(
                         res["id"],
@@ -2749,9 +2750,19 @@ class Handler(BaseHTTPRequestHandler):
                         actor=actor,
                     )
                     res["baiduPanImport"] = job
-                    self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=f"新建机构档案「{res.get('name', '')}」并从百度网盘导入 {len(baidu_paths)} 项", ip=ip)
+                    summary = (
+                        f"新建机构档案「{res.get('name', '')}」，导入本地素材并从百度网盘拉取 {len(baidu_paths)} 项"
+                        if has_local_folder
+                        else f"新建机构档案「{res.get('name', '')}」并从百度网盘导入 {len(baidu_paths)} 项"
+                    )
+                    self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=summary, ip=ip)
                 else:
-                    self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=f"新建机构档案「{res.get('name', '')}」", ip=ip)
+                    summary = (
+                        f"新建机构档案「{res.get('name', '')}」并导入本地素材"
+                        if has_local_folder
+                        else f"新建机构档案「{res.get('name', '')}」"
+                    )
+                    self.app.auth.log_audit(actor, action="library.create", resource_type="institution", resource_id=res.get("id", ""), summary=summary, ip=ip)
                 return self.reply(201, res)
             match = re.fullmatch(r"/api/library/([a-f0-9]{12})/import/baidu-pan", url.path)
             if match:

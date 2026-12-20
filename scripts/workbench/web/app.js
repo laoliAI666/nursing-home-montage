@@ -29,6 +29,8 @@ const paths = {
   music:'<path d="M9 18V5l11-2v13M9 8l11-2"/><ellipse cx="6" cy="18" rx="3" ry="2"/><ellipse cx="17" cy="16" rx="3" ry="2"/>',
   play:'<path d="m8 5 11 7-11 7z"/>',
   download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
+  upload:'<path d="M12 15V3m-5 5 5-5 5 5M4 16v5h16v-5"/>',
+  cloud:'<path d="M17.5 19H9a5 5 0 0 1-.8-9.94A6 6 0 0 1 19.7 11a4 4 0 0 1-2.2 8z"/>',
   clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/>',
   eye:'<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
   close:'<path d="m6 6 12 12M6 18 18 6"/>',

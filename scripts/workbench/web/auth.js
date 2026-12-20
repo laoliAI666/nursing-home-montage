@@ -536,7 +536,7 @@ function applyPagePermissions() {
 
   // Library permissions
   if (!window.hasPerm('library.create')) {
-    hide('a[href="#institution-new"], [data-action="new-institution-folder"], [data-action="upload-institution-folder"], [data-action="new-institution-baidu-pan"], [data-action="add-folder"], [data-action="add-files"], [data-action="add-baidu-pan"]');
+    hide('a[href="#institution-new"], [data-action="new-institution-folder"], [data-action="upload-institution-folder"], [data-action="clear-new-institution-folder"], [data-action="new-institution-baidu-pan"], [data-action="clear-new-institution-baidu-pan"], [data-action="add-folder"], [data-action="add-files"], [data-action="add-baidu-pan"]');
   }
   if (!window.hasPerm('library.update')) {
     hide('[data-action="sync-materials"], [data-action="set-institution-cover"], [data-action="prep-institution"], [data-action="prep-asset"], [data-action="edit-asset-analysis"]');

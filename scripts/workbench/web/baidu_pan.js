@@ -472,11 +472,14 @@
 
     if (!bp.authorized) {
       return `
-        <div class="baidu-pan-source-wrap">
-          <button type="button" class="source-select baidu-pan-source-select" data-action="new-institution-baidu-pan" disabled style="opacity:.65;cursor:not-allowed">
-            <span class="source-icon">${icon('folder')}</span>
+        <div class="import-source-item baidu-pan-source-wrap">
+          <button type="button" class="source-select import-source-card baidu-pan-source-select is-disabled" data-action="new-institution-baidu-pan" disabled>
+            <span class="source-icon">${icon('cloud')}</span>
             <span class="source-content">
-              <strong>从百度网盘选择机构目录（未绑定）</strong>
+              <span class="source-title-row">
+                <strong>从百度网盘选择机构目录</strong>
+                <span class="badge neutral">未绑定</span>
+              </span>
               <small>请联系管理员先在「设置 → 百度网盘导入通道」完成一次官方授权</small>
             </span>
             ${icon('settings')}
@@ -486,24 +489,30 @@
     }
 
     const label = hasSel
-      ? (sel.names.length === 1 ? `已选百度网盘：${sel.names[0]}` : `已选百度网盘 ${sel.names.length} 项：${sel.names.slice(0, 2).join('、')}`)
-      : '从百度网盘选择机构目录（推荐）';
+      ? (sel.names.length === 1 ? `已选百度网盘：${sel.names[0]}` : `已选百度网盘：${sel.names.slice(0, 2).join('、')}`)
+      : '从百度网盘选择机构目录';
+    const badgeHtml = hasSel
+      ? `<span class="badge">已选 ${sel.paths.length} 项</span>`
+      : '<span class="badge">推荐</span>';
     const sub = hasSel
-      ? `提交建档后自动由服务器后台拉取（${bp.isSvip ? 'SVIP 极速通道' : '官方接口'}）并启动素材整理`
+      ? `建档后自动由服务器后台拉取（${bp.isSvip ? 'SVIP 极速通道' : '官方接口'}）并启动素材整理 · 点击可修改`
       : `直接从「${bp.displayPath || '我的应用数据'}」后台拉取，无需下载到本地再上传`;
 
     return `
-      <div class="baidu-pan-source-wrap">
-        <button type="button" class="source-select baidu-pan-source-select ${hasSel ? 'is-selected' : ''}" data-action="new-institution-baidu-pan">
-          <span class="source-icon">${icon('folder')}</span>
+      <div class="import-source-item baidu-pan-source-wrap">
+        <button type="button" class="source-select import-source-card baidu-pan-source-select ${hasSel ? 'is-selected' : ''}" data-action="new-institution-baidu-pan">
+          <span class="source-icon">${icon('cloud')}</span>
           <span class="source-content">
-            <strong>${E(label)}</strong>
+            <span class="source-title-row">
+              <strong>${E(label)}</strong>
+              ${badgeHtml}
+            </span>
             <small>${E(sub)}</small>
           </span>
           ${icon(hasSel ? 'check' : 'plus')}
         </button>
         ${hasSel ? `
-          <div class="baidu-pan-selected-meta">
+          <div class="import-source-meta baidu-pan-selected-meta">
             <label>
               <input type="checkbox" id="bp-new-archive" ${sel.archiveAfterImport !== false ? 'checked' : ''}>
               导入完成后移入网盘「_已导入」
@@ -515,15 +524,29 @@
     `;
   }
 
+  function combinedImportSummaryHtml() {
+    const hasLocal = Boolean(newInstitution.folder) && !(importing && uploadTarget === 'institution-new');
+    const bpPaths = newInstitution.baiduPan?.paths;
+    const hasBaidu = Boolean(Array.isArray(bpPaths) && bpPaths.length);
+    if (!hasLocal || !hasBaidu) return '';
+    const localCount = newInstitution.localMeta?.count;
+    const localPart = localCount ? `本地素材（${localCount} 个文件）` : '本地文件夹';
+    return `<p class="import-sources-summary">${icon('check')}<span>已同时选择百度网盘（${bpPaths.length} 项）与${localPart}，建档后将自动合并入库，同名内容不会重复。</span></p>`;
+  }
+
   const renderInstitutionNewBeforeBaiduPan = renderInstitutionNew;
   renderInstitutionNew = function () {
     renderInstitutionNewBeforeBaiduPan();
     const form = $('#new-institution-form');
     if (!form) return;
-    const uploadBtn = form.querySelector('[data-action="upload-institution-folder"]');
-    const folderGroup = uploadBtn?.closest('.form-group');
-    if (folderGroup && !folderGroup.querySelector('.baidu-pan-source-wrap')) {
-      folderGroup.insertAdjacentHTML('beforeend', baiduPanNewInstitutionBlock());
+    const sourcesStack = form.querySelector('#new-institution-sources');
+    if (sourcesStack && !sourcesStack.querySelector('.baidu-pan-source-wrap')) {
+      sourcesStack.insertAdjacentHTML('afterbegin', baiduPanNewInstitutionBlock());
+    }
+    const sourcesGroup = form.querySelector('#new-institution-sources-group');
+    if (sourcesGroup && !sourcesGroup.querySelector('.import-sources-summary')) {
+      const summary = combinedImportSummaryHtml();
+      if (summary) sourcesGroup.insertAdjacentHTML('beforeend', summary);
     }
 
     const archCheck = $('#bp-new-archive');
@@ -533,21 +556,31 @@
       };
     }
 
-    // Rebind submit to support one-step Baidu Pan creation cleanly
+    // Rebind submit to support Baidu Pan + local folder combined or standalone creation
     form.onsubmit = async e => {
       e.preventDefault();
       $('#new-institution-error').textContent = '';
+      if (importing) {
+        $('#new-institution-error').textContent = '本地素材正在上传中，请等待上传完成后再建立档案';
+        return;
+      }
       await busy(form.querySelector('[type=submit]'), async () => {
         try {
-          const payload = { ...newInstitution, ...Object.fromEntries(new FormData(form)) };
-          if (newInstitution.baiduPan && Array.isArray(newInstitution.baiduPan.paths) && newInstitution.baiduPan.paths.length) {
+          if (typeof syncNewInstitutionForm === 'function') syncNewInstitutionForm();
+          const formData = Object.fromEntries(new FormData(form));
+          const payload = {
+            name: formData.name ?? newInstitution.name ?? '',
+            address: formData.address ?? newInstitution.address ?? '',
+            description: formData.description ?? newInstitution.description ?? '',
+          };
+          const hasLocal = Boolean(newInstitution.folder);
+          if (hasLocal) payload.folder = newInstitution.folder;
+          const hasBaidu = Boolean(newInstitution.baiduPan && Array.isArray(newInstitution.baiduPan.paths) && newInstitution.baiduPan.paths.length);
+          if (hasBaidu) {
             payload.baiduPan = {
               paths: newInstitution.baiduPan.paths,
               archiveAfterImport: newInstitution.baiduPan.archiveAfterImport !== false,
             };
-            delete payload.folder;
-          } else {
-            delete payload.baiduPan;
           }
           const result = await api('/api/library', payload);
           institutionCache.set(result.id, result);
@@ -557,10 +590,12 @@
             seenActiveJobs.add(result.baiduPanImport.id);
             ensureBaiduPanPolling();
             setRoute('institution/' + result.id);
-            notify('机构档案已建立，正在后台从百度网盘拉取素材');
+            notify(hasLocal
+              ? '机构档案已建立，本地素材已入库，正在后台从百度网盘拉取其余素材'
+              : '机构档案已建立，正在后台从百度网盘拉取素材');
           } else {
             setRoute('institution/' + result.id);
-            notify('机构档案已建立，可以继续补充资料');
+            notify(hasLocal ? '机构档案已建立，本地素材已入库' : '机构档案已建立，可以继续补充资料');
           }
         } catch (err) {
           $('#new-institution-error').textContent = err.message;
@@ -774,12 +809,8 @@
     if (!btn) return;
     const action = btn.dataset.action;
 
-    if (action === 'new-institution-folder' || action === 'upload-institution-folder') {
-      delete newInstitution.baiduPan;
-      return;
-    }
-
     if (action === 'new-institution-baidu-pan') {
+      if (typeof syncNewInstitutionForm === 'function') syncNewInstitutionForm();
       openBaiduPanPicker({
         title: '选择百度网盘机构资料目录',
         confirmLabel: '确认选择',
@@ -791,7 +822,6 @@
             names: items.map(x => x.name),
             archiveAfterImport,
           };
-          delete newInstitution.folder;
           // Auto-fill institution name from first selected folder if user hasn't typed one yet
           const nameInput = $('#new-institution-name');
           const currentName = (nameInput ? nameInput.value : newInstitution.name || '').trim();
@@ -799,13 +829,14 @@
             newInstitution.name = items[0].name.replace(/\.[^.]+$/, '');
           }
           renderInstitutionNew();
-          notify(`已选择 ${paths.length} 项网盘资料，点击「建立机构档案」即可一键建档并后台拉取`);
+          notify(`已选择 ${paths.length} 项网盘资料，点击「建立机构档案」即可建档并后台拉取`);
         },
       });
       return;
     }
 
     if (action === 'clear-new-institution-baidu-pan') {
+      if (typeof syncNewInstitutionForm === 'function') syncNewInstitutionForm();
       delete newInstitution.baiduPan;
       renderInstitutionNew();
       return;

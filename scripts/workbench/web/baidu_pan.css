@@ -103,25 +103,105 @@
   flex: 1 1 240px;
 }
 
-/* New institution Baidu Pan source selector */
-.baidu-pan-source-wrap {
-  margin-top: 10px;
+/* New institution unified multi-source selector (Baidu Pan + Local Computer) */
+.import-sources-stack {
+  margin-top: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.import-source-item {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.baidu-pan-source-select {
+.profile-layout .import-sources-stack .source-select,
+.import-sources-stack .import-source-card {
+  margin-top: 0;
+  padding: 18px 16px;
+  border-radius: 12px;
+  gap: 14px;
+}
+
+.import-source-card {
   border-style: dashed;
 }
 
-.baidu-pan-source-select.is-selected {
+.import-source-card.is-selected {
   border-style: solid;
-  border-color: var(--brand, #163d37);
+  border-color: var(--pine, #163d37);
   background: rgba(22, 61, 55, 0.04);
 }
 
-.baidu-pan-selected-meta {
+.import-source-card.is-selected .source-icon {
+  background: var(--leaf, #dceabc);
+  color: var(--pine, #163d37);
+}
+
+.import-source-card.is-selected > svg {
+  color: var(--pine, #163d37);
+}
+
+.import-source-card.is-disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.import-source-card.is-disabled:hover {
+  background: #fbfcf8;
+  border-color: #b8c8b3;
+}
+
+.import-source-card.is-busy {
+  border-style: solid;
+  border-color: #b8c8b3;
+  background: #f3f7ef;
+  opacity: 1;
+  cursor: wait;
+}
+
+.source-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 22px;
+}
+
+.source-title-row strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-title-row .badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.import-source-progress {
+  display: block;
+  margin-top: 8px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(22, 61, 55, 0.12);
+  overflow: hidden;
+}
+
+.import-source-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--pine, #163d37);
+  transition: width 0.2s ease;
+}
+
+.import-source-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -131,13 +211,50 @@
   border-radius: 10px;
   background: var(--surface-alt, #f4f7f5);
   font-size: 13px;
+  color: var(--muted, #556761);
 }
 
-.baidu-pan-selected-meta label {
+.import-source-meta label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  color: var(--ink, #172723);
   cursor: pointer;
+}
+
+.import-source-meta-text {
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.import-source-meta .text-button {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.import-sources-summary {
+  margin: 12px 0 0;
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: #edf4e7;
+  color: var(--pine, #163d37);
+  font-size: 12px;
+  line-height: 1.55;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.import-sources-summary svg {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 
 /* Institution detail import banner */
