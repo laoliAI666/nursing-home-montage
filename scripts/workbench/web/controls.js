@@ -94,3 +94,106 @@ const controlObserver=new MutationObserver(()=>{cancelAnimationFrame(controlFram
 controlObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled','selected','aria-label','hidden','src']});
 document.addEventListener('input',e=>{if(e.target.tagName==='SELECT'&&styledSelects.has(e.target))syncSelect(e.target,styledSelects.get(e.target));});
 refreshControls();
+
+// Unified brand modal dialogs replacing browser-native confirm() / prompt()
+function openBrandModal({ title, message = '', bodyHtml = '', confirmLabel = '确认', cancelLabel = '取消', danger = false, showCancel = true, onOpen = null }) {
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'ui-confirm-dialog';
+    dialog.innerHTML = `
+      <div class="ui-confirm-inner">
+        <div class="ui-confirm-head">
+          <h2>${E(title || '请确认')}</h2>
+          <button type="button" class="ui-confirm-close" data-ui-cancel aria-label="关闭">${icon('close')}</button>
+        </div>
+        <div class="ui-confirm-body">
+          ${message ? `<p class="ui-confirm-msg">${E(message)}</p>` : ''}
+          ${bodyHtml}
+        </div>
+        <div class="ui-confirm-foot">
+          ${showCancel ? `<button type="button" class="secondary" data-ui-cancel>${E(cancelLabel)}</button>` : ''}
+          <button type="button" class="${danger ? 'danger-button' : 'primary'}" data-ui-ok>${E(confirmLabel)}</button>
+        </div>
+      </div>`;
+    let settled = false;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      resolve(val);
+    };
+    dialog.addEventListener('cancel', e => { e.preventDefault(); finish(null); });
+    dialog.addEventListener('click', e => { if (e.target === dialog) finish(null); });
+    dialog.querySelectorAll('[data-ui-cancel]').forEach(btn => btn.addEventListener('click', () => finish(null)));
+    const okBtn = dialog.querySelector('[data-ui-ok]');
+    okBtn.onclick = () => finish(true);
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    if (typeof onOpen === 'function') onOpen(dialog, finish, okBtn);
+    else okBtn.focus();
+  });
+}
+
+window.uiConfirm = async function uiConfirm(opts) {
+  const res = await openBrandModal(typeof opts === 'string' ? { title: '请确认操作', message: opts } : opts);
+  return res === true;
+};
+
+window.uiPrompt = function uiPrompt({ title = '请输入', message = '', label = '', placeholder = '', defaultValue = '', confirmLabel = '确认', cancelLabel = '取消' } = {}) {
+  return new Promise(resolve => {
+    openBrandModal({
+      title,
+      message,
+      confirmLabel,
+      cancelLabel,
+      bodyHtml: `
+        <div class="form-group" style="margin:12px 0 0">
+          ${label ? `<label class="field-label" for="ui-prompt-input">${E(label)}</label>` : ''}
+          <input id="ui-prompt-input" class="input" type="text" value="${E(defaultValue)}" placeholder="${E(placeholder)}">
+        </div>`,
+      onOpen(dialog, finish, okBtn) {
+        const input = dialog.querySelector('#ui-prompt-input');
+        okBtn.onclick = e => { e.stopImmediatePropagation(); finish(input ? input.value : ''); };
+        input?.addEventListener('keydown', e => {
+          if (e.key === 'Enter') { e.preventDefault(); finish(input.value); }
+        });
+        input?.focus();
+        input?.select();
+      },
+    }).then(val => resolve(val === true ? '' : val));
+  });
+};
+
+window.uiCopyDialog = function uiCopyDialog({ title = '复制信息', message = '', text = '' } = {}) {
+  return openBrandModal({
+    title,
+    message,
+    confirmLabel: '复制内容',
+    cancelLabel: '关闭',
+    bodyHtml: `<textarea id="ui-copy-textarea" class="input ui-copy-area" rows="6" readonly>${E(text)}</textarea>`,
+    onOpen(dialog, finish, okBtn) {
+      const area = dialog.querySelector('#ui-copy-textarea');
+      okBtn.onclick = async e => {
+        e.stopImmediatePropagation();
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            area?.focus();
+            area?.select();
+            document.execCommand('copy');
+          }
+          notify('已复制到剪贴板');
+          finish(true);
+        } catch {
+          area?.focus();
+          area?.select();
+          notify('请手动按 Ctrl/Cmd + C 复制选中内容');
+        }
+      };
+      area?.focus();
+      area?.select();
+    },
+  });
+};

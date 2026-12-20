@@ -79,17 +79,93 @@ summary,.publication-edit summary,.cover-photo-settings summary,.queue-next summ
 .person-card-content code { overflow-wrap: anywhere; }
 
 .person-upload-fields .form-group { min-width: 0; }
-.person-upload-fields .input { margin-top: 8px; padding: 8px; }
-.person-upload-fields .input::file-selector-button {
-  margin-inline-end: 8px;
-  padding: 5px 10px;
+.file-picker-card {
+  border-style: dashed;
+  padding: 15px 14px;
+  border-radius: 11px;
+  gap: 12px;
+  margin-top: 2px;
+}
+.file-picker-card.is-selected {
+  border-style: solid;
+  border-color: var(--pine);
+  background: rgba(22, 61, 55, 0.04);
+}
+.file-picker-card.is-selected .source-icon {
+  background: var(--leaf);
+  color: var(--pine);
+}
+.file-picker-card.is-selected > svg {
+  color: var(--pine);
+}
+dialog.ui-confirm-dialog {
+  width: min(460px, calc(100vw - 28px));
+  padding: 0;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 16px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 24px 60px rgba(10, 32, 27, 0.24);
+  overflow: hidden;
+}
+dialog.ui-confirm-dialog::backdrop {
+  background: rgba(15, 33, 29, 0.45);
+  backdrop-filter: blur(2px);
+}
+.ui-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.ui-confirm-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.ui-confirm-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  background: transparent;
+}
+.ui-confirm-close:hover {
   background: var(--soft);
   color: var(--ink);
-  font: inherit;
-  cursor: pointer;
+}
+.ui-confirm-body {
+  padding: 16px 20px;
+}
+.ui-confirm-msg {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--ink);
+}
+.ui-copy-area {
+  margin-top: 12px;
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  background: var(--source-surface);
+}
+.ui-confirm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--source-surface);
 }
 @media (max-width: 620px) {
   .person-upload-fields.form-row { grid-template-columns: minmax(0, 1fr); }
+  .ui-confirm-foot > button { flex: 1; justify-content: center; }
 }

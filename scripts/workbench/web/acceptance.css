@@ -191,6 +191,9 @@ button.work-title-trigger:focus-visible,
   display: flex;
   flex-direction: column;
 }
+.work-list-meta-strip {
+  display: contents;
+}
 .work-list-row {
   display: grid;
   grid-template-columns: var(--works-list-cols);

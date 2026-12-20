@@ -765,7 +765,11 @@
         await navigator.clipboard.writeText(diag);
         notify('诊断信息已复制，可直接发给技术支持');
       } catch {
-        window.prompt('请手动复制以下诊断信息：', diag);
+        await window.uiCopyDialog({
+          title: '手动复制诊断信息',
+          message: '当前浏览器禁止自动写入剪贴板，请直接点击下方按钮或全选复制：',
+          text: diag,
+        });
       }
       return;
     }

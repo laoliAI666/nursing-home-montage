@@ -122,7 +122,15 @@ function setRoute(next) { location.hash = next; }
 function updateChrome() {
   const c = state.config;
   if (c.brand) window.applyWorkbenchBrand(c.brand);
-  $('#skill-version').textContent = 'v' + c.version;
+  const ver = 'v' + c.version;
+  $('#skill-version').textContent = ver;
+  const footerVer = $('#footer-version');
+  if (footerVer) footerVer.textContent = ver;
+  const isServer = (window.deployMode || c.deployMode) === 'server';
+  const footerMode = $('#footer-mode-label');
+  if (footerMode) footerMode.textContent = isServer ? '云端团队工作台' : '本地工作台';
+  const sideDesc = $('#sidebar-mode-desc');
+  if (sideDesc) sideDesc.innerHTML = isServer ? '资料、任务与成品<br>在团队空间统一管理。' : '素材、配置与作品<br>都留在本地项目中。';
   const archives = state.archives || [];
   const products = state.tasks.filter(t=>!archives.some(a=>a.id===t.id))
     .reduce((n,t)=>n+t.results.filter(r=>r.video).length, 0)
@@ -1007,7 +1015,8 @@ function bindSettingsQuickNav(form) {
 }
 function renderSettings() {
   const c = state.config;
-  main.innerHTML = `${heading('先准备好，以后就简单了。','服务与数字人只需配置一次。设置保存在你的本地项目。')}<div class="settings-shell"><aside class="settings-shell-nav" aria-label="设置模块导航"><div class="settings-nav-top"><label class="settings-toc-search">${icon('search')}<input type="search" id="settings-toc-filter" placeholder="搜索设置项…" aria-label="快速筛选设置项" autocomplete="off"></label><div class="settings-toc-legend"><span><i class="toc-dot ok"></i>已配</span><span><i class="toc-dot warn"></i>待配</span></div></div><nav class="settings-toc-list" id="settings-toc-list" aria-label="设置目录"></nav>${c.deployMode === 'local' ? `<div class="settings-nav-foot"><button type="button" class="secondary settings-nav-exit" data-action="exit-workbench">退出工作台</button></div>` : ''}</aside><form class="settings-shell-form" id="settings-form">
+  const isServerSettings = (window.deployMode || c.deployMode) === 'server';
+  main.innerHTML = `${heading('先准备好，以后就简单了。', isServerSettings ? '服务与数字人只需配置一次，配置保存在团队云端空间。' : '服务与数字人只需配置一次。设置保存在你的本地项目。')}<div class="settings-shell"><aside class="settings-shell-nav" aria-label="设置模块导航"><div class="settings-nav-top"><label class="settings-toc-search">${icon('search')}<input type="search" id="settings-toc-filter" placeholder="搜索设置项…" aria-label="快速筛选设置项" autocomplete="off"></label><div class="settings-toc-legend"><span><i class="toc-dot ok"></i>已配</span><span><i class="toc-dot warn"></i>待配</span></div></div><nav class="settings-toc-list" id="settings-toc-list" aria-label="设置目录"></nav>${c.deployMode === 'local' ? `<div class="settings-nav-foot"><button type="button" class="secondary settings-nav-exit" data-action="exit-workbench">退出工作台</button></div>` : ''}</aside><form class="settings-shell-form" id="settings-form">
     ${brandSettingsPanel(c)}
     ${productionServiceSettings(c)}
     <section class="panel"><div class="settings-section-heading"><span>${icon('folder')}</span><div><h2>工作区</h2><p>新批次的工程和成品都保存在这里。已有任务继续使用自己的目录。</p></div></div>
@@ -1016,7 +1025,7 @@ function renderSettings() {
       <p class="form-help">留空使用启动目录。成品保存在「批次 / 视频 / 交付产物」。</p></div>
     </section>
     ${c.agent.mode === 'desktop' ? `<section class="panel"><div class="settings-section-heading"><span>${icon('clapper')}</span><div><h2>用 Codex 接手制作</h2></div></div><div id="agent-config-status">${agentStatusBlock()}</div></section>` : ''}
-    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader || '养老院探访')}" maxlength="40" placeholder="例如：养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions settings-shell-foot"><div class="settings-foot-status"><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span></div><div class="settings-foot-actions"><button type="button" class="text-button settings-back-top" id="settings-back-top" hidden>${icon('arrow-up')} 回到顶部</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><button class="primary" type="submit">${icon('save')} 保存本地设置</button></div></div></form></div>`;
+    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader || '养老院探访')}" maxlength="40" placeholder="例如：养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions settings-shell-foot"><div class="settings-foot-status"><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span></div><div class="settings-foot-actions"><button type="button" class="text-button settings-back-top" id="settings-back-top" hidden>${icon('arrow-up')} 回到顶部</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><button class="primary" type="submit">${icon('save')} ${isServerSettings ? '保存工作台设置' : '保存本地设置'}</button></div></div></form></div>`;
   bindBrandSettings($('#settings-form'));
   bindServiceSettings($('#settings-form'));
   bindSettingsQuickNav($('#settings-form'));
@@ -1734,8 +1743,16 @@ function personUploadFields() {
   return `<div class="form-row person-upload-fields">
     <div class="form-group">
       <label class="field-label" for="person-photo">人物图片 <span class="optional">必填</span></label>
-      <input class="input" type="file" id="person-photo" name="photo" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" aria-describedby="person-photo-help" required>
-      <p id="person-photo-help" class="form-help">上传一张正面照片，选图后可裁切（默认 9:16，支持 3:4 / 自由比例）。JPG、PNG 或 WebP，最多 20 MB。</p>
+      <input type="file" id="person-photo" name="photo" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" aria-describedby="person-photo-help" hidden>
+      <button type="button" class="source-select file-picker-card" id="person-photo-trigger" data-action="pick-new-person-photo">
+        <span class="source-icon">${icon('image')}</span>
+        <span class="source-content">
+          <strong id="person-photo-trigger-title">选择正面人物照片</strong>
+          <small id="person-photo-trigger-sub">选图后可裁切（默认 9:16），支持 JPG / PNG / WebP</small>
+        </span>
+        <span class="file-picker-indicator" id="person-photo-trigger-icon">${icon('plus')}</span>
+      </button>
+      <p id="person-photo-help" class="form-help">最多 20 MB，支持 9:16 / 3:4 / 自由比例裁切。</p>
       <div class="person-new-photo-preview" id="person-photo-crop-preview" hidden>
         <img id="person-photo-crop-img" src="" alt="已裁切的人物照片预览">
         <div class="person-new-photo-meta">
@@ -1746,8 +1763,16 @@ function personUploadFields() {
     </div>
     <div class="form-group">
       <label class="field-label" for="person-recording">人物音频 <span class="optional">必填</span></label>
-      <input class="input" type="file" id="person-recording" name="recording" accept=".wav,.mp3,.m4a,.aac,.flac,.ogg" aria-describedby="person-recording-help" required>
-      <p id="person-recording-help" class="form-help">上传一段干净的单人录音，最多 10 MB。</p>
+      <input type="file" id="person-recording" name="recording" accept=".wav,.mp3,.m4a,.aac,.flac,.ogg" aria-describedby="person-recording-help" hidden>
+      <button type="button" class="source-select file-picker-card" id="person-recording-trigger" data-action="pick-new-person-recording">
+        <span class="source-icon">${icon('mic')}</span>
+        <span class="source-content">
+          <strong id="person-recording-trigger-title">选择单人声音样本</strong>
+          <small id="person-recording-trigger-sub">支持 WAV / MP3 / M4A / FLAC，最多 10 MB</small>
+        </span>
+        <span class="file-picker-indicator" id="person-recording-trigger-icon">${icon('plus')}</span>
+      </button>
+      <p id="person-recording-help" class="form-help">建议 10–30 秒安静环境的清晰人声录音。</p>
     </div>
   </div>`;
 }
@@ -2140,7 +2165,32 @@ function bindPerson() {
     if(resetNote){resetNote.textContent='';resetNote.hidden=true;}
   });
   form.elements.name.addEventListener('input',()=>paintPersonVoice(form));
-  form.elements.recording?.addEventListener('change',()=>paintPersonVoice(form));
+  const syncFilePickerCard = (kind, file) => {
+    const btn = form.querySelector(`#person-${kind}-trigger`);
+    const titleEl = form.querySelector(`#person-${kind}-trigger-title`);
+    const subEl = form.querySelector(`#person-${kind}-trigger-sub`);
+    const iconEl = form.querySelector(`#person-${kind}-trigger-icon`);
+    if (!btn || !titleEl || !subEl) return;
+    const isPhoto = kind === 'photo';
+    if (file) {
+      btn.classList.add('is-selected');
+      titleEl.textContent = file.name;
+      const sizeText = file.size >= 1024 * 1024 ? (file.size / (1024 * 1024)).toFixed(1) + ' MB' : Math.max(1, Math.round(file.size / 1024)) + ' KB';
+      subEl.textContent = `${isPhoto ? '已裁切就绪' : '已选择音频'}（${sizeText}）· 点击可更换`;
+      if (iconEl) iconEl.innerHTML = icon('check');
+    } else {
+      btn.classList.remove('is-selected');
+      titleEl.textContent = isPhoto ? '选择正面人物照片' : '选择单人声音样本';
+      subEl.textContent = isPhoto ? '选图后可裁切（默认 9:16），支持 JPG / PNG / WebP' : '支持 WAV / MP3 / M4A / FLAC，最多 10 MB';
+      if (iconEl) iconEl.innerHTML = icon('plus');
+    }
+  };
+  form.querySelector('[data-action="pick-new-person-photo"]')?.addEventListener('click', () => form.elements.photo?.click());
+  form.querySelector('[data-action="pick-new-person-recording"]')?.addEventListener('click', () => form.elements.recording?.click());
+  form.elements.recording?.addEventListener('change', () => {
+    syncFilePickerCard('recording', form.elements.recording?.files?.[0] || null);
+    paintPersonVoice(form);
+  });
   let rawNewPhotoFile = null;
   let croppedNewPhotoFile = null;
   let newPhotoPreviewUrl = '';
@@ -2166,12 +2216,14 @@ function bindPerson() {
     }
     if (!wrap || !img || !file) {
       if (wrap) wrap.hidden = true;
+      syncFilePickerCard('photo', null);
       return;
     }
     newPhotoPreviewUrl = URL.createObjectURL(file);
     img.src = newPhotoPreviewUrl;
     if (nameEl) nameEl.textContent = file.name;
     wrap.hidden = false;
+    syncFilePickerCard('photo', file);
   };
   const runNewPhotoCrop = async (sourceFile, isInitialPick) => {
     const errorSlot = form.querySelector('#person-error');

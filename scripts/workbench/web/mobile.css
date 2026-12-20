@@ -544,9 +544,16 @@
     white-space: nowrap !important;
   }
 
-  .content-tabs {
-    gap: 18px !important;
+  .content-tabs,
+  .admin-tabs {
+    gap: 20px !important;
+    padding-bottom: 0 !important;
     margin-bottom: 16px;
+  }
+
+  .admin-tab {
+    padding: 12px 1px 13px !important;
+    font-size: 13px !important;
   }
 
   /* ---- 5. Toolbars, Search, Filters & Pagination ---- */
@@ -735,7 +742,488 @@
     gap: 12px;
   }
 
-  /* ---- 9. Admin Center (#admin) ---- */
+  /* ---- 9. Mobile-First Card Views (Tasks, Works, Publish, Admin) ---- */
+
+  /* 9a. Management Bulk Toolbar (#tasks / #library / #people) */
+  .management-toolbar {
+    display: flex !important;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px !important;
+    padding: 10px 12px;
+    margin: 0 0 12px !important;
+    background: var(--paper, #ffffff);
+    border: 1px solid var(--line, #dce2d8);
+    border-radius: 12px;
+  }
+
+  .management-toolbar .manage-selection {
+    min-height: 36px;
+  }
+
+  .management-toolbar .management-count {
+    font-size: 12px;
+    margin-right: auto;
+  }
+
+  .management-toolbar .danger-button,
+  .management-toolbar .secondary {
+    min-height: 36px !important;
+    padding: 6px 12px !important;
+    font-size: 12px !important;
+  }
+
+  /* 9b. Tasks List -> Dedicated Mobile Cards (replaces cramped table grid) */
+  .task-table {
+    display: flex !important;
+    flex-direction: column;
+    gap: 10px;
+    background: transparent !important;
+    border: 0 !important;
+  }
+
+  .task-table-head {
+    display: none !important;
+  }
+
+  .task-table .task-row {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) auto !important;
+    grid-template-rows: auto auto auto;
+    align-items: start !important;
+    gap: 10px 12px !important;
+    padding: 14px !important;
+    background: var(--paper, #ffffff) !important;
+    border: 1px solid var(--line, #dce2d8) !important;
+    border-radius: 14px !important;
+  }
+
+  .task-table .task-row .task-info {
+    grid-column: 1;
+    grid-row: 1;
+    display: grid !important;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 10px;
+    row-gap: 4px;
+    align-items: start;
+    min-width: 0;
+  }
+
+  .task-table .task-row .task-info > .manage-selection {
+    float: none !important;
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    margin: 1px 0 0 !important;
+    min-height: 24px !important;
+    padding: 0;
+    align-items: center;
+  }
+
+  .task-table .task-row .task-info > .task-title {
+    grid-column: 2;
+    grid-row: 1;
+    font-size: 15px !important;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: normal !important;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .task-table .task-row .task-info > p {
+    grid-column: 2;
+    grid-row: 2;
+    margin: 0 !important;
+    max-width: none !important;
+    font-size: 12px !important;
+    line-height: 1.5 !important;
+    color: var(--muted, #66746b);
+    white-space: normal !important;
+    word-break: break-word;
+  }
+
+  /* When there is no checkbox (e.g. non-deletable permission), let title & meta span from column 1 */
+  .task-table .task-row .task-info:not(:has(> .manage-selection)) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .task-table .task-row .task-info:not(:has(> .manage-selection)) > .task-title,
+  .task-table .task-row .task-info:not(:has(> .manage-selection)) > p {
+    grid-column: 1;
+  }
+
+  .task-table .task-row > .task-status,
+  .task-table .task-row > div:nth-child(2) {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: start;
+    padding-top: 1px;
+  }
+
+  /* Show compact progress bar on mobile cards instead of hiding it */
+  .task-table .task-row > .task-progress {
+    display: flex !important;
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--source-surface, #fbfcf8);
+    border: 1px solid #edf1ea;
+  }
+
+  .task-table .task-row > .task-progress > span {
+    font-size: 12px;
+    color: var(--muted, #66746b);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .task-table .task-row > .task-progress > .progress-track {
+    flex: 1;
+    margin: 0 !important;
+    height: 6px;
+  }
+
+  /* Bottom footer row: timestamp left, horizontal actions right */
+  .task-table .task-row > .task-date {
+    display: block !important;
+    grid-column: 1 !important;
+    grid-row: 3 !important;
+    align-self: center;
+    font-size: 12px !important;
+    color: var(--muted, #66746b);
+    padding-top: 2px;
+    margin: 0;
+  }
+
+  .task-table .task-row > .task-row-actions {
+    grid-column: 2 !important;
+    grid-row: 3 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: flex-end !important;
+    gap: 8px !important;
+    padding-top: 2px;
+    margin: 0;
+  }
+
+  .task-table .task-row > .task-row-actions > .manage-delete {
+    order: 1;
+    min-height: 32px !important;
+    padding: 4px 10px !important;
+    border-radius: 7px;
+    background: #faeae5;
+    color: var(--danger, #ae4137);
+    font-size: 12px !important;
+    font-weight: 500;
+  }
+
+  .task-table .task-row > .task-row-actions > a.text-button {
+    order: 2;
+    min-height: 32px !important;
+    padding: 4px 10px !important;
+    border-radius: 7px;
+    background: var(--soft, #edf1e8);
+    color: var(--pine, #163d37);
+    font-size: 12px !important;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* 9c. Works Library Toolbar -> Clean 3-Row Mobile Layout (no orphan buttons) */
+  .works-publish-bar {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) auto !important;
+    align-items: center !important;
+    gap: 10px 10px !important;
+    padding: 12px !important;
+    border-radius: 14px !important;
+  }
+
+  .works-publish-bar .works-publish-check-all {
+    grid-column: 1;
+    grid-row: 1;
+    white-space: nowrap;
+  }
+
+  .works-publish-bar .works-view-switch {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .works-publish-bar .works-view-switch button {
+    padding: 5px 9px !important;
+    font-size: 12px !important;
+    min-height: 32px !important;
+  }
+
+  .works-bar-subselect {
+    display: flex !important;
+    grid-column: 1;
+    grid-row: 2;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    min-width: 0;
+  }
+
+  .works-bar-subselect .text-button {
+    font-size: 12px;
+    min-height: 26px;
+    padding: 0;
+  }
+
+  .works-bar-subselect .publish-bar-count {
+    margin: 0 !important;
+    font-size: 12px !important;
+    color: var(--muted, #66746b) !important;
+    white-space: nowrap;
+  }
+
+  .works-publish-bar .works-bar-publish-link {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    border: 0 !important;
+    background: transparent !important;
+    padding: 4px 2px !important;
+    min-height: 26px !important;
+    font-size: 12px !important;
+    font-weight: 600;
+    color: var(--accent, #285e4c) !important;
+    white-space: nowrap;
+  }
+
+  .works-bar-actions {
+    display: grid !important;
+    grid-column: 1 / -1;
+    grid-row: 3;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid #edf1ea;
+  }
+
+  .works-bar-actions > button {
+    width: 100%;
+    min-height: 38px !important;
+    padding: 7px 10px !important;
+    font-size: 12px !important;
+    justify-content: center;
+    white-space: nowrap;
+  }
+
+  /* 9d. Works Library List Mode -> Dedicated Mobile Media Cards (zero left gutter & zero dash lines) */
+  .works-list-table {
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
+  }
+
+  .works-list-head {
+    display: none !important;
+  }
+
+  .works-list {
+    gap: 10px !important;
+  }
+
+  .work-list-row {
+    display: grid !important;
+    grid-template-columns: 22px minmax(0, 1fr) !important;
+    align-items: start !important;
+    gap: 10px 10px !important;
+    padding: 13px !important;
+    background: var(--paper, #ffffff) !important;
+    border: 1px solid var(--line, #dce2d8) !important;
+    border-radius: 14px !important;
+  }
+
+  .work-list-row.is-publish-selected {
+    border-color: var(--pine, #163d37) !important;
+    background: #f5faf5 !important;
+  }
+
+  .work-list-select {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 2px;
+    align-items: flex-start !important;
+  }
+
+  .work-list-title-cell {
+    grid-column: 2;
+    grid-row: 1;
+    align-items: flex-start !important;
+    gap: 11px !important;
+  }
+
+  .work-list-row:has(> .work-list-select:empty) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .work-list-row:has(> .work-list-select:empty) > .work-list-select {
+    display: none;
+  }
+
+  .work-list-row:has(> .work-list-select:empty) > .work-list-title-cell {
+    grid-column: 1;
+  }
+
+  .work-list-thumb {
+    width: 50px !important;
+    border-radius: 8px !important;
+  }
+
+  .work-list-play {
+    opacity: 0.85 !important;
+  }
+
+  .work-list-title-text {
+    gap: 5px !important;
+  }
+
+  .work-list-title-text h3 {
+    font-size: 14px !important;
+    line-height: 1.4 !important;
+  }
+
+  .work-list-title-text button.work-title-trigger,
+  .work-list-title-text .work-list-title-plain {
+    white-space: normal !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* Full-width compact single-line metadata strip: duration · size · time (left), status badge (right) */
+  .work-list-meta-strip {
+    display: flex !important;
+    grid-column: 1 / -1 !important;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--source-surface, #fbfcf8);
+    border: 1px solid #edf1ea;
+  }
+
+  .work-list-spec {
+    grid-column: auto !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 6px !important;
+  }
+
+  .work-list-spec-duration {
+    font-size: 12px !important;
+  }
+
+  .work-list-spec-size {
+    font-size: 12px !important;
+  }
+
+  .work-list-spec-duration + .work-list-spec-size::before {
+    content: "·";
+    margin-right: 6px;
+    color: #a1afa9;
+  }
+
+  .work-list-time {
+    grid-column: auto !important;
+    font-size: 12px !important;
+    margin-right: auto;
+  }
+
+  .work-list-time::before {
+    content: "·";
+    margin-right: 6px;
+    color: #a1afa9;
+  }
+
+  .work-list-status {
+    grid-column: auto !important;
+    margin-left: auto;
+  }
+
+  /* Hide empty "—" platform row completely on mobile; show clean chips row when actually published */
+  .work-list-platforms.is-empty {
+    display: none !important;
+  }
+
+  .work-list-platforms:not(.is-empty) {
+    grid-column: 1 / -1 !important;
+    gap: 6px !important;
+  }
+
+  /* Full-width equal-width action buttons row */
+  .work-list-actions {
+    grid-column: 1 / -1 !important;
+    display: grid !important;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+    padding-top: 10px !important;
+    border-top: 1px solid #edf1ea !important;
+  }
+
+  .work-list-actions .work-act-btn {
+    width: 100%;
+    min-height: 36px !important;
+    padding: 6px 8px !important;
+    font-size: 12px !important;
+    justify-content: center;
+  }
+
+  /* 9e. Publish Tasks Page (#publish) Compact Mobile Cards */
+  .publish-batch-card {
+    padding: 14px !important;
+  }
+
+  .publish-item-row {
+    padding: 12px !important;
+    gap: 10px !important;
+  }
+
+  .publish-item-info strong {
+    white-space: normal !important;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .publish-item-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
+    padding-top: 8px;
+    border-top: 1px solid #edf1ea;
+  }
+
+  .publish-item-actions > button {
+    flex: 1 1 auto;
+    min-height: 36px;
+    justify-content: center;
+  }
+
+  .machine-load-metrics {
+    grid-template-columns: 1fr !important;
+    gap: 10px !important;
+  }
+
+  /* 9f. Admin Center (#admin) -> Mobile Cards (no horizontal table scrolling!) */
   .admin-toolbar {
     gap: 8px;
   }
@@ -755,24 +1243,164 @@
     width: 100% !important;
   }
 
+  .admin-toolbar > button.primary,
+  .admin-toolbar > button.secondary {
+    width: 100%;
+    justify-content: center;
+  }
+
   .admin-table-wrap {
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
   }
 
-  .admin-table {
-    min-width: 520px;
+  .admin-table.admin-users-table,
+  .admin-table.admin-audit-table {
+    min-width: 0 !important;
+    display: block;
   }
 
-  .admin-table th,
-  .admin-table td {
-    padding: 10px 12px;
+  .admin-table.admin-users-table thead,
+  .admin-table.admin-audit-table thead {
+    display: none;
+  }
+
+  .admin-table.admin-users-table tbody,
+  .admin-table.admin-audit-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Team user card */
+  .admin-table.admin-users-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 8px 8px;
+    padding: 14px;
+    background: var(--paper, #ffffff);
+    border: 1px solid var(--line, #dce2d8);
+    border-radius: 14px;
+  }
+
+  .admin-table.admin-users-table td {
+    display: block;
+    padding: 0 !important;
+    border: 0 !important;
+  }
+
+  .admin-table.admin-users-table .admin-cell-user {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+
+  .admin-table.admin-users-table .admin-cell-role {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .admin-table.admin-users-table .admin-cell-status {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .admin-table.admin-users-table .admin-cell-login {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
     font-size: 12px;
+    color: var(--muted, #66746b);
+    padding: 6px 10px !important;
+    border-radius: 8px;
+    background: var(--source-surface, #fbfcf8);
   }
 
-  .admin-row-actions {
-    flex-wrap: nowrap;
+  .admin-table.admin-users-table .admin-cell-login::before {
+    content: "最近登录";
+    color: var(--muted, #66746b);
+  }
+
+  .admin-table.admin-users-table .admin-cell-actions {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    padding-top: 10px !important;
+    border-top: 1px solid #edf1ea !important;
+  }
+
+  .admin-table.admin-users-table .admin-row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
     white-space: nowrap;
+  }
+
+  .admin-table.admin-users-table .admin-row-actions .text-button {
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    background: var(--soft, #edf1e8);
+    color: var(--pine, #163d37);
+    font-weight: 500;
+  }
+
+  .admin-table.admin-users-table .admin-row-actions .text-button.danger {
+    background: #faeae5;
+    color: var(--danger, #ae4137);
+  }
+
+  /* Audit log card */
+  .admin-table.admin-audit-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 13px 14px;
+    background: var(--paper, #ffffff);
+    border: 1px solid var(--line, #dce2d8);
+    border-radius: 14px;
+  }
+
+  .admin-table.admin-audit-table td {
+    display: block;
+    padding: 0 !important;
+    border: 0 !important;
+  }
+
+  .admin-table.admin-audit-table .admin-cell-actor {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .admin-table.admin-audit-table .admin-cell-time {
+    grid-column: 2;
+    grid-row: 1;
+    font-size: 11px;
+    color: var(--muted, #66746b);
+  }
+
+  .admin-table.admin-audit-table .admin-cell-summary {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    font-size: 13px;
+    line-height: 1.55;
+    word-break: break-word;
+  }
+
+  .admin-table.admin-audit-table .admin-cell-action {
+    grid-column: 1;
+    grid-row: 3;
+  }
+
+  .admin-table.admin-audit-table .admin-cell-ip {
+    grid-column: 2;
+    grid-row: 3;
+    font-size: 11px;
   }
 
   .perm-sticky-bar {

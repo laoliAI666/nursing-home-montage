@@ -124,7 +124,7 @@ function paintAdminUsers() {
     </div>
     <div class="admin-table-wrap">
       ${st.loading && !st.items.length ? '<p class="subtle" style="padding:22px">正在读取账号列表…</p>' : !st.items.length ? '<p class="subtle" style="padding:22px">没有匹配的团队账号。</p>' : `
-        <table class="admin-table">
+        <table class="admin-table admin-users-table">
           <thead>
             <tr>
               <th>账号 / 姓名</th>
@@ -137,17 +137,17 @@ function paintAdminUsers() {
           <tbody>
             ${st.items.map(u => `
               <tr>
-                <td class="admin-user-cell">
+                <td class="admin-user-cell admin-cell-user">
                   <strong>${E(u.displayName)}${u.isSelf ? ' <span class="badge neutral">当前登录</span>' : ''}</strong>
                   <small>@${E(u.username)}${u.mustChangePassword ? ' · 待首次改密' : ''}</small>
                 </td>
-                <td>${badge(u.roleName, u.role === 'super_admin' ? '' : u.role === 'admin' ? 'warn' : 'neutral')}</td>
-                <td>${u.status === 'active' ? badge('启用') : badge('已停用', 'error')}</td>
-                <td>
+                <td class="admin-cell-role">${badge(u.roleName, u.role === 'super_admin' ? '' : u.role === 'admin' ? 'warn' : 'neutral')}</td>
+                <td class="admin-cell-status">${u.status === 'active' ? badge('启用') : badge('已停用', 'error')}</td>
+                <td class="admin-cell-login">
                   <div>${fmtDateTime(u.lastLoginAt)}</div>
                   ${u.lastLoginIp ? `<small class="subtle">${E(u.lastLoginIp)}</small>` : ''}
                 </td>
-                <td>
+                <td class="admin-cell-actions">
                   <div class="admin-row-actions">
                     ${u.canManage ? `
                       <button type="button" class="text-button" data-admin-action="edit-user" data-id="${E(u.id)}">编辑</button>
@@ -537,7 +537,7 @@ function paintAdminAudit() {
     </div>
     <div class="admin-table-wrap">
       ${!st.items.length ? '<p class="subtle" style="padding:22px">暂无匹配的操作记录。</p>' : `
-        <table class="admin-table">
+        <table class="admin-table admin-audit-table">
           <thead>
             <tr>
               <th>时间</th>
@@ -550,11 +550,11 @@ function paintAdminAudit() {
           <tbody>
             ${st.items.map(row => `
               <tr>
-                <td style="white-space:nowrap;font-variant-numeric:tabular-nums">${fmtDateTime(row.createdAt)}</td>
-                <td style="white-space:nowrap"><strong>${E(row.displayName || row.username || '系统')}</strong></td>
-                <td><code style="font-size:11px">${E(row.action)}</code></td>
-                <td>${E(row.summary)}</td>
-                <td style="white-space:nowrap;color:var(--muted)">${E(row.ip || '—')}</td>
+                <td class="admin-cell-time" style="white-space:nowrap;font-variant-numeric:tabular-nums">${fmtDateTime(row.createdAt)}</td>
+                <td class="admin-cell-actor" style="white-space:nowrap"><strong>${E(row.displayName || row.username || '系统')}</strong></td>
+                <td class="admin-cell-action"><code style="font-size:11px">${E(row.action)}</code></td>
+                <td class="admin-cell-summary">${E(row.summary)}</td>
+                <td class="admin-cell-ip" style="white-space:nowrap;color:var(--muted)">${E(row.ip || '—')}</td>
               </tr>
             `).join('')}
           </tbody>

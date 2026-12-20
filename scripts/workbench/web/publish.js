@@ -1021,7 +1021,13 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'publish-confirm-submitted') {
-    const taskSetId = window.prompt('若蚁小二后台已生成任务单号，请输入 taskSetId（留空则直接标记为已核实发出）：', '');
+    const taskSetId = await window.uiPrompt({
+      title: '核实已提交至蚁小二',
+      message: '若蚁小二后台已生成任务单号，可填入下方以便追踪平台发布状态；留空则直接标记为人工核实已提交。',
+      label: '任务单号（taskSetId，可选）',
+      placeholder: '例如：ts_20261220...',
+      confirmLabel: '确认提交',
+    });
     if (taskSetId === null) return;
     await busy(btn, async () => {
       try {
@@ -1036,7 +1042,13 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'publish-force-retry') {
-    if (!window.confirm('请先确认已在蚁小二后台核实该视频并未发出，否则强制重发可能导致同一平台重复发帖。确认继续重发？')) return;
+    const ok = await window.uiConfirm({
+      title: '确认强制重新发布',
+      message: '请先确认已在蚁小二后台核实该视频并未发出，否则强制重发可能导致同一平台重复发帖。确认继续重发？',
+      confirmLabel: '确认重发',
+      danger: true,
+    });
+    if (!ok) return;
     await busy(btn, async () => {
       try {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/force-retry`, { confirmed: true });

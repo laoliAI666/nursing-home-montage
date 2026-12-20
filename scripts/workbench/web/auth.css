@@ -347,32 +347,45 @@
   .topbar-user-name { display: none; }
 }
 
-/* Admin center (#admin) */
+/* Admin center (#admin) — unified underline tabs matching .content-tabs */
 .admin-tabs {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 22px;
+  flex-wrap: nowrap;
+  gap: 28px;
+  margin-bottom: 24px;
   border-bottom: 1px solid var(--line, #dce2d8);
-  padding-bottom: 12px;
+  padding-bottom: 0;
+  overflow-x: auto;
 }
 .admin-tab {
-  border: 1px solid var(--line, #dce2d8);
-  background: var(--paper, #fff);
-  color: var(--ink, #253d35);
+  border: 0;
+  background: transparent;
+  color: var(--muted, #66746b);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
-  padding: 8px 15px;
-  border-radius: 8px;
+  padding: 13px 1px 14px;
+  border-radius: 0;
+  position: relative;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background .15s, border-color .15s;
+  transition: color .15s;
 }
-.admin-tab:hover { background: var(--soft, #edf1e8); }
+.admin-tab:hover { color: var(--ink, #253d35); }
 .admin-tab.is-active {
+  background: transparent;
+  color: var(--pine, #163d37);
+  font-weight: 600;
+}
+.admin-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 1px;
   background: var(--pine, #163d37);
-  border-color: var(--pine, #163d37);
-  color: var(--primary-label, #f6faef);
 }
 
 .admin-toolbar {

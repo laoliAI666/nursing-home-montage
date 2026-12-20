@@ -372,9 +372,14 @@ function renderSidebarUser() {
     </div>
   `;
 
-  // Update sidebar footer note for server mode
+  // Update sidebar & footer copy for server vs local deploy mode
+  const isServer = window.deployMode === 'server';
   const note = $('.local-note span:last-child');
-  if (note) note.textContent = window.deployMode === 'server' ? '云端团队协作模式' : '在你的电脑上运行';
+  if (note) note.textContent = isServer ? '云端团队协作模式' : '在你的电脑上运行';
+  const sideDesc = $('#sidebar-mode-desc');
+  if (sideDesc) sideDesc.innerHTML = isServer ? '资料、任务与成品<br>在团队空间统一管理。' : '素材、配置与作品<br>都留在本地项目中。';
+  const footerMode = $('#footer-mode-label');
+  if (footerMode) footerMode.textContent = isServer ? '云端团队工作台' : '本地工作台';
 }
 
 function openOwnPasswordDialog(opener) {

@@ -838,7 +838,13 @@
       const id = delBtn.dataset.tsDelete;
       const entry = findTextStyle(id);
       if (!entry || entry.builtin) return;
-      if (!window.confirm(`确定删除自建模板「${entry.name}」吗？以前做过的视频不受影响。`)) return;
+      const ok = await window.uiConfirm({
+        title: '删除自建口播模板',
+        message: `确定删除自建模板「${entry.name}」吗？以前做过的视频不受影响。`,
+        confirmLabel: '确认删除',
+        danger: true,
+      });
+      if (!ok) return;
       await busy(delBtn, async () => {
         try {
           const res = await api('/api/styles/text/delete', { id });

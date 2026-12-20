@@ -210,6 +210,11 @@
 }
 
 /* Works library selection & publish status */
+.works-bar-subselect,
+.works-bar-actions {
+  display: contents;
+}
+
 .works-publish-bar {
   display: flex;
   flex-wrap: wrap;

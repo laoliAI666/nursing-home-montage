@@ -234,18 +234,26 @@
 
     const discBtn = $('#bp-disconnect-btn');
     if (discBtn) {
-      discBtn.onclick = () => busy(discBtn, async () => {
-        if (!window.confirm('确定解除当前百度网盘账号绑定吗？已有机构素材不受影响。')) return;
-        try {
-          await api('/api/settings/baidu-pan/disconnect', {});
-          await refresh(false);
-          if (route === 'settings') renderSettings();
-          notify('已解除百度网盘绑定');
-        } catch (err) {
-          feedback.innerHTML = `<p class="inline-error">${E(err.message)}</p>`;
-          notify(err.message, true);
-        }
-      });
+      discBtn.onclick = async () => {
+        const ok = await window.uiConfirm({
+          title: '解除百度网盘绑定',
+          message: '确定解除当前百度网盘账号绑定吗？已导入到机构资料库的素材不受影响。',
+          confirmLabel: '确认解除',
+          danger: true,
+        });
+        if (!ok) return;
+        await busy(discBtn, async () => {
+          try {
+            await api('/api/settings/baidu-pan/disconnect', {});
+            await refresh(false);
+            if (route === 'settings') renderSettings();
+            notify('已解除百度网盘绑定');
+          } catch (err) {
+            feedback.innerHTML = `<p class="inline-error">${E(err.message)}</p>`;
+            notify(err.message, true);
+          }
+        });
+      };
     }
   }
 
@@ -681,11 +689,19 @@
     const btnTitle = bp.authorized
       ? `从「${bp.displayPath}」后台拉取素材`
       : '请先在设置页绑定百度网盘账号';
-    const bpBtn = `<button class="secondary" data-action="add-baidu-pan" data-id="${E(x.id)}" title="${E(btnTitle)}" ${bp.authorized ? '' : 'disabled'}>${icon('folder')} 百度网盘导入</button>`;
-    html = html.replace(
-      '<button class="primary" data-action="add-files"',
-      bpBtn + '<button class="primary" data-action="add-files"'
-    );
+    const bpCls = bp.authorized ? 'primary' : 'secondary';
+    const bpBtn = `<button class="${bpCls}" data-action="add-baidu-pan" data-id="${E(x.id)}" title="${E(btnTitle)}" ${bp.authorized ? '' : 'disabled'}>${icon('cloud')} 百度网盘导入</button>`;
+    if (bp.authorized) {
+      html = html.replace(
+        `<button class="primary" data-action="add-files" data-id="${x.id}">${icon('plus')} 添加素材</button>`,
+        bpBtn + `<button class="secondary" data-action="add-files" data-id="${x.id}">${icon('upload')} 本地添加素材</button>`
+      );
+    } else {
+      html = html.replace(
+        '<button class="primary" data-action="add-files"',
+        bpBtn + '<button class="primary" data-action="add-files"'
+      );
+    }
     const banner = baiduPanBannerHtml(x.id);
     if (banner) {
       if (html.includes('<section class="prep-banner')) {

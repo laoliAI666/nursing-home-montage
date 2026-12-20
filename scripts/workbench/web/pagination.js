@@ -485,6 +485,7 @@ function renderPagedWorkRow(item) {
     : renderProductPublishPlatformChips(item.pubInfo);
   const metaText = `${item.institutionName || ''} · ${item.personName || ''}`.replace(/^\s*·\s*|\s*·\s*$/g, '');
 
+  const platformsEmpty = platformsHtml.includes('work-list-empty');
   return `<div class="work-list-row ${selected ? 'is-publish-selected' : ''}" role="row" data-work-key="${E(item.key)}">
     <div class="work-list-select">
       ${!item.deletionPending ? `<input type="checkbox" data-publish-select-paged="${E(item.key)}" aria-label="勾选 ${E(item.title)}" ${selected ? 'checked' : ''}>` : ''}
@@ -498,10 +499,12 @@ function renderPagedWorkRow(item) {
         <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
       </div>
     </div>
-    <div class="work-list-spec" data-label="时长 / 大小">${renderWorkSpecCell(item.duration, item.videoSizeBytes, item.deletionPending)}</div>
-    <div class="work-list-time" data-label="时间">${item.deletionPending ? '删除中' : dateText(item.updated)}</div>
-    <div class="work-list-status" data-label="发布状态">${statusHtml}</div>
-    <div class="work-list-platforms" data-label="发布平台">${platformsHtml}</div>
+    <div class="work-list-meta-strip">
+      <div class="work-list-spec" data-label="时长 / 大小">${renderWorkSpecCell(item.duration, item.videoSizeBytes, item.deletionPending)}</div>
+      <div class="work-list-time" data-label="时间">${item.deletionPending ? '删除中' : dateText(item.updated)}</div>
+      <div class="work-list-status" data-label="发布状态">${statusHtml}</div>
+    </div>
+    <div class="work-list-platforms ${platformsEmpty ? 'is-empty' : ''}" data-label="发布平台">${platformsHtml}</div>
     <div class="work-list-actions" data-label="操作">
       ${canPublish ? `<button type="button" class="secondary work-act-btn" data-action="quick-publish-paged" data-publish-key="${E(item.key)}" title="发布这条成品">发布</button>` : ''}
       ${canUpdate ? `<a class="secondary work-act-btn" data-action="edit-cover" href="#video/${E(item.taskId)}/${Number(item.index)}/cover" title="修改封面">修改</a>` : ''}
@@ -536,10 +539,12 @@ function renderReferenceRow(x) {
         <p class="work-list-meta" title="${E(metaText)}">${E(metaText)}</p>
       </div>
     </div>
-    <div class="work-list-spec" data-label="时长 / 大小">${renderWorkSpecCell(state.reference?.duration, state.reference?.videoSizeBytes, false)}</div>
-    <div class="work-list-time" data-label="时间">—</div>
-    <div class="work-list-status" data-label="发布状态">${badge('历史交付', 'neutral')}</div>
-    <div class="work-list-platforms" data-label="发布平台"><span class="work-list-empty">—</span></div>
+    <div class="work-list-meta-strip">
+      <div class="work-list-spec" data-label="时长 / 大小">${renderWorkSpecCell(state.reference?.duration, state.reference?.videoSizeBytes, false)}</div>
+      <div class="work-list-time" data-label="时间">—</div>
+      <div class="work-list-status" data-label="发布状态">${badge('历史交付', 'neutral')}</div>
+    </div>
+    <div class="work-list-platforms is-empty" data-label="发布平台"><span class="work-list-empty">—</span></div>
     <div class="work-list-actions" data-label="操作">
       ${canUpdate ? `<a class="secondary work-act-btn" data-action="edit-cover" href="#video/reference/0/cover" title="修改封面">修改</a>` : ''}
       <a href="/media/reference/video?download=1" class="primary work-act-btn" download title="下载视频">下载</a>
@@ -555,17 +560,21 @@ function worksPagedToolbarHtml(pageItems) {
   const canDelete = !window.hasPerm || window.hasPerm('works.delete');
   return `<div class="works-publish-bar">
     <label class="works-publish-check-all"><input type="checkbox" id="works-select-page-publish" ${allChecked ? 'checked' : ''} ${publishable.length ? '' : 'disabled'}><span>全选本页（${publishable.length}）</span></label>
-    <button type="button" class="text-button" data-action="select-unpublished-page-works" ${publishable.length ? '' : 'disabled'}>只选本页未发布</button>
-    ${selectedCount ? '<button type="button" class="text-button" data-action="clear-publish-selection">清空已选</button>' : ''}
-    <span class="publish-bar-count">已跨页勾选 <strong>${selectedCount}</strong> 条成品</span>
+    <div class="works-bar-subselect">
+      <button type="button" class="text-button" data-action="select-unpublished-page-works" ${publishable.length ? '' : 'disabled'}>只选未发布</button>
+      ${selectedCount ? '<button type="button" class="text-button" data-action="clear-publish-selection">清空已选</button>' : ''}
+      <span class="publish-bar-count">已选 <strong>${selectedCount}</strong> 条</span>
+    </div>
     <div class="works-view-switch" role="group" aria-label="切换成品库展示方式">
       <button type="button" data-action="works-view-mode" data-view="grid" class="${viewMode === 'grid' ? 'active' : ''}" aria-pressed="${viewMode === 'grid'}">${icon('grid')} 平铺</button>
       <button type="button" data-action="works-view-mode" data-view="list" class="${viewMode === 'list' ? 'active' : ''}" aria-pressed="${viewMode === 'list'}">${icon('text')} 列表</button>
     </div>
-    ${canDelete ? `<button type="button" class="danger-button" data-action="delete-selected-works" ${selectedCount ? '' : 'disabled'}>删除</button>` : ''}
-    <button type="button" class="secondary" data-action="download-selected-works" ${selectedCount ? '' : 'disabled'}>${icon('download')} 下载</button>
-    <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布</button>
-    <a class="secondary" href="#publish">查看发布任务</a>
+    <div class="works-bar-actions">
+      ${canDelete ? `<button type="button" class="danger-button" data-action="delete-selected-works" ${selectedCount ? '' : 'disabled'}>删除</button>` : ''}
+      <button type="button" class="secondary" data-action="download-selected-works" ${selectedCount ? '' : 'disabled'}>${icon('download')} 下载</button>
+      <button type="button" class="primary" data-action="open-publish-selected" ${selectedCount ? '' : 'disabled'}>${icon('send')} 一键发布</button>
+    </div>
+    <a class="secondary works-bar-publish-link" href="#publish">查看发布任务</a>
   </div>`;
 }
 
