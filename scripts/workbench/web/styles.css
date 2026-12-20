@@ -679,19 +679,19 @@ dialog.style-suite-picker-dialog {
     flex-direction: column;
   }
   .style-detail-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .style-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
   .style-picker-grid.style-picker-suite-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 760px) {
   .style-detail-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .person-style-suite {
     flex-direction: column;
@@ -1191,7 +1191,7 @@ dialog.ts-modal-dialog:not([open]) {
 
 @media (max-width: 760px) {
   .ts-modal-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .ts-modal-nav {
     flex-direction: row;
@@ -1203,7 +1203,7 @@ dialog.ts-modal-dialog:not([open]) {
     white-space: nowrap;
   }
   .ts-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1412,10 +1412,10 @@ dialog.ts-modal-dialog:not([open]) {
 @media (max-width: 760px) {
   .ts-choice-cards,
   .ts-choice-cards.ts-choice-2 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .ts-story-step {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .ts-help-popover {
     width: 248px;
@@ -1480,6 +1480,7 @@ dialog.person-editor-dialog:not([open]) {
   position: relative;
   padding: 20px 24px;
   overflow-y: auto;
+  min-width: 0;
   min-height: 0;
   overscroll-behavior: contain;
 }
@@ -1711,7 +1712,7 @@ dialog.portrait-crop-dialog:not([open]) {
     max-height: calc(100vh - 20px);
   }
   .person-modal-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
   .person-modal-nav {

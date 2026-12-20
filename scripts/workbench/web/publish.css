@@ -454,6 +454,7 @@ dialog.publish-dialog::backdrop {
 .publish-dialog-body {
   padding: 18px 24px;
   overflow-y: auto;
+  min-height: 0;
   display: grid;
   gap: 16px;
 }
@@ -573,12 +574,12 @@ dialog.publish-dialog::backdrop {
   .publish-item-row { grid-template-columns: 48px minmax(0, 1fr); }
   .publish-item-progress, .publish-item-actions { grid-column: 1 / -1; }
   .publish-item-actions { justify-content: flex-start; }
-  .publish-dialog-platforms { grid-template-columns: 1fr; }
+  .publish-dialog-platforms { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 640px) {
-  .publish-dialog-options { grid-template-columns: 1fr; }
-  .publish-summary-grid { grid-template-columns: 1fr 1fr; }
+  .publish-dialog-options { grid-template-columns: minmax(0, 1fr); }
+  .publish-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* Unified SQLite backend pagination bar & multi-filter toolbar */

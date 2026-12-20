@@ -623,7 +623,7 @@
   }
 
   .style-grid.style-suite-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 16px !important;
   }
 
@@ -646,12 +646,12 @@
 
   /* ---- 7. Library, New Institution & Institution Detail ---- */
   .library-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 14px !important;
   }
 
   .profile-layout {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 16px !important;
   }
 
@@ -716,15 +716,40 @@
     gap: 10px !important;
   }
 
-  /* ---- 8. Create Page & People Grid ---- */
+  /* ---- 8. Create Page, Settings & People Modal Adaptation ---- */
+  .create-grid,
+  .detail-layout,
+  .settings-layout,
+  .platform-accounts-grid,
+  .acceptance-columns,
+  .role-cards,
+  .perm-modules {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .panel,
+  .create-panel,
+  .form-group,
+  .batch-music,
+  .person-module,
+  .settings-shell-form > .panel {
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .create-panel {
     padding: 18px 15px !important;
   }
 
   .create-panel .form-row,
   .form-row {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 0 !important;
+  }
+
+  .batch-music .label-row {
+    flex-wrap: wrap;
+    gap: 6px 12px;
   }
 
   .batch-person {
@@ -740,6 +765,67 @@
   .people-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
+  }
+
+  /* Digital Human Modal: clean header stacking on mobile so action links never squeeze vertically */
+  .person-module .label-row:not(:has(.person-hook-count)),
+  .person-hook-card .label-row:not(:has(.person-hook-count)) {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .person-hook-actions,
+  .person-music-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    width: 100%;
+  }
+
+  .person-hook-actions .text-button,
+  .person-music-actions .text-button {
+    white-space: nowrap;
+    min-height: 30px;
+  }
+
+  .person-hook-add-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .person-hook-count {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* Settings Page: 2-row music entry card so text never squeezes into a narrow strip */
+  .music-settings-entry {
+    display: grid !important;
+    grid-template-columns: 40px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px !important;
+    padding: 14px !important;
+  }
+
+  .music-settings-entry > div {
+    min-width: 0;
+  }
+
+  .music-settings-entry > div p {
+    margin-bottom: 0;
+  }
+
+  .music-settings-entry .secondary {
+    grid-column: 1 / -1;
+    margin-left: 0 !important;
+    width: 100%;
+    justify-content: center;
+    min-height: 40px;
+  }
+
+  .settings-anchor-target {
+    scroll-margin-top: 70px;
   }
 
   /* ---- 9. Mobile-First Card Views (Tasks, Works, Publish, Admin) ---- */
@@ -1219,7 +1305,7 @@
   }
 
   .machine-load-metrics {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 10px !important;
   }
 
@@ -1422,8 +1508,22 @@
     margin: auto !important;
   }
 
-  .baidu-pan-dialog-inner {
+  .baidu-pan-dialog-inner,
+  .publish-dialog-inner {
     max-height: 90dvh;
+  }
+
+  .publish-dialog-head {
+    padding: 14px 16px 12px;
+  }
+
+  .publish-dialog-body {
+    padding: 14px 16px;
+  }
+
+  .publish-dialog-foot {
+    padding: 12px 16px;
+    gap: 8px;
   }
 
   .baidu-pan-dialog-head {
@@ -1503,13 +1603,67 @@
   }
 
   .settings-shell-foot.sticky-actions {
-    bottom: calc(62px + env(safe-area-inset-bottom, 0px)) !important;
+    bottom: calc(60px + env(safe-area-inset-bottom, 0px)) !important;
+    padding: 8px 12px !important;
+    gap: 6px !important;
+  }
+
+  .settings-foot-status:not(:has(.settings-dirty-badge:not([hidden]))):not(:has(.inline-error:not(:empty))) {
+    display: none;
+  }
+
+  .settings-foot-status {
+    flex: 1 0 100%;
+    min-width: 0;
+    font-size: 12px;
+  }
+
+  .settings-foot-actions {
+    display: flex;
+    flex-wrap: nowrap !important;
+    align-items: center;
+    gap: 8px !important;
+    width: 100%;
+    margin-left: 0 !important;
+  }
+
+  .settings-back-top {
+    flex: 0 0 38px;
+    width: 38px;
+    height: 38px;
+    min-height: 38px !important;
+    padding: 0 !important;
+    justify-content: center;
+    border: 1px solid var(--line, #dce2d8);
+    border-radius: 8px;
+    background: var(--paper, #ffffff);
+  }
+
+  .settings-back-top-label,
+  .settings-next-prefix {
+    display: none;
+  }
+
+  .settings-foot-actions > .secondary,
+  .settings-foot-actions > .primary {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 38px !important;
+    padding: 6px 10px !important;
+    gap: 5px;
+    font-size: 12px !important;
+    white-space: nowrap;
+  }
+
+  .settings-foot-actions svg {
+    width: 14px;
+    height: 14px;
   }
 }
 
 @media (max-width: 440px) {
   .people-grid {
-    grid-template-columns: 1fr !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 
   .style-detail-pair {

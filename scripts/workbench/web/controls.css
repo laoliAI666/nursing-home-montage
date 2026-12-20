@@ -10,14 +10,14 @@ input[type=checkbox]:not(.switch):checked{border-color:var(--pine);background:va
 input[type=checkbox]:not(.switch):checked:after{content:'';width:8px;height:4px;border-bottom:2px solid var(--paper);border-left:2px solid var(--paper);transform:translateY(-1px) rotate(-45deg)} /* impeccable-disable-line side-tab -- Two short strokes draw the checkbox tick, not a card accent. */
 input[type=checkbox]:disabled{opacity:.5;cursor:default}
 input[type=range]{accent-color:var(--pine)}
-.field-select{position:relative;min-width:0;width:100%;font-size:var(--control-label)}
+.field-select{position:relative;min-width:0;width:100%;max-width:100%;font-size:var(--control-label)}
 select.field-select-source{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;border:0!important;opacity:0;clip-path:inset(50%);pointer-events:none;overflow:hidden}
-.select-trigger{display:flex;gap:18px;align-items:center;justify-content:space-between;width:100%;min-width:0;min-height:var(--control-height);padding:11px 13px;border:1px solid var(--secondary-line);border-radius:var(--control-radius);background:var(--paper);color:var(--ink);font:inherit;text-align:left;cursor:pointer;transition:background .15s,border-color .15s}
+.select-trigger{display:flex;gap:18px;align-items:center;justify-content:space-between;width:100%;max-width:100%;min-width:0;min-height:var(--control-height);padding:11px 13px;border:1px solid var(--secondary-line);border-radius:var(--control-radius);background:var(--paper);color:var(--ink);font:inherit;text-align:left;cursor:pointer;overflow:hidden;transition:background .15s,border-color .15s}
 .select-trigger:hover{border-color:var(--focus);background:var(--source-surface)}
 .select-trigger[aria-expanded=true]{border-color:var(--accent)}
 .select-trigger[aria-invalid=true]{border-color:var(--danger)}
 .select-trigger:disabled{opacity:.55;cursor:not-allowed;background:var(--soft)}
-.select-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.8}
+.select-value{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.8}
 .select-trigger>svg{width:17px;height:17px;flex-shrink:0;color:var(--accent);transition:transform .15s}
 .select-trigger[aria-expanded=true]>svg{transform:rotate(180deg)}
 .field-select.is-compact{font-size:13px}

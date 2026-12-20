@@ -891,7 +891,14 @@ function bindSettingsQuickNav(form) {
       if (isAct) {
         btn.setAttribute('aria-current', 'location');
         if (tocList.scrollWidth > tocList.clientWidth + 4) {
-          btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          const listRect = tocList.getBoundingClientRect();
+          const btnRect = btn.getBoundingClientRect();
+          const pad = 12;
+          if (btnRect.left < listRect.left + pad) {
+            tocList.scrollLeft += btnRect.left - listRect.left - pad;
+          } else if (btnRect.right > listRect.right - pad) {
+            tocList.scrollLeft += btnRect.right - listRect.right + pad;
+          }
         }
       } else {
         btn.removeAttribute('aria-current');
@@ -1025,7 +1032,7 @@ function renderSettings() {
       <p class="form-help">留空使用启动目录。成品保存在「批次 / 视频 / 交付产物」。</p></div>
     </section>
     ${c.agent.mode === 'desktop' ? `<section class="panel"><div class="settings-section-heading"><span>${icon('clapper')}</span><div><h2>用 Codex 接手制作</h2></div></div><div id="agent-config-status">${agentStatusBlock()}</div></section>` : ''}
-    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader || '养老院探访')}" maxlength="40" placeholder="例如：养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions settings-shell-foot"><div class="settings-foot-status"><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span></div><div class="settings-foot-actions"><button type="button" class="text-button settings-back-top" id="settings-back-top" hidden>${icon('arrow-up')} 回到顶部</button><button class="secondary" type="submit" data-next="people">下一步：配置数字人 ${icon('arrow-right')}</button><button class="primary" type="submit">${icon('save')} ${isServerSettings ? '保存工作台设置' : '保存本地设置'}</button></div></div></form></div>`;
+    <section class="panel"><div class="settings-section-heading"><span>${icon('settings')}</span><div><h2>你的制作偏好</h2><p>这些设置将用于之后创建的新任务。</p></div></div><div class="form-group"><label class="field-label" for="cover-header" style="margin-bottom:10px">封面固定头标</label><input class="input" name="coverHeader" id="cover-header" value="${E(c.preferences.coverHeader || '养老院探访')}" maxlength="40" placeholder="例如：养老院探访"></div><div class="switch-row"><label for="default-music">${icon('music')} 默认添加背景音乐</label><input type="checkbox" class="switch" id="default-music" name="music" ${c.preferences.music ? 'checked' : ''}></div></section><div class="sticky-actions settings-shell-foot"><div class="settings-foot-status"><span class="badge warn settings-dirty-badge" id="settings-dirty-hint" hidden>有未保存的修改</span><span id="settings-error" class="inline-error error-slot" role="alert"></span></div><div class="settings-foot-actions"><button type="button" class="text-button settings-back-top" id="settings-back-top" aria-label="回到顶部" hidden>${icon('arrow-up')} <span class="settings-back-top-label">回到顶部</span></button><button class="secondary" type="submit" data-next="people"><span><span class="settings-next-prefix">下一步：</span>配置数字人</span> ${icon('arrow-right')}</button><button class="primary" type="submit">${icon('save')} ${isServerSettings ? '保存工作台设置' : '保存本地设置'}</button></div></div></form></div>`;
   bindBrandSettings($('#settings-form'));
   bindServiceSettings($('#settings-form'));
   bindSettingsQuickNav($('#settings-form'));
@@ -1042,7 +1049,7 @@ function renderSettings() {
     if (form.elements.tmpfile_risk_confirmed) data.tmpfile_risk_confirmed = form.elements.tmpfile_risk_confirmed.checked;
     if (form.querySelector('#avatar-accounts-list')) data.avatar_accounts = collectAvatarAccounts(form);
     await busy(e.submitter || form.querySelector('.sticky-actions .primary[type=submit]'), async () => {
-      try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, brand:{name:data.workbenchName, description:data.workbenchDescription}, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify('设置已保存到本地项目'); }
+      try { await api('/api/config', {workspace:data.workspace, connection:data, model:state.config.model?modelFields(form):undefined, publish:window.publishSettingsFields?window.publishSettingsFields(form):undefined, brand:{name:data.workbenchName, description:data.workbenchDescription}, preferences:{coverHeader:data.coverHeader, music:form.elements.music.checked}}); await refresh(false); if(next)setRoute(next); else renderSettings(); notify(isServerSettings ? '工作台设置已保存' : '设置已保存到本地项目'); }
       catch (err) { $('#settings-error').textContent = err.message; }
     });
   });
