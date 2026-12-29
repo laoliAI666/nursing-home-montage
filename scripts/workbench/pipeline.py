@@ -70,11 +70,15 @@ STEP_STALL_TIMEOUTS = {
 }
 
 # Local CPU/memory-heavy steps share controlled slots to prevent OOM when videos run in parallel.
-# Note: 'voice-tts' is pure network I/O and intentionally excluded so cloud TTS never blocks local rendering.
+# Note: 'voice-tts' and 'avatars' are cloud I/O and intentionally excluded so cloud waits overlap with local rendering.
+# 'cover', 'cover-generate' (second Chromium browser) and 'carve' (Node/FFmpeg audio mix) are included so they never
+# stack ~1GB+ on top of an active FFmpeg render on memory-constrained servers.
 HEAVY_LOCAL_STEPS = frozenset({
-    'voice', 'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
+    'voice', 'voice-align', 'cutouts', 'cover', 'cover-generate', 'carve',
+    'check', 'snapshot', 'render', 'verify', 'repair-audio-peak',
 })
 WORKER_HEAVY_ACTIONS = frozenset({'voice-align', 'cutouts', 'check', 'snapshot', 'render', 'verify'})
+WORKER_MODEL_ACTIONS = frozenset({'voice-align', 'cutouts'})
 WORKER_BROWSER_ACTIONS = frozenset({'cover', 'cover-generate'})
 WORKER_LIGHT_ACTIONS = frozenset({
     'validate-plan', 'setup', 'preflight', 'build',
@@ -85,6 +89,13 @@ DEFAULT_HEAVY_IDLE_TTL_SECONDS = 180.0
 DEFAULT_LIGHT_IDLE_TTL_SECONDS = 120.0
 DEFAULT_HEAVY_MAX_JOBS = 12
 DEFAULT_HEAVY_MAX_RSS_MB = 6144
+CONSTRAINED_MEMORY_BUDGET_MB = 10240
+RENDER_EVICT_MEMORY_BUDGET_MB = 12288
+
+
+class _SlotWaitAborted(Exception):
+    """Internal signal used to stop background prep threads cleanly if the main step finishes first."""
+    pass
 _POOL_ATTACH_LOCK = threading.RLock()
 _ATEXIT_LOCK = threading.Lock()
 _LIVE_POOLS = weakref.WeakSet()
@@ -136,6 +147,129 @@ def _role_for_action(action):
     return 'light'
 
 
+def _parse_cgroup_bytes(path):
+    try:
+        raw = Path(path).read_text(encoding='utf-8', errors='ignore').strip()
+        if not raw or raw == 'max':
+            return None
+        val = int(raw)
+        if val <= 0 or val >= (1 << 50):
+            return None
+        return val
+    except (OSError, ValueError):
+        return None
+
+
+def _cgroup_memory_limit_mb():
+    """Return the lowest Linux cgroup memory.high/memory.max limit in MB, or None if unbounded/non-Linux."""
+    if not sys.platform.startswith('linux'):
+        return None
+    limits = []
+    cg_root = Path('/sys/fs/cgroup')
+    # Inspect current process cgroup v2 hierarchy (and root fallback) for memory.high / memory.max
+    v2_dirs = []
+    try:
+        for line in Path('/proc/self/cgroup').read_text(encoding='utf-8', errors='ignore').splitlines():
+            parts = line.split(':', 2)
+            if len(parts) == 3 and parts[0] == '0' and parts[1] == '':
+                rel = parts[2].strip().lstrip('/')
+                cur = cg_root / rel if rel else cg_root
+                while True:
+                    v2_dirs.append(cur)
+                    if cur == cg_root or cur.parent == cur:
+                        break
+                    cur = cur.parent
+                break
+    except OSError:
+        pass
+    if cg_root not in v2_dirs:
+        v2_dirs.append(cg_root)
+    for directory in v2_dirs:
+        for fname in ('memory.high', 'memory.max'):
+            val = _parse_cgroup_bytes(directory / fname)
+            if val is not None:
+                limits.append(val)
+    # Also check legacy cgroup v1 limit if present
+    v1_val = _parse_cgroup_bytes('/sys/fs/cgroup/memory/memory.limit_in_bytes')
+    if v1_val is not None:
+        limits.append(v1_val)
+    if not limits:
+        return None
+    return max(256, int(min(limits) // (1024 * 1024)))
+
+
+def _host_memory_mb():
+    """Best-effort total physical memory of the host in MB, or None if unavailable."""
+    if sys.platform.startswith('linux'):
+        try:
+            for line in Path('/proc/meminfo').read_text(encoding='utf-8', errors='ignore').splitlines():
+                if line.startswith('MemTotal:'):
+                    kb = int(line.split()[1])
+                    if kb > 0:
+                        return max(256, int(kb // 1024))
+        except (OSError, ValueError, IndexError):
+            pass
+    try:
+        pages = os.sysconf('SC_PHYS_PAGES')
+        page_size = os.sysconf('SC_PAGE_SIZE')
+        if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+            return max(256, int((pages * page_size) // (1024 * 1024)))
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _effective_memory_budget_mb():
+    """Return effective memory budget (MB), accounting for env override, Linux cgroup quotas, and host RAM."""
+    raw = str(os.environ.get('MONTAGE_MEMORY_BUDGET_MB') or '').strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    candidates = [v for v in (_host_memory_mb(), _cgroup_memory_limit_mb()) if isinstance(v, int) and v > 0]
+    return min(candidates) if candidates else None
+
+
+def _is_constrained_memory(budget_mb):
+    raw = str(os.environ.get('MONTAGE_LOW_MEMORY_MODE') or '').strip().lower()
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    return budget_mb is not None and budget_mb <= CONSTRAINED_MEMORY_BUDGET_MB
+
+
+def _default_heavy_max_rss_mb(budget_mb=None):
+    raw = str(os.environ.get('MONTAGE_HEAVY_WORKER_MAX_RSS_MB') or '').strip()
+    if raw:
+        try:
+            return max(0, min(65536, int(raw)))
+        except ValueError:
+            pass
+    if budget_mb is not None:
+        if budget_mb <= 8192:
+            return max(768, min(1400, int(budget_mb * 0.18)))
+        if budget_mb <= 16384:
+            return min(DEFAULT_HEAVY_MAX_RSS_MB, max(1536, int(budget_mb * 0.22)))
+    return DEFAULT_HEAVY_MAX_RSS_MB
+
+
+def _render_clean_worker_rss_mb(budget_mb=None):
+    raw = str(os.environ.get('MONTAGE_RENDER_CLEAN_WORKER_RSS_MB') or '').strip()
+    if raw:
+        try:
+            return max(0, min(65536, int(raw)))
+        except ValueError:
+            pass
+    if _is_constrained_memory(budget_mb) or (budget_mb is not None and budget_mb <= RENDER_EVICT_MEMORY_BUDGET_MB):
+        eff = budget_mb if (budget_mb is not None and budget_mb > 0) else 8192
+        return max(512, min(900, int(eff * 0.12)))
+    return 0
+
+
 def _process_rss_mb(pid):
     """Best-effort current resident memory (MB) of a child worker process; returns None if unavailable."""
     if not pid or pid <= 0:
@@ -169,6 +303,7 @@ class _ResidentWorker:
         self.role = str(role)
         self.last_used = time.monotonic()
         self.jobs_run = 0
+        self.has_model_cache = False
         self.proc = subprocess.Popen(
             self.cmd,
             cwd=self.cwd,
@@ -245,7 +380,14 @@ class _EngineWorkerPool:
     frozen engines or running many videos never accumulates leaked processes.
     """
 
-    def __init__(self, *, worker_factory=_ResidentWorker, clock=time.monotonic, rss_probe=_process_rss_mb):
+    def __init__(
+        self,
+        *,
+        worker_factory=_ResidentWorker,
+        clock=time.monotonic,
+        rss_probe=_process_rss_mb,
+        memory_budget_probe=_effective_memory_budget_mb,
+    ):
         self._lock = threading.Lock()
         # role -> list of (engine_dir_str, worker), ordered oldest -> newest (LRU at index 0)
         self._idle = {}
@@ -253,8 +395,18 @@ class _EngineWorkerPool:
         self._worker_factory = worker_factory
         self._clock = clock
         self._rss_probe = rss_probe
+        self._memory_budget_probe = memory_budget_probe
         _ensure_pool_atexit()
         _LIVE_POOLS.add(self)
+
+    def _memory_budget_mb(self):
+        if self._memory_budget_probe is None:
+            return None
+        try:
+            val = self._memory_budget_probe()
+            return int(val) if isinstance(val, (int, float)) and val > 0 else None
+        except Exception:
+            return None
 
     def _should_recycle_on_release(self, role, worker):
         if role != 'heavy':
@@ -262,12 +414,64 @@ class _EngineWorkerPool:
         max_jobs = _env_int('MONTAGE_HEAVY_WORKER_MAX_JOBS', DEFAULT_HEAVY_MAX_JOBS, minimum=0, maximum=1000)
         if max_jobs > 0 and getattr(worker, 'jobs_run', 0) >= max_jobs:
             return True
-        max_rss_mb = _env_int('MONTAGE_HEAVY_WORKER_MAX_RSS_MB', DEFAULT_HEAVY_MAX_RSS_MB, minimum=0, maximum=65536)
+        max_rss_mb = _default_heavy_max_rss_mb(self._memory_budget_mb())
         if max_rss_mb > 0 and self._rss_probe is not None:
             rss = self._rss_probe(getattr(worker, 'pid', None))
             if rss is not None and rss >= max_rss_mb:
                 return True
         return False
+
+    def evict_idle_roles(self, roles):
+        """Immediately close idle resident workers in the given roles to free RAM before memory spikes."""
+        role_set = {str(r) for r in roles}
+        to_close = []
+        with self._lock:
+            for r in role_set:
+                bucket = self._idle.pop(r, None)
+                if bucket:
+                    to_close.extend(w for _, w in bucket)
+        if to_close:
+            _close_workers(to_close)
+        return len(to_close)
+
+    def prepare_for_render(self, engine_dir=None):
+        """Reclaim cached model/browser memory before spawning a peak-RAM FFmpeg render."""
+        budget = self._memory_budget_mb()
+        constrained = _is_constrained_memory(budget)
+        tight = constrained or (budget is not None and budget <= RENDER_EVICT_MEMORY_BUDGET_MB)
+        clean_rss_mb = _render_clean_worker_rss_mb(budget)
+        evict_roles = ('browser', 'light') if tight else ('browser',)
+        to_close = []
+        with self._lock:
+            for r in evict_roles:
+                bucket = self._idle.pop(r, None)
+                if bucket:
+                    to_close.extend(w for _, w in bucket)
+            if tight or clean_rss_mb > 0:
+                heavy_bucket = self._idle.get('heavy') or []
+                if heavy_bucket:
+                    kept = []
+                    for eng, w in heavy_bucket:
+                        recycle = False
+                        if not w.alive():
+                            recycle = True
+                        elif tight and getattr(w, 'has_model_cache', False):
+                            recycle = True
+                        elif clean_rss_mb > 0 and self._rss_probe is not None:
+                            rss = self._rss_probe(getattr(w, 'pid', None))
+                            if rss is not None and rss >= clean_rss_mb:
+                                recycle = True
+                        if recycle:
+                            to_close.append(w)
+                        else:
+                            kept.append((eng, w))
+                    if kept:
+                        self._idle['heavy'] = kept
+                    else:
+                        self._idle.pop('heavy', None)
+        if to_close:
+            _close_workers(to_close)
+        return len(to_close)
 
     def _max_idle_for(self, role):
         if role == 'heavy':
@@ -403,6 +607,8 @@ class _EngineWorkerPool:
             healthy = False
             try:
                 worker = self.borrow(engine_dir, role, worker_cmd, cwd, env)
+                if any(t in ('onnx', 'whisper') for t in targets):
+                    worker.has_model_cache = True
                 req = {
                     'cmd': 'warmup',
                     'targets': list(targets),
@@ -748,27 +954,35 @@ class Pipeline:
             pool.release_lease(av_lease)
 
     @contextlib.contextmanager
-    def _hold_slot(self, row, lease, slot, wait_label, *, phase=0):
+    def _hold_slot(self, row, lease, slot, wait_label, *, phase=0, abort_event=None):
         if slot is None:
             yield
             return
+        if abort_event is not None and abort_event.is_set():
+            raise _SlotWaitAborted()
         acquired = slot.acquire(blocking=False)
         if not acquired:
             last_report = time.monotonic()
-            try:
-                self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
-            except ValueError:
-                raise
+            if abort_event is None:
+                try:
+                    self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
+                except ValueError:
+                    raise
             while not acquired:
+                if abort_event is not None and abort_event.is_set():
+                    raise _SlotWaitAborted()
                 acquired = slot.acquire(timeout=0.5)
                 if acquired:
+                    if abort_event is not None and abort_event.is_set():
+                        slot.release()
+                        raise _SlotWaitAborted()
                     break
                 self.app.queue.expire_head()
                 current = self.app.queue.item(row['id'])
                 if current.get('lease') != lease or current['status'] != 'running' or getattr(self.app, 'exiting', False):
                     raise ValueError('当前阶段已停止，云端任务 ID 与已有资产保留')
                 now_mono = time.monotonic()
-                if now_mono - last_report >= 60:
+                if abort_event is None and now_mono - last_report >= 60:
                     self.app.queue.report(row['id'], lease, phase, 'running', wait_label)
                     last_report = now_mono
         try:
@@ -871,11 +1085,18 @@ class Pipeline:
         worker_cmd = self._worker_command(entry)
         if not worker_cmd:
             return None
+        engine_dir = Path(entry).parents[1]
+        if action == 'render':
+            try:
+                self._workers.prepare_for_render(engine_dir)
+            except Exception:
+                pass
         try:
-            worker = self._workers.borrow(Path(entry).parents[1], role, worker_cmd, self.app.project, env)
+            worker = self._workers.borrow(engine_dir, role, worker_cmd, self.app.project, env)
         except Exception:
             return None
-        engine_dir = Path(entry).parents[1]
+        if action in WORKER_MODEL_ACTIONS:
+            worker.has_model_cache = True
         env_patch = {
             k: env.get(k)
             for k in (
@@ -980,7 +1201,7 @@ class Pipeline:
                 result = {'error': self.app.redact(stderr.read_text()[-1500:] or stdout.read_text()[-1500:])}
         return rc, result
 
-    def invoke(self, row, lease, action, extra=None, job=None, cli_args=None, *, lock_suffix=None, extra_env=None):
+    def invoke(self, row, lease, action, extra=None, job=None, cli_args=None, *, lock_suffix=None, extra_env=None, slot_abort_event=None):
         if self.invoke_override: return self.invoke_override(row, lease, action, extra or [], job)
         job = Path(job or row['job'])
         if action == 'repair-audio-peak':
@@ -1029,10 +1250,12 @@ class Pipeline:
         lock_path=owner/(f'pipeline-{lock_suffix}.lock' if lock_suffix else 'pipeline.lock')
         slot, wait_label = self._slot_for(action)
         from proc_lock import hold_lock
-        with self._hold_slot(row, lease, slot, wait_label, phase=PHASE.get(action, 0)):
+        with self._hold_slot(row, lease, slot, wait_label, phase=PHASE.get(action, 0), abort_event=slot_abort_event):
             with hold_lock(lock_path, nonblocking=True) as acquired:
                 if not acquired:
                     raise ValueError('上次本地执行进程尚未确认退出，不能重复启动阶段')
+                if action in ('cover', 'cover-generate'):
+                    self._ensure_cover_avatar_cached(job)
                 use_worker = (
                     entry is not None
                     and cli_tail is not None
@@ -1130,13 +1353,15 @@ class Pipeline:
                 'MONTAGE_WORKBENCH_MODE': getattr(self.app, 'deploy_mode', 'local'),
                 'UV_CACHE_DIR': str(self.app.data / 'uv-cache'),
             }
+            budget_mb = self._workers._memory_budget_mb()
+            targets = ('overlay_daemon',) if _is_constrained_memory(budget_mb) else ('onnx', 'whisper', 'overlay_daemon')
             return self._workers.warmup_async(
                 Path(entry).parents[1],
                 'heavy',
                 worker_cmd,
                 self.app.project,
                 env,
-                targets=('onnx', 'whisper', 'overlay_daemon'),
+                targets=targets,
             )
         except Exception:
             return False
@@ -1231,8 +1456,6 @@ class Pipeline:
                             'running',
                             f"检测到工作台已更新至 v{refreshed['toVersion']}，自动刷新引擎后继续执行 setup",
                         )
-                if step == 'cover' and not self.invoke_override:
-                    self._ensure_cover_avatar_cached(job)
                 if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
                     pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
                     if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):
@@ -1245,6 +1468,7 @@ class Pipeline:
                 )
                 pre_threads = []
                 pre_done = {}
+                pre_abort = threading.Event()
                 if step == 'avatars' and not self.invoke_override and os.environ.get('MONTAGE_DISABLE_PARALLEL_PREP') != '1':
                     try:
                         entry_path = self.engine(job)
@@ -1254,11 +1478,13 @@ class Pipeline:
                         if 'cover' not in journal['steps'] and (job / 'orange-font-match.json').is_file():
                             def _run_cover_prep():
                                 try:
-                                    self._ensure_cover_avatar_cached(job)
-                                    c_code, _ = self.invoke(row, lease, 'cover-generate', job=job, lock_suffix='cover')
+                                    c_code, _ = self.invoke(
+                                        row, lease, 'cover-generate',
+                                        job=job, lock_suffix='cover', slot_abort_event=pre_abort,
+                                    )
                                     if c_code == 0:
                                         pre_done['cover'] = True
-                                except Exception:
+                                except (_SlotWaitAborted, Exception):
                                     pass
                             t_cov = threading.Thread(target=_run_cover_prep, name=f"prep-cover-{row['id'][:8]}", daemon=True)
                             t_cov.start()
@@ -1266,26 +1492,17 @@ class Pipeline:
                         if 'carve' not in journal['steps'] and (job / 'index.html').is_file() and (job / 'bgm-timeline.json').is_file():
                             def _run_carve_prep():
                                 try:
-                                    k_code, _ = self.invoke(row, lease, 'carve', job=job, lock_suffix='carve')
+                                    k_code, _ = self.invoke(
+                                        row, lease, 'carve',
+                                        job=job, lock_suffix='carve', slot_abort_event=pre_abort,
+                                    )
                                     if k_code == 0:
                                         pre_done['carve'] = True
-                                except Exception:
+                                except (_SlotWaitAborted, Exception):
                                     pass
                             t_carve = threading.Thread(target=_run_carve_prep, name=f"prep-carve-{row['id'][:8]}", daemon=True)
                             t_carve.start()
                             pre_threads.append(t_carve)
-                elif step == 'cover' and not self.invoke_override and os.environ.get('MONTAGE_DISABLE_PARALLEL_PREP') != '1':
-                    if 'carve' not in journal['steps'] and (job / 'index.html').is_file() and (job / 'bgm-timeline.json').is_file():
-                        def _run_carve_during_cover():
-                            try:
-                                k_code, _ = self.invoke(row, lease, 'carve', job=job, lock_suffix='carve')
-                                if k_code == 0:
-                                    pre_done['carve'] = True
-                            except Exception:
-                                pass
-                        t_carve = threading.Thread(target=_run_carve_during_cover, name=f"prep-carve-{row['id'][:8]}", daemon=True)
-                        t_carve.start()
-                        pre_threads.append(t_carve)
                 try:
                     excluded_accounts = set()
                     max_failovers = (
@@ -1393,6 +1610,7 @@ class Pipeline:
                                         continue
                         break
                 finally:
+                    pre_abort.set()
                     for t_pre in pre_threads:
                         t_pre.join(timeout=60)
                     for pre_step in ('cover', 'carve'):
