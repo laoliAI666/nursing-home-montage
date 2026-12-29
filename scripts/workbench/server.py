@@ -1326,7 +1326,7 @@ class App:
         cfg = self.config()
         raw_people=v.get('people')
         if raw_people is not None:
-            if not isinstance(raw_people,list) or not raw_people or len(raw_people)>12:
+            if not isinstance(raw_people,list) or not raw_people:
                 raise ValueError('请选择至少一位数字人')
             specs=[];seen=set()
             for selection in raw_people:
