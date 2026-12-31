@@ -54,10 +54,13 @@ function paginationBarHtml(kind, data) {
   const { total = 0, page = 1, pageSize = 20, totalPages = 1 } = data;
   if (total === 0) return '';
   const unit = kind === 'publish' ? '批' : '条';
+  const matchHint = kind === 'publish' && data.filtered && data.matchedItems != null
+    ? `（命中 <strong>${data.matchedItems}</strong> 条子项）`
+    : '';
   const sizes = PAGE_SIZE_OPTIONS[kind] || [20, 50, 100];
   const nums = buildPageNumbers(page, totalPages);
   return `<nav class="pagination-bar" aria-label="分页导航" data-pager-kind="${kind}">
-    <span class="pagination-meta">共 <strong>${total}</strong> ${unit} · 第 <strong>${page}</strong> / ${totalPages} 页</span>
+    <span class="pagination-meta">共 <strong>${total}</strong> ${unit}${matchHint} · 第 <strong>${page}</strong> / ${totalPages} 页</span>
     <div class="pagination-controls">
       <button type="button" class="secondary pagination-btn" data-pager-go="${kind}" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>上一页</button>
       ${nums.map(n => n === '…'
@@ -806,8 +809,8 @@ function paintPublishBatchesPaginated() {
   if (sFail) sFail.textContent = String(summary.failedItems || 0);
 
   const batches = data.items || [];
+  const hasFilter = Boolean(data.filtered || st.status !== 'all' || st.platform || st.personId || (st.q || '').trim());
   if (!batches.length) {
-    const hasFilter = st.status !== 'all' || st.platform || st.personId || st.q;
     host.innerHTML = emptyState(
       hasFilter ? '当前筛选下没有发布任务' : '还没有发布任务',
       hasFilter ? '切换上方筛选条件或关键词查看全部发布记录。' : '前往成品库勾选视频成品，点击「一键发布」即可开始分发。',
@@ -817,11 +820,13 @@ function paintPublishBatchesPaginated() {
   }
 
   host.innerHTML = `<div class="publish-batch-list">${batches.map(b => {
-    const s = b.summary || { total: 0, published: 0, failed: 0, active: 0, status: 'queued' };
+    const s = b.summary || { total: 0, published: 0, failed: 0, needsVerification: 0, active: 0, status: 'queued' };
     const statusLabel = PUBLISH_STATUS_TEXT[s.status] || s.status;
     const chLabel = b.channel === 'cloud' ? '云发布' : '本机客户端';
     const visLabel = b.visibility === 'public' ? '公开发布' : '私密发布';
     const canDelete = s.active === 0;
+    const matchedCount = b.matchedCount != null ? Number(b.matchedCount) : (b.items || []).length;
+    const matchedText = hasFilter ? `<strong>筛选命中 ${matchedCount} / ${s.total} 条</strong> · ` : '';
     return `<section class="publish-batch-card">
       <div class="publish-batch-head">
         <div class="publish-batch-title">
@@ -831,7 +836,7 @@ function paintPublishBatchesPaginated() {
           <span class="publish-chip">${visLabel}</span>
         </div>
         <div class="publish-batch-meta">
-          <span>已发布 ${s.published} / ${s.total}${s.failed ? ` · 失败 ${s.failed}` : ''}${s.active ? ` · 进行中 ${s.active}` : ''}</span>
+          <span>${matchedText}已发布 ${s.published} / ${s.total}${s.needsVerification ? ` · 待核实 ${s.needsVerification}` : ''}${s.failed ? ` · 失败 ${s.failed}` : ''}${s.active ? ` · 进行中 ${s.active}` : ''}</span>
           ${canDelete ? `<button type="button" class="text-button" data-action="publish-delete-batch" data-batch="${E(b.id)}">删除记录</button>` : ''}
         </div>
       </div>
@@ -982,15 +987,41 @@ document.addEventListener('click', e => {
     return;
   }
   if (action === 'tasks-filter-paged') {
-    pagerState.tasks.status = btn.dataset.filter || 'all';
+    const nextStatus = btn.dataset.filter || 'all';
+    pagerState.tasks.status = nextStatus;
     pagerState.tasks.page = 1;
-    renderTasks();
+    taskFilter = nextStatus;
+    const host = $('#tasks-body');
+    if (host) {
+      main.querySelectorAll('[data-action="tasks-filter-paged"]').forEach(b => {
+        const active = (b.dataset.filter || 'all') === nextStatus;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+      host.innerHTML = '<p class="subtle">正在筛选制作任务…</p>';
+      loadTasksPage(true);
+    } else {
+      renderTasks();
+    }
     return;
   }
   if (action === 'works-publish-filter-paged') {
-    pagerState.works.publishStatus = btn.dataset.filter || 'all';
+    const nextStatus = btn.dataset.filter || 'all';
+    pagerState.works.publishStatus = nextStatus;
     pagerState.works.page = 1;
-    renderWorks();
+    workPublishFilter = nextStatus;
+    const host = $('#works-content');
+    if (host) {
+      main.querySelectorAll('[data-action="works-publish-filter-paged"]').forEach(b => {
+        const active = (b.dataset.filter || 'all') === nextStatus;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+      host.innerHTML = '<p class="subtle">正在筛选成品…</p>';
+      loadWorksPage(true);
+    } else {
+      renderWorks();
+    }
     return;
   }
   if (action === 'works-view-mode') {
@@ -1004,9 +1035,21 @@ document.addEventListener('click', e => {
     return;
   }
   if (action === 'publish-filter-paged') {
-    pagerState.publish.status = btn.dataset.filter || 'all';
+    const nextStatus = btn.dataset.filter || 'all';
+    pagerState.publish.status = nextStatus;
     pagerState.publish.page = 1;
-    renderPublishPage();
+    const host = $('#publish-batches-container');
+    if (host) {
+      main.querySelectorAll('[data-action="publish-filter-paged"]').forEach(b => {
+        const active = (b.dataset.filter || 'all') === nextStatus;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+      host.innerHTML = '<p class="subtle">正在筛选发布记录…</p>';
+      loadPublishBatchesPage(true);
+    } else {
+      renderPublishPage();
+    }
     return;
   }
   if (action === 'select-unpublished-page-works') {

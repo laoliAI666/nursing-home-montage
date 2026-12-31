@@ -22,6 +22,10 @@ from typing import Any
 SESSION_COOKIE_NAME = "montage_auth_session"
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{2,31}$")
 
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 # ---------------------------------------------------------------------------
 # Atomic Permission Catalog (grouped by workbench page / module)
 # ---------------------------------------------------------------------------
@@ -893,9 +897,9 @@ class AuthService:
         if status in ("active", "disabled"):
             clauses.append("u.status = ?")
             params.append(status)
-        if q.strip():
-            like = f"%{q.strip().lower()}%"
-            clauses.append("(LOWER(u.username) LIKE ? OR LOWER(u.display_name) LIKE ?)")
+        for tok in q.strip().lower().split():
+            like = f"%{_escape_like(tok)}%"
+            clauses.append("(LOWER(u.username) LIKE ? ESCAPE '\\' OR LOWER(u.display_name) LIKE ? ESCAPE '\\')")
             params.extend([like, like])
         rows = self._conn().execute(
             f"""
@@ -1259,12 +1263,18 @@ class AuthService:
             clauses.append("user_id = ?")
             params.append(user_id.strip())
         if action.strip():
-            clauses.append("action LIKE ?")
-            params.append(action.strip() + "%")
-        if q.strip():
-            like = f"%{q.strip().lower()}%"
-            clauses.append("(LOWER(username) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(action) LIKE ?)")
-            params.extend([like, like, like, like])
+            clauses.append("action LIKE ? ESCAPE '\\'")
+            params.append(_escape_like(action.strip()) + "%")
+        for tok in q.strip().lower().split():
+            like = f"%{_escape_like(tok)}%"
+            clauses.append(
+                "(LOWER(username) LIKE ? ESCAPE '\\' "
+                "OR LOWER(display_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(summary) LIKE ? ESCAPE '\\' "
+                "OR LOWER(action) LIKE ? ESCAPE '\\' "
+                "OR LOWER(ip) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like, like, like, like])
         where = " AND ".join(clauses)
         conn = self._conn()
         total = int(conn.execute(f"SELECT COUNT(*) FROM audit_logs WHERE {where}", params).fetchone()[0])

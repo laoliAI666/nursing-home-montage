@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 ACTIVE_TASK_STATUSES = ("draft", "queued", "running", "stopping", "needs_input", "interrupted", "failed")
 ACTIVE_PUBLISH_STATUSES = ("queued", "checking", "uploading", "validating", "submitting", "polling")
 
@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS publish_batches (
     total_count INTEGER NOT NULL DEFAULT 0,
     published_count INTEGER NOT NULL DEFAULT 0,
     failed_count INTEGER NOT NULL DEFAULT 0,
+    needs_verification_count INTEGER NOT NULL DEFAULT 0,
     active_count INTEGER NOT NULL DEFAULT 0,
     platforms_csv TEXT NOT NULL DEFAULT '',
     person_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -210,6 +211,7 @@ CREATE TABLE IF NOT EXISTS publish_items (
     item_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_pub_items_batch ON publish_items (batch_id);
+CREATE INDEX IF NOT EXISTS idx_pub_items_batch_filter ON publish_items (batch_id, platform, status, person_id);
 CREATE INDEX IF NOT EXISTS idx_pub_items_product_plat ON publish_items (product_key, platform, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pub_items_active ON publish_items (status, next_poll_at);
 
@@ -265,6 +267,18 @@ def _clamp_pagination(page: Any, page_size: Any, *, default_size: int = 20, max_
     except (TypeError, ValueError):
         ps = default_size
     return p, ps
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _like_contains(value: str) -> str:
+    return f"%{_escape_like(value)}%"
+
+
+def _search_tokens(q: str) -> list[str]:
+    return [tok for tok in (q or "").strip().lower().split() if tok]
 
 
 def _task_person_ids(task: dict[str, Any]) -> list[str]:
@@ -355,6 +369,7 @@ class WorkbenchStore:
                 self._ensure_column(conn, "tasks", col, "TEXT NOT NULL DEFAULT ''")
             for col in ("created_by", "created_by_name"):
                 self._ensure_column(conn, "publish_batches", col, "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "publish_batches", "needs_verification_count", "INTEGER NOT NULL DEFAULT 0")
             for col in ("created_by_name", "updated_by_name"):
                 self._ensure_column(conn, "institutions_index", col, "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "products", "duration_seconds", "REAL")
@@ -689,25 +704,35 @@ class WorkbenchStore:
         pub = self.app.publish.public_batch(batch)
         summary = pub["summary"]
         items = pub.get("items") or []
+        pc = getattr(self.app, "pc", None)
+        cfg_people = (pc.load().get("people") or {}) if pc else {}
+        name_to_id = {str(p.get("name") or ""): pid for pid, p in cfg_people.items() if p.get("name")}
         plats = sorted({str(i.get("platform") or "") for i in items if i.get("platform")})
-        pids = sorted({str(i.get("personId") or "") for i in items if i.get("personId")})
+        resolved_pids: list[str] = []
         search_parts = []
         for i in items:
+            pname = str(i.get("personName") or "")
+            pid = str(i.get("personId") or name_to_id.get(pname) or "")
+            if pid:
+                resolved_pids.append(pid)
             search_parts.extend([
                 str(i.get("title") or ""),
                 str(i.get("institutionName") or ""),
-                str(i.get("personName") or ""),
+                pname,
                 str(i.get("accountName") or ""),
+                str(i.get("accountId") or ""),
                 str(i.get("platformName") or ""),
+                str(i.get("taskSetId") or ""),
             ])
+        pids = sorted(set(resolved_pids))
         conn.execute(
             """
             INSERT OR REPLACE INTO publish_batches (
                 id, channel, visibility, ai_declaration, status,
-                total_count, published_count, failed_count, active_count,
+                total_count, published_count, failed_count, needs_verification_count, active_count,
                 platforms_csv, person_ids_json, search_text,
                 created_by, created_by_name, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pub["id"],
@@ -718,6 +743,7 @@ class WorkbenchStore:
                 int(summary.get("total") or 0),
                 int(summary.get("published") or 0),
                 int(summary.get("failed") or 0),
+                int(summary.get("needsVerification") or 0),
                 int(summary.get("active") or 0),
                 "," + ",".join(plats) + "," if plats else "",
                 json.dumps(pids, ensure_ascii=False),
@@ -734,6 +760,8 @@ class WorkbenchStore:
             pk = str(item.get("productKey") or "")
             if pk:
                 affected_keys.add(pk)
+            pname = str(item.get("personName") or "")
+            pid = str(item.get("personId") or name_to_id.get(pname) or "")
             conn.execute(
                 """
                 INSERT OR REPLACE INTO publish_items (
@@ -753,8 +781,8 @@ class WorkbenchStore:
                     str(item.get("version") or "original"),
                     str(item.get("title") or ""),
                     str(item.get("institutionName") or ""),
-                    str(item.get("personId") or ""),
-                    str(item.get("personName") or ""),
+                    pid,
+                    pname,
                     str(item.get("platform") or ""),
                     str(item.get("platformName") or ""),
                     str(item.get("accountId") or ""),
@@ -920,13 +948,17 @@ class WorkbenchStore:
             clauses.append("institution_id = ?")
             params.append(institution_id)
         if person_id:
-            clauses.append("(person_id = ? OR person_ids_json LIKE ?)")
-            params.extend([person_id, f'%"{person_id}"%'])
-        q = (q or "").strip()
-        if q:
-            like = f"%{q.lower()}%"
-            clauses.append("(LOWER(title) LIKE ? OR LOWER(institution_name) LIKE ? OR LOWER(person_name) LIKE ?)")
-            params.extend([like, like, like])
+            clauses.append("(person_id = ? OR person_ids_json LIKE ? ESCAPE '\\')")
+            params.extend([person_id, _like_contains(f'"{person_id}"')])
+        for tok in _search_tokens(q):
+            like = _like_contains(tok)
+            clauses.append(
+                "(LOWER(title) LIKE ? ESCAPE '\\' "
+                "OR LOWER(institution_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(person_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(id) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like, like, like])
 
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         conn = self._conn()
@@ -984,10 +1016,13 @@ class WorkbenchStore:
         if person_id:
             clauses.append("person_id = ?")
             params.append(person_id)
-        q = (q or "").strip()
-        if q:
-            like = f"%{q.lower()}%"
-            clauses.append("(LOWER(title) LIKE ? OR LOWER(institution_name) LIKE ? OR LOWER(person_name) LIKE ?)")
+        for tok in _search_tokens(q):
+            like = _like_contains(tok)
+            clauses.append(
+                "(LOWER(title) LIKE ? ESCAPE '\\' "
+                "OR LOWER(institution_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(person_name) LIKE ? ESCAPE '\\')"
+            )
             params.extend([like, like, like])
 
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -1084,63 +1119,111 @@ class WorkbenchStore:
     ) -> dict[str, Any]:
         self.ensure_synced()
         page, page_size = _clamp_pagination(page, page_size, default_size=15, max_size=100)
-        clauses: list[str] = []
-        params: list[Any] = []
+        status = (status or "all").strip()
+        platform = (platform or "").strip()
+        person_id = (person_id or "").strip()
+        tokens = _search_tokens(q)
+
+        item_clauses: list[str] = []
+        item_params: list[Any] = []
 
         if status == "active":
-            clauses.append("active_count > 0")
+            active_placeholders = ",".join("?" for _ in ACTIVE_PUBLISH_STATUSES)
+            item_clauses.append(f"pi.status IN ({active_placeholders})")
+            item_params.extend(ACTIVE_PUBLISH_STATUSES)
         elif status == "published":
-            clauses.append("status IN ('published','partial')")
+            item_clauses.append("pi.status = 'published'")
         elif status == "failed":
-            clauses.append("failed_count > 0")
+            item_clauses.append("pi.status IN ('failed', 'needs_verification')")
         elif status and status != "all":
-            clauses.append("status = ?")
-            params.append(status)
+            item_clauses.append("pi.status = ?")
+            item_params.append(status)
 
         if platform:
-            clauses.append("platforms_csv LIKE ?")
-            params.append(f"%,{platform},%")
+            item_clauses.append("pi.platform = ?")
+            item_params.append(platform)
         if person_id:
-            clauses.append("person_ids_json LIKE ?")
-            params.append(f'%"{person_id}"%')
-        q = (q or "").strip()
-        if q:
-            clauses.append("search_text LIKE ?")
-            params.append(f"%{q.lower()}%")
+            item_clauses.append("pi.person_id = ?")
+            item_params.append(person_id)
+        for tok in tokens:
+            like = _like_contains(tok)
+            item_clauses.append(
+                "(LOWER(pi.title) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pi.institution_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pi.person_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pi.account_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pi.account_id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pi.platform_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pi.task_set_id) LIKE ? ESCAPE '\\')"
+            )
+            item_params.extend([like, like, like, like, like, like, like])
 
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        filtered = bool(item_clauses)
+        item_filter_sql = " AND ".join(item_clauses)
+        if filtered:
+            batch_where = f"WHERE EXISTS (SELECT 1 FROM publish_items pi WHERE pi.batch_id = pb.id AND {item_filter_sql})"
+            batch_params = list(item_params)
+        else:
+            batch_where = ""
+            batch_params = []
+
         conn = self._conn()
-        total = int(conn.execute(f"SELECT COUNT(*) FROM publish_batches {where}", params).fetchone()[0])
+        total = int(conn.execute(f"SELECT COUNT(*) FROM publish_batches pb {batch_where}", batch_params).fetchone()[0])
+        if filtered:
+            matched_items_total = int(
+                conn.execute(f"SELECT COUNT(*) FROM publish_items pi WHERE {item_filter_sql}", item_params).fetchone()[0]
+            )
+        else:
+            matched_items_total = int(conn.execute("SELECT COUNT(*) FROM publish_items").fetchone()[0])
+
         total_pages = max(1, (total + page_size - 1) // page_size)
         if page > total_pages:
             page = total_pages
         offset = (page - 1) * page_size
         batch_rows = conn.execute(
             f"""
-            SELECT id, channel, visibility, ai_declaration, status,
-                   total_count, published_count, failed_count, active_count,
-                   created_by, created_by_name, created_at, updated_at
-            FROM publish_batches
-            {where}
-            ORDER BY created_at DESC
+            SELECT pb.id, pb.channel, pb.visibility, pb.ai_declaration, pb.status,
+                   pb.total_count, pb.published_count, pb.failed_count,
+                   pb.needs_verification_count, pb.active_count,
+                   pb.created_by, pb.created_by_name, pb.created_at, pb.updated_at
+            FROM publish_batches pb
+            {batch_where}
+            ORDER BY pb.created_at DESC
             LIMIT ? OFFSET ?
             """,
-            [*params, page_size, offset],
+            [*batch_params, page_size, offset],
         ).fetchall()
 
         batch_ids = [r["id"] for r in batch_rows]
         items_by_batch: dict[str, list[dict[str, Any]]] = {bid: [] for bid in batch_ids}
         if batch_ids:
             placeholders = ",".join("?" for _ in batch_ids)
-            item_rows = conn.execute(
-                f"SELECT batch_id, item_json FROM publish_items WHERE batch_id IN ({placeholders}) ORDER BY created_at ASC, rowid ASC",
-                batch_ids,
-            ).fetchall()
+            if filtered:
+                item_rows = conn.execute(
+                    f"""
+                    SELECT pi.batch_id, pi.item_json
+                    FROM publish_items pi
+                    WHERE pi.batch_id IN ({placeholders}) AND {item_filter_sql}
+                    ORDER BY pi.created_at ASC, pi.rowid ASC
+                    """,
+                    [*batch_ids, *item_params],
+                ).fetchall()
+            else:
+                item_rows = conn.execute(
+                    f"""
+                    SELECT pi.batch_id, pi.item_json
+                    FROM publish_items pi
+                    WHERE pi.batch_id IN ({placeholders})
+                    ORDER BY pi.created_at ASC, pi.rowid ASC
+                    """,
+                    batch_ids,
+                ).fetchall()
             for ir in item_rows:
                 items_by_batch[ir["batch_id"]].append(json.loads(ir["item_json"]))
 
         batches_out = []
         for r in batch_rows:
+            matched_list = items_by_batch.get(r["id"], [])
             batches_out.append({
                 "id": r["id"],
                 "created": r["created_at"],
@@ -1154,10 +1237,12 @@ class WorkbenchStore:
                     "total": int(r["total_count"]),
                     "published": int(r["published_count"]),
                     "failed": int(r["failed_count"]),
+                    "needsVerification": int(r["needs_verification_count"] or 0),
                     "active": int(r["active_count"]),
                     "status": r["status"],
                 },
-                "items": items_by_batch.get(r["id"], []),
+                "matchedCount": len(matched_list),
+                "items": matched_list,
             })
 
         agg = conn.execute(
@@ -1165,6 +1250,7 @@ class WorkbenchStore:
             SELECT COALESCE(SUM(active_count), 0) AS active_items,
                    COALESCE(SUM(published_count), 0) AS published_items,
                    COALESCE(SUM(failed_count), 0) AS failed_items,
+                   COALESCE(SUM(needs_verification_count), 0) AS needs_verification_items,
                    COUNT(*) AS total_batches
             FROM publish_batches
             """
@@ -1172,6 +1258,8 @@ class WorkbenchStore:
         return {
             "items": batches_out,
             "total": total,
+            "matchedItems": matched_items_total,
+            "filtered": filtered,
             "page": page,
             "pageSize": page_size,
             "totalPages": total_pages,
@@ -1179,6 +1267,7 @@ class WorkbenchStore:
                 "activeItems": int(agg["active_items"] or 0),
                 "publishedItems": int(agg["published_items"] or 0),
                 "failedItems": int(agg["failed_items"] or 0),
+                "needsVerificationItems": int(agg["needs_verification_items"] or 0),
                 "totalBatches": int(agg["total_batches"] or 0),
             },
         }

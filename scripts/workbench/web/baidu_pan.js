@@ -376,15 +376,19 @@
         };
       });
 
-      const q = filterText.trim().toLowerCase();
-      const items = (currentData.items || []).filter(item => !q || item.name.toLowerCase().includes(q));
+      const tokens = filterText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const items = (currentData.items || []).filter(item => {
+        if (!tokens.length) return true;
+        const name = (item.name || '').toLowerCase();
+        return tokens.every(tok => name.includes(tok));
+      });
 
       if (currentData.dirMissing) {
         listEl.innerHTML = `<div class="baidu-pan-empty"><strong>应用目录尚未创建或为空</strong>请在百度网盘 App / 网页端将机构资料转存到「${E(bp.displayPath || '')}」，然后点击右上角「刷新」。</div>`;
         return;
       }
       if (!items.length) {
-        listEl.innerHTML = `<div class="baidu-pan-empty"><strong>${q ? '没有匹配的文件或文件夹' : '当前目录是空的'}</strong>${q ? '试试更短的关键词。' : '可以把机构分享链接转存到这里，然后点击「刷新」。'}</div>`;
+        listEl.innerHTML = `<div class="baidu-pan-empty"><strong>${tokens.length ? '没有匹配的文件或文件夹' : '当前目录是空的'}</strong>${tokens.length ? '试试更短的关键词。' : '可以把机构分享链接转存到这里，然后点击「刷新」。'}</div>`;
         return;
       }
 
@@ -434,7 +438,13 @@
     }
 
     async function loadDir(path) {
+      const changed = path !== currentPath;
       currentPath = path;
+      if (changed && filterText) {
+        filterText = '';
+        const filterEl = $('#bp-picker-filter');
+        if (filterEl) filterEl.value = '';
+      }
       const listEl = $('#bp-picker-list');
       listEl.innerHTML = '<div class="baidu-pan-empty">正在读取百度网盘目录…</div>';
       try {

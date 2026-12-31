@@ -3,9 +3,9 @@
 
 const adminState = {
   tab: 'users', // 'users' | 'roles' | 'audit'
-  users: { items: [], total: 0, assignableRoles: [], q: '', role: '', status: '', loading: false },
+  users: { items: [], total: 0, assignableRoles: [], q: '', role: '', status: '', loading: false, seq: 0 },
   roles: { data: null, selected: 'operator', draftPerms: new Set(), dirty: false, loading: false },
-  audit: { items: [], total: 0, page: 1, pageSize: 30, totalPages: 1, action: '', q: '', loading: false },
+  audit: { items: [], total: 0, page: 1, pageSize: 30, totalPages: 1, action: '', q: '', loading: false, seq: 0 },
 };
 
 const PERM_KIND_LABELS = {
@@ -81,6 +81,7 @@ function renderAdmin() {
 // Tab 1: Team Users
 // =========================================================================
 async function loadAdminUsers() {
+  const seq = ++adminState.users.seq;
   adminState.users.loading = true;
   paintAdminUsers();
   try {
@@ -90,14 +91,17 @@ async function loadAdminUsers() {
       status: adminState.users.status || '',
     });
     const res = await api('/api/users?' + qs.toString());
+    if (seq !== adminState.users.seq) return;
     adminState.users.items = res.items || [];
     adminState.users.total = res.total || 0;
     adminState.users.assignableRoles = res.assignableRoles || [];
   } catch (err) {
-    notify(err.message, true);
+    if (seq === adminState.users.seq) notify(err.message, true);
   } finally {
-    adminState.users.loading = false;
-    if (route === 'admin' && adminState.tab === 'users') paintAdminUsers();
+    if (seq === adminState.users.seq) {
+      adminState.users.loading = false;
+      if (route === 'admin' && adminState.tab === 'users') paintAdminUsers();
+    }
   }
 }
 
@@ -106,24 +110,47 @@ function paintAdminUsers() {
   if (!host) return;
   const st = adminState.users;
   const canCreate = (st.assignableRoles || []).length > 0;
-  host.innerHTML = `
-    <div class="admin-toolbar">
-      <input type="search" class="input" id="admin-user-q" value="${E(st.q)}" placeholder="搜索用户名或姓名…">
-      <select class="input" data-compact data-search="false" id="admin-user-role" aria-label="按角色筛选">
-        <option value="">全部角色</option>
-        ${window.currentUser?.isSuperAdmin ? `<option value="super_admin" ${st.role === 'super_admin' ? 'selected' : ''}>超级管理员</option>` : ''}
-        <option value="admin" ${st.role === 'admin' ? 'selected' : ''}>管理员</option>
-        <option value="operator" ${st.role === 'operator' ? 'selected' : ''}>运营</option>
-      </select>
-      <select class="input" data-compact data-search="false" id="admin-user-status" aria-label="按状态筛选">
-        <option value="">全部状态</option>
-        <option value="active" ${st.status === 'active' ? 'selected' : ''}>正常启用</option>
-        <option value="disabled" ${st.status === 'disabled' ? 'selected' : ''}>已停用</option>
-      </select>
-      ${canCreate ? `<button type="button" class="primary" data-admin-action="new-user">${icon('plus')} 新建账号</button>` : ''}
-    </div>
-    <div class="admin-table-wrap">
-      ${st.loading && !st.items.length ? '<p class="subtle" style="padding:22px">正在读取账号列表…</p>' : !st.items.length ? '<p class="subtle" style="padding:22px">没有匹配的团队账号。</p>' : `
+  if (!$('#admin-users-body', host)) {
+    host.innerHTML = `
+      <div class="admin-toolbar">
+        <input type="search" class="input" id="admin-user-q" value="${E(st.q)}" placeholder="搜索用户名或姓名…">
+        <select class="input" data-compact data-search="false" id="admin-user-role" aria-label="按角色筛选">
+          <option value="">全部角色</option>
+          ${window.currentUser?.isSuperAdmin ? `<option value="super_admin" ${st.role === 'super_admin' ? 'selected' : ''}>超级管理员</option>` : ''}
+          <option value="admin" ${st.role === 'admin' ? 'selected' : ''}>管理员</option>
+          <option value="operator" ${st.role === 'operator' ? 'selected' : ''}>运营</option>
+        </select>
+        <select class="input" data-compact data-search="false" id="admin-user-status" aria-label="按状态筛选">
+          <option value="">全部状态</option>
+          <option value="active" ${st.status === 'active' ? 'selected' : ''}>正常启用</option>
+          <option value="disabled" ${st.status === 'disabled' ? 'selected' : ''}>已停用</option>
+        </select>
+        <button type="button" class="primary" id="admin-new-user-btn" data-admin-action="new-user" ${canCreate ? '' : 'hidden'}>${icon('plus')} 新建账号</button>
+      </div>
+      <div class="admin-table-wrap" id="admin-users-body"></div>
+    `;
+    $('#admin-user-q')?.addEventListener('input', e => {
+      adminState.users.q = e.target.value;
+      debounceRun('admin-users', () => loadAdminUsers(), 250);
+    });
+    $('#admin-user-role')?.addEventListener('change', e => {
+      adminState.users.role = e.target.value;
+      loadAdminUsers();
+    });
+    $('#admin-user-status')?.addEventListener('change', e => {
+      adminState.users.status = e.target.value;
+      loadAdminUsers();
+    });
+  }
+  const createBtn = $('#admin-new-user-btn', host);
+  if (createBtn) createBtn.hidden = !canCreate;
+  const body = $('#admin-users-body', host);
+  if (!body) return;
+  body.innerHTML = st.loading && !st.items.length
+    ? '<p class="subtle" style="padding:22px">正在读取账号列表…</p>'
+    : !st.items.length
+      ? '<p class="subtle" style="padding:22px">没有匹配的团队账号。</p>'
+      : `
         <table class="admin-table admin-users-table">
           <thead>
             <tr>
@@ -161,22 +188,7 @@ function paintAdminUsers() {
             `).join('')}
           </tbody>
         </table>
-      `}
-    </div>
-  `;
-
-  $('#admin-user-q')?.addEventListener('input', e => {
-    adminState.users.q = e.target.value;
-    debounceRun('admin-users', () => loadAdminUsers(), 250);
-  });
-  $('#admin-user-role')?.addEventListener('change', e => {
-    adminState.users.role = e.target.value;
-    loadAdminUsers();
-  });
-  $('#admin-user-status')?.addEventListener('change', e => {
-    adminState.users.status = e.target.value;
-    loadAdminUsers();
-  });
+      `;
 }
 
 function openCreateUserDialog(opener) {
@@ -489,6 +501,7 @@ function paintAdminRoles() {
 // =========================================================================
 async function loadAdminAudit(resetPage = false) {
   if (resetPage) adminState.audit.page = 1;
+  const seq = ++adminState.audit.seq;
   adminState.audit.loading = true;
   paintAdminAudit();
   try {
@@ -499,6 +512,7 @@ async function loadAdminAudit(resetPage = false) {
       q: adminState.audit.q || '',
     });
     const res = await api('/api/audit-logs?' + qs.toString());
+    if (seq !== adminState.audit.seq) return;
     Object.assign(adminState.audit, {
       items: res.items || [],
       total: res.total || 0,
@@ -506,10 +520,12 @@ async function loadAdminAudit(resetPage = false) {
       totalPages: res.totalPages || 1,
     });
   } catch (err) {
-    notify(err.message, true);
+    if (seq === adminState.audit.seq) notify(err.message, true);
   } finally {
-    adminState.audit.loading = false;
-    if (route === 'admin' && adminState.tab === 'audit') paintAdminAudit();
+    if (seq === adminState.audit.seq) {
+      adminState.audit.loading = false;
+      if (route === 'admin' && adminState.tab === 'audit') paintAdminAudit();
+    }
   }
 }
 
@@ -517,26 +533,41 @@ function paintAdminAudit() {
   const host = $('#admin-panel');
   if (!host) return;
   const st = adminState.audit;
-  host.innerHTML = `
-    <div class="admin-toolbar">
-      <input type="search" class="input" id="admin-audit-q" value="${E(st.q)}" placeholder="搜索操作人、内容摘要…">
-      <select class="input" data-compact id="admin-audit-action" aria-label="按操作类型筛选">
-        <option value="">全部操作类型</option>
-        <option value="auth." ${st.action === 'auth.' ? 'selected' : ''}>登录与密码</option>
-        <option value="library." ${st.action === 'library.' ? 'selected' : ''}>机构资料库</option>
-        <option value="task." ${st.action === 'task.' ? 'selected' : ''}>制作任务与验收</option>
-        <option value="works." ${st.action === 'works.' ? 'selected' : ''}>成品库</option>
-        <option value="publish." ${st.action === 'publish.' ? 'selected' : ''}>多平台发布</option>
-        <option value="people." ${st.action === 'people.' ? 'selected' : ''}>数字人</option>
-        <option value="settings." ${st.action === 'settings.' ? 'selected' : ''}>全局设置</option>
-        <option value="credential." ${st.action === 'credential.' ? 'selected' : ''}>密钥查看</option>
-        <option value="user." ${st.action === 'user.' ? 'selected' : ''}>账号管理</option>
-        <option value="role." ${st.action === 'role.' ? 'selected' : ''}>权限变更</option>
-      </select>
-      <button type="button" class="secondary" data-admin-action="refresh-audit">${icon('retry')} 刷新</button>
-    </div>
+  if (!$('#admin-audit-body', host)) {
+    host.innerHTML = `
+      <div class="admin-toolbar">
+        <input type="search" class="input" id="admin-audit-q" value="${E(st.q)}" placeholder="搜索操作人、内容摘要…">
+        <select class="input" data-compact id="admin-audit-action" aria-label="按操作类型筛选">
+          <option value="">全部操作类型</option>
+          <option value="auth." ${st.action === 'auth.' ? 'selected' : ''}>登录与密码</option>
+          <option value="library." ${st.action === 'library.' ? 'selected' : ''}>机构资料库</option>
+          <option value="task." ${st.action === 'task.' ? 'selected' : ''}>制作任务与验收</option>
+          <option value="works." ${st.action === 'works.' ? 'selected' : ''}>成品库</option>
+          <option value="publish." ${st.action === 'publish.' ? 'selected' : ''}>多平台发布</option>
+          <option value="people." ${st.action === 'people.' ? 'selected' : ''}>数字人</option>
+          <option value="settings." ${st.action === 'settings.' ? 'selected' : ''}>全局设置</option>
+          <option value="credential." ${st.action === 'credential.' ? 'selected' : ''}>密钥查看</option>
+          <option value="user." ${st.action === 'user.' ? 'selected' : ''}>账号管理</option>
+          <option value="role." ${st.action === 'role.' ? 'selected' : ''}>权限变更</option>
+        </select>
+        <button type="button" class="secondary" data-admin-action="refresh-audit">${icon('retry')} 刷新</button>
+      </div>
+      <div id="admin-audit-body"></div>
+    `;
+    $('#admin-audit-q')?.addEventListener('input', e => {
+      adminState.audit.q = e.target.value;
+      debounceRun('admin-audit', () => loadAdminAudit(true), 250);
+    });
+    $('#admin-audit-action')?.addEventListener('change', e => {
+      adminState.audit.action = e.target.value;
+      loadAdminAudit(true);
+    });
+  }
+  const body = $('#admin-audit-body', host);
+  if (!body) return;
+  body.innerHTML = `
     <div class="admin-table-wrap">
-      ${!st.items.length ? '<p class="subtle" style="padding:22px">暂无匹配的操作记录。</p>' : `
+      ${st.loading && !st.items.length ? '<p class="subtle" style="padding:22px">正在读取操作记录…</p>' : !st.items.length ? '<p class="subtle" style="padding:22px">暂无匹配的操作记录。</p>' : `
         <table class="admin-table admin-audit-table">
           <thead>
             <tr>
@@ -571,14 +602,6 @@ function paintAdminAudit() {
       </div>
     ` : ''}
   `;
-  $('#admin-audit-q')?.addEventListener('input', e => {
-    adminState.audit.q = e.target.value;
-    debounceRun('admin-audit', () => loadAdminAudit(true), 250);
-  });
-  $('#admin-audit-action')?.addEventListener('change', e => {
-    adminState.audit.action = e.target.value;
-    loadAdminAudit(true);
-  });
 }
 
 // =========================================================================
