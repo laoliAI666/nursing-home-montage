@@ -3,8 +3,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
+from pathlib import Path
 import threading
 from typing import Callable, Iterator
+
+try:
+    import fcntl  # type: ignore
+except ImportError:
+    fcntl = None  # type: ignore
 
 
 _GUARD_LOCK = threading.Lock()
@@ -102,14 +108,67 @@ def reset_transcode_guard() -> None:
         _TRANSCODE_SEM_LIMIT = None
 
 
+def _resolve_cross_process_lock_path(project_dir: Path | None = None) -> Path | None:
+    if fcntl is None or os.name != "posix":
+        return None
+    if os.environ.get("MONTAGE_DISABLE_CROSS_PROCESS_TRANSCODE_LOCK") == "1":
+        return None
+    if background_transcode_concurrency() > 1:
+        return None
+    root: Path | None = None
+    if project_dir is not None:
+        root = Path(project_dir).resolve()
+    else:
+        env_root = str(os.environ.get("MONTAGE_PROJECT_ROOT") or "").strip()
+        if env_root:
+            root = Path(env_root).resolve()
+        else:
+            try:
+                import project_config as pc
+                root = pc.project_root().resolve()
+            except Exception:
+                return None
+    if root is None:
+        return None
+    lock_dir = root / ".montage" / "cache"
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return lock_dir / ".background-transcode.lock"
+
+
 @contextmanager
-def background_transcode_slot() -> Iterator[None]:
-    """Acquire a global background transcode slot before spawning a heavy FFmpeg process."""
+def background_transcode_slot(project_dir: Path | None = None) -> Iterator[None]:
+    """Acquire a global (and on <=4-core/server POSIX hosts, cross-process) background transcode slot."""
     sem = _get_transcode_semaphore()
     sem.acquire()
+    lock_fd: int | None = None
     try:
+        lock_path = _resolve_cross_process_lock_path(project_dir)
+        if lock_path is not None and fcntl is not None:
+            try:
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
         yield
     finally:
+        if lock_fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
         sem.release()
 
 

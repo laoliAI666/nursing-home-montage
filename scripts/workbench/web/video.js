@@ -80,7 +80,10 @@ async function renderVideoEditor() {
 
 async function renderCoverEdit(detail) {
   const page = videoPage, el = $('#video-editor-content');
-  el.innerHTML = `<div class="cover-editor-layout"><section class="cover-live-preview"><div class="cover-canvas-wrap"><canvas id="workbench-cover" width="1080" height="1920" aria-label="正在编辑的封面预览"></canvas></div><p>1080 × 1920 · 实时预览</p></section><section class="panel cover-editor-controls"><h2>这次的封面，你来定。</h2><p class="subtle">调整文字、样式或同机构实地图。确认后自动覆盖视频首帧并同步更新成品库与发布包；视频时长与音轨保持不变。</p><div id="cover-form-content"><p>正在加载字体和原始图片…</p></div></section></div>`;
+  el.innerHTML = `<div class="cover-editor-layout"><section class="cover-live-preview"><div class="cover-canvas-wrap"><canvas id="workbench-cover" width="1080" height="1920" aria-label="正在编辑的封面预览"></canvas><div class="cover-safe-guide" id="cover-safe-guide" aria-hidden="true"><div class="cover-safe-mask-top"></div><div class="cover-safe-box"><span>3:4 发布安全区 · 1080×1440</span></div><div class="cover-safe-mask-bottom"></div></div></div><label class="cover-safe-toggle"><input type="checkbox" id="toggle-safe-guide" checked> 显示 3:4 发布参考框</label><p>9:16 首帧（1080×1920）· 发布自动导出居中 3:4（1080×1440）不裁切</p></section><section class="panel cover-editor-controls"><h2>这次的封面，你来定。</h2><p class="subtle">调整文字、样式或同机构实地图。确认后自动覆盖视频首帧并同步更新成品库与 3:4 发布封面；视频时长与音轨保持不变。</p><div id="cover-form-content"><p>正在加载字体和原始图片…</p></div></section></div>`;
+  $('#toggle-safe-guide')?.addEventListener('change', e => {
+    $('#cover-safe-guide')?.classList.toggle('hidden', !e.target.checked);
+  });
   try {
     const data = await api(videoUrl(page.id, page.index, 'cover'));
     if (videoPage !== page) return;

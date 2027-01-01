@@ -10,8 +10,13 @@ import threading
 import uuid
 
 COVER_FILENAMES = ("cover.jpg", "cover.png")
+COVER_3X4_FILENAME = "cover-3x4.jpg"
 COVER_THUMB_FILENAME = "cover-thumb.jpg"
 VIDEO_PREVIEW_FILENAME = "preview.mp4"
+
+COVER_SAFE_3X4_TOP = 240
+COVER_SAFE_3X4_WIDTH = 1080
+COVER_SAFE_3X4_HEIGHT = 1440
 
 DEFAULT_COVER_JPG_QUALITY = 3          # ffmpeg mjpeg q:v 3 (~88 quality, 1080x1920 ~350-440 KB)
 DEFAULT_COVER_THUMB_MAX_WIDTH = 480    # 480x854 thumbnail
@@ -113,8 +118,71 @@ def export_delivery_cover_jpg(
         tmp.unlink(missing_ok=True)
 
 
+def export_delivery_cover_3x4_jpg(
+    src: Path,
+    dst: Path,
+    *,
+    quality: int = DEFAULT_COVER_JPG_QUALITY,
+    timeout: int = 30,
+) -> bool:
+    """Crop the centered 3:4 publish safe zone (1080x1440, y=240..1680) into a high-quality JPEG."""
+    src, dst = Path(src), Path(dst)
+    if not src.is_file():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.tmp.jpg")
+    try:
+        # Works identically for native 1080x1920 (exact crop=1080:1440:0:240) and arbitrary resolutions.
+        vf = (
+            f"crop='min(iw,ih*3/4)':'min(ih,iw*4/3)':"
+            f"'(iw-min(iw,ih*3/4))/2':'(ih-min(ih,iw*4/3))/2',"
+            f"scale={COVER_SAFE_3X4_WIDTH}:{COVER_SAFE_3X4_HEIGHT}:flags=lanczos"
+        )
+        cmd = [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(src),
+            "-frames:v", "1",
+            "-vf", vf,
+            "-q:v", str(int(quality)),
+            "-pix_fmt", "yuvj420p",
+            str(tmp),
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            return False
+        tmp.replace(dst)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def ensure_cover_3x4(
+    cover_path: Path,
+    target_path: Path | None = None,
+    *,
+    quality: int = DEFAULT_COVER_JPG_QUALITY,
+    timeout: int = 30,
+) -> Path:
+    """Ensure a centered 3:4 (1080x1440) publish cover exists alongside cover_path; fall back to cover_path on failure."""
+    cover_path = Path(cover_path)
+    if not cover_path.is_file():
+        return cover_path
+    dst = Path(target_path) if target_path is not None else (cover_path.parent / COVER_3X4_FILENAME)
+    if _is_fresh(dst, cover_path):
+        return dst
+    lock = _path_lock(dst)
+    with lock:
+        if _is_fresh(dst, cover_path):
+            return dst
+        if export_delivery_cover_3x4_jpg(cover_path, dst, quality=quality, timeout=timeout):
+            return dst
+    return cover_path
+
+
 def save_delivery_cover(src: Path, folder: Path, *, quality: int = DEFAULT_COVER_JPG_QUALITY) -> Path:
-    """Persist a delivery cover as high-quality cover.jpg; fallback to cover.png if src cannot be transcoded."""
+    """Persist a delivery cover as high-quality cover.jpg (9:16) and companion cover-3x4.jpg (3:4 publish cover)."""
     src, folder = Path(src), Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     jpg_dst = folder / "cover.jpg"
@@ -130,11 +198,13 @@ def save_delivery_cover(src: Path, folder: Path, *, quality: int = DEFAULT_COVER
                 tmp.unlink(missing_ok=True)
         if png_dst.is_file() and png_dst.resolve() != src.resolve():
             png_dst.unlink(missing_ok=True)
+        export_delivery_cover_3x4_jpg(jpg_dst, folder / COVER_3X4_FILENAME, quality=quality)
         return jpg_dst
 
     if export_delivery_cover_jpg(src, jpg_dst, quality=quality):
         if png_dst.is_file() and png_dst.resolve() != src.resolve():
             png_dst.unlink(missing_ok=True)
+        export_delivery_cover_3x4_jpg(jpg_dst, folder / COVER_3X4_FILENAME, quality=quality)
         return jpg_dst
 
     # Graceful fallback for synthetic test payloads (non-decodable dummy PNG bytes)

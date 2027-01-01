@@ -26,6 +26,20 @@ class MaterialPreparation:
         self._mezz_inflight = set()
         self._mezz_lock = threading.Lock()
 
+    def _wait_for_foreground_idle(self, max_wait: float = 1800.0, poll_interval: float = 2.0) -> None:
+        """Yield background mezzanine pre-transcodes while foreground production jobs are active."""
+        queue = getattr(self.app, "queue", None)
+        if queue is None or not hasattr(queue, "active_production_rows"):
+            return
+        deadline = time.monotonic() + max(0.0, float(max_wait))
+        while time.monotonic() < deadline:
+            try:
+                if not queue.active_production_rows():
+                    return
+            except Exception:
+                return
+            time.sleep(poll_interval)
+
     def _enqueue_mezzanine(self, stored: Path, asset_sha: str | None) -> None:
         if not stored or not Path(stored).is_file():
             return
@@ -37,6 +51,7 @@ class MaterialPreparation:
 
         def _build():
             try:
+                self._wait_for_foreground_idle()
                 from native_render import ensure_mezzanine
                 ensure_mezzanine(
                     Path(stored),

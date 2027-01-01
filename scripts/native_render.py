@@ -505,7 +505,7 @@ def ensure_mezzanine(
         str(tmp_path),
     ]
     if background:
-        with background_transcode_slot():
+        with background_transcode_slot(project_dir=root):
             r = run(cmd, check=False, preexec_fn=low_priority_preexec())
     else:
         r = run(cmd, check=False)

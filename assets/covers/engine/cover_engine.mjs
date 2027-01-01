@@ -4,11 +4,145 @@ import { STICKERS as BUILTIN_STICKERS } from '../../styles/stickers.mjs';
 import { mountCover as mountTealAdaptive } from '../teal-adaptive/layout.mjs';
 
 export const BOUNDS = {
-  title: { initial: 168, min: 112, max: 184 },
-  tags: { initial: 60, min: 48, max: 64 },
-  identity: { initial: 72, min: 54, max: 78 },
-  brand: { initial: 104, min: 64, max: 112 },
+  title: { initial: 144, min: 96, max: 158 },
+  tags: { initial: 58, min: 48, max: 64 },
+  identity: { initial: 64, min: 48, max: 70 },
+  brand: { initial: 96, min: 64, max: 102 },
 };
+
+export const SAFE_3X4 = { x: 0, y: 240, width: 1080, height: 1440 };
+
+function adaptSpecToSafe3x4(rawSpec) {
+  if (!rawSpec || typeof rawSpec !== 'object' || rawSpec.safe3x4Adapted) return rawSpec;
+  const SAFE_TOP = SAFE_3X4.y;
+  const SAFE_BOTTOM = SAFE_3X4.y + SAFE_3X4.height;
+  const Y_SCALE = SAFE_3X4.height / 1920; // 0.75
+  const mapY = y => SAFE_TOP + Math.round(Number(y || 0) * Y_SCALE);
+  const scaleH = (h, minH = 24) => Math.max(minH, Math.round(Number(h || 0) * Y_SCALE));
+
+  const spec = JSON.parse(JSON.stringify(rawSpec));
+  spec.safe3x4Adapted = true;
+
+  if (spec.bg && typeof spec.bg === 'object') {
+    if (spec.bg.type === 'split' && spec.bg.splitY != null) {
+      spec.bg.splitY = mapY(spec.bg.splitY);
+    }
+    spec.bg.safeFrameTop = SAFE_TOP;
+    spec.bg.safeFrameBottom = SAFE_BOTTOM;
+  }
+
+  if (spec.brand && typeof spec.brand === 'object') {
+    const bh = Math.max(104, Math.min(122, Math.round((spec.brand.h || 134) * 0.82)));
+    spec.brand.h = bh;
+    spec.brand.y = Math.min(SAFE_BOTTOM - 22 - bh, mapY(spec.brand.y ?? 1712));
+  }
+  const adaptedBrandY = spec.brand?.y ?? (SAFE_BOTTOM - 134);
+
+  if (spec.header && typeof spec.header === 'object') {
+    spec.header.y = Math.max(SAFE_TOP + 18, mapY(spec.header.y ?? 74));
+    if (spec.header.size) {
+      spec.header.size = Math.max(28, Math.round(spec.header.size * 0.86));
+    }
+  }
+
+  if (spec.title && typeof spec.title === 'object') {
+    const rawTitleY = spec.title.y ?? 200;
+    const rawTitleH = spec.title.h ?? 320;
+    spec.title.y = mapY(rawTitleY);
+    spec.title.h = scaleH(rawTitleH, 112);
+    if (spec.title.textY != null) {
+      spec.title.textY = mapY(spec.title.textY);
+    }
+    if (spec.title.textH != null) {
+      spec.title.textH = scaleH(spec.title.textH, 84);
+    }
+    // When a pill header sits inside a band title (e.g. viral-4grid), reserve crisp clearance so the pill never overlaps the title lines.
+    if (
+      spec.title.mode === 'band' &&
+      spec.header &&
+      typeof spec.header === 'object' &&
+      (rawSpec.header?.y ?? 0) >= rawTitleY &&
+      (rawSpec.header?.y ?? 0) < rawTitleY + rawTitleH
+    ) {
+      spec.title.h = Math.max(spec.title.h, 236);
+      spec.header.y = spec.title.y + 18;
+      spec.title.textY = spec.header.y + 72;
+      spec.title.textH = Math.max(126, spec.title.y + spec.title.h - spec.title.textY - 14);
+    }
+  }
+
+  if (Array.isArray(spec.photos)) {
+    spec.photos = spec.photos.map(p => {
+      const next = { ...p };
+      // Preserve full-bleed background photos (e.g. split-contrast) across the full 9:16 frame.
+      if ((next.y ?? 0) <= 10 && (next.h ?? 0) >= 1880) {
+        return next;
+      }
+      if (next.circle) {
+        const newSize = Math.max(160, Math.min(next.w || 300, Math.round((next.h || 300) * Y_SCALE)));
+        const cx = (next.x || 0) + (next.w || newSize) / 2;
+        next.x = Math.round(cx - newSize / 2);
+        next.y = mapY(next.y);
+        next.w = newSize;
+        next.h = newSize;
+      } else if (next.polaroid) {
+        const origFoot = next.footH ?? 74;
+        const origTotal = (next.h || 300) + origFoot;
+        const newTotal = scaleH(origTotal, 170);
+        const newFoot = Math.max(46, Math.round(origFoot * Y_SCALE));
+        next.y = mapY(next.y);
+        next.footH = newFoot;
+        next.h = Math.max(116, newTotal - newFoot);
+      } else {
+        next.y = mapY(next.y);
+        next.h = scaleH(next.h, 110);
+        if (next.checklist && next.thumbW) {
+          next.thumbW = Math.max(140, Math.round(next.thumbW * 0.82));
+        }
+      }
+      if (next.labelOffsetY) {
+        next.labelOffsetY = Math.round(next.labelOffsetY * Y_SCALE);
+      }
+      return next;
+    });
+  }
+
+  if (Array.isArray(spec.extraTags)) {
+    spec.extraTags = spec.extraTags.map(et => ({
+      ...et,
+      y: mapY(et.y),
+    }));
+  }
+
+  if (spec.host && typeof spec.host === 'object') {
+    spec.host.top = mapY(spec.host.top ?? 820);
+    spec.host.maxH = scaleH(spec.host.maxH ?? 900, 360);
+    spec.host.maxW = Math.max(300, Math.round((spec.host.maxW ?? 650) * 0.86));
+  }
+
+  if (spec.identity && typeof spec.identity === 'object') {
+    const mappedIdY = mapY(spec.identity.y ?? 1520);
+    spec.identity.y = Math.max(SAFE_TOP + 24, Math.min(mappedIdY, adaptedBrandY - 82));
+  }
+
+  if (Array.isArray(spec.stickers)) {
+    spec.stickers = spec.stickers.map(s => {
+      const cx = (s.x || 0) + (s.w || 0) / 2;
+      const cy = mapY((s.y || 0) + (s.h || 0) / 2);
+      const nw = Math.max(16, Math.round((s.w || 0) * 0.78));
+      const nh = Math.max(16, Math.round((s.h || 0) * 0.78));
+      return {
+        ...s,
+        x: Math.round(cx - nw / 2),
+        y: Math.round(cy - nh / 2),
+        w: nw,
+        h: nh,
+      };
+    });
+  }
+
+  return spec;
+}
 
 const LOADED_FONTS = new Set();
 const STICKER_IMG_CACHE = new Map();
@@ -48,11 +182,12 @@ function loadStickerImage(key, customStickers) {
 }
 
 export async function mountCover(canvas, input, onchange = () => {}) {
-  const spec = input.styleSpec || null;
+  const rawSpec = input.styleSpec || null;
   const isBaseline =
-    !spec ||
-    spec.engine === 'teal-adaptive' ||
+    !rawSpec ||
+    rawSpec.engine === 'teal-adaptive' ||
     input.template === 'teal-adaptive';
+  const spec = isBaseline ? rawSpec : adaptSpecToSafe3x4(rawSpec);
   if (isBaseline) {
     const scale = Number(input.renderScale || 1);
     if (scale === 1) {
@@ -228,9 +363,9 @@ export async function mountCover(canvas, input, onchange = () => {}) {
     const boxW = isBand ? Math.max(360, (t.w || 980) - 72) : Math.max(340, (t.w || 960) - 20);
     const boxH = isBand ? (t.textH || Math.max(96, (t.h || 200) - 70)) : Math.max(120, (t.h || 300) - 8);
     const maxEm = isBand
-      ? Math.min(112, Math.round(boxH * 0.82))
-      : Math.min(156, Math.round(boxH * 0.48));
-    const minEm = isBand ? 44 : 52;
+      ? Math.min(104, Math.round(boxH * 0.82))
+      : Math.min(144, Math.round(boxH * 0.48));
+    const minEm = isBand ? 38 : 44;
     const gap = Math.max(10, Math.round(boxH * 0.05));
 
     let r;
@@ -326,14 +461,14 @@ export async function mountCover(canvas, input, onchange = () => {}) {
   }
 
   function brandLayout() {
-    const b = spec.brand || { x: 42, y: 1712, w: 996, h: 134 };
+    const b = spec.brand || { x: 42, y: 1546, w: 996, h: 110 };
     const text = state.brand.trim();
     const maxW = Math.max(360, b.w - 60);
-    const maxH = Math.max(68, b.h - 24);
-    const single = sizedFont([text], 34, Math.min(72, Math.round(maxH * 0.72)), maxW, maxH);
+    const maxH = Math.max(64, b.h - 20);
+    const single = sizedFont([text], 32, Math.min(68, Math.round(maxH * 0.72)), maxW, maxH);
     let r = { ...single, lines: [text] };
     if (!single.fit) {
-      r = chooseTwo(text, { min: 30, max: 52, width: maxW, height: maxH, gap: 6 });
+      r = chooseTwo(text, { min: 26, max: 46, width: maxW, height: maxH, gap: 5 });
     }
     return {
       ...r,
@@ -397,6 +532,7 @@ export async function mountCover(canvas, input, onchange = () => {}) {
       tags,
       brand,
       identity,
+      safe3x4: SAFE_3X4,
       errors: [title.error, tags.error, identity.error, brand.error, headerErr].filter(Boolean),
     };
   }
@@ -1251,6 +1387,7 @@ export async function mountCover(canvas, input, onchange = () => {}) {
       titleAdjustment,
       tagAdjustment,
       label_texts: [...state.tags],
+      safe3x4: SAFE_3X4,
       imageGenerationUsed: false,
     }),
     png: () => {
@@ -1326,19 +1463,21 @@ function drawBackground(bc, bg) {
   }
 
   if (Array.isArray(bg.hazardTop) && bg.hazardTop.length >= 2) {
+    const hzY = bg.safeFrameTop != null ? bg.safeFrameTop : 0;
+    const hzH = 26;
     bc.save();
     bc.beginPath();
-    bc.rect(0, 0, 1080, 40);
+    bc.rect(0, hzY, 1080, hzH);
     bc.clip();
     bc.fillStyle = bg.hazardTop[0];
-    bc.fillRect(0, 0, 1080, 40);
+    bc.fillRect(0, hzY, 1080, hzH);
     bc.fillStyle = bg.hazardTop[1];
     for (let x = -40; x < 1140; x += 56) {
       bc.beginPath();
-      bc.moveTo(x, 0);
-      bc.lineTo(x + 28, 0);
-      bc.lineTo(x - 12, 40);
-      bc.lineTo(x - 40, 40);
+      bc.moveTo(x, hzY);
+      bc.lineTo(x + 28, hzY);
+      bc.lineTo(x - 12, hzY + hzH);
+      bc.lineTo(x - 40, hzY + hzH);
       bc.closePath();
       bc.fill();
     }
@@ -1357,19 +1496,27 @@ function drawBackground(bc, bg) {
 
   if (bg.frameBorder) {
     const ins = bg.frameInset ?? 24;
+    const topY = bg.safeFrameTop != null ? bg.safeFrameTop + ins : ins;
+    const frameH = bg.safeFrameTop != null && bg.safeFrameBottom != null
+      ? (bg.safeFrameBottom - bg.safeFrameTop) - ins * 2
+      : 1920 - ins * 2;
     bc.beginPath();
-    bc.roundRect(ins, ins, 1080 - ins * 2, 1920 - ins * 2, bg.frameRadius ?? 0);
+    bc.roundRect(ins, topY, 1080 - ins * 2, frameH, bg.frameRadius ?? 0);
     bc.strokeStyle = bg.frameBorder;
     bc.lineWidth = bg.frameW ?? 4;
     bc.stroke();
   }
 
   if (Array.isArray(bg.doubleFrame) && bg.doubleFrame.length >= 2) {
+    const topOuter = bg.safeFrameTop != null ? bg.safeFrameTop + 18 : 22;
+    const outerH = bg.safeFrameTop != null && bg.safeFrameBottom != null
+      ? (bg.safeFrameBottom - bg.safeFrameTop) - 36
+      : 1876;
     bc.strokeStyle = bg.doubleFrame[0];
     bc.lineWidth = 4;
-    bc.strokeRect(22, 22, 1036, 1876);
+    bc.strokeRect(22, topOuter, 1036, outerH);
     bc.strokeStyle = bg.doubleFrame[1];
     bc.lineWidth = 2;
-    bc.strokeRect(36, 36, 1008, 1848);
+    bc.strokeRect(36, topOuter + 14, 1008, outerH - 28);
   }
 }

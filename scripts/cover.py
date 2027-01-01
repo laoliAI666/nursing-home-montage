@@ -124,7 +124,7 @@ def _resolve_cover_avatar(job, cfg, *, allow_generate=True):
     avbox=person.get('coverBox')
     if not avbox:
         stream=next(s for s in probe(avatar)['streams'] if s['codec_type']=='video')
-        scale=min(710/stream['width'],986/stream['height']);w=round(stream['width']*scale);h=round(stream['height']*scale);avbox=[1054-w,1703-h,w,h]
+        scale=min(640/stream['width'],820/stream['height']);w=round(stream['width']*scale);h=round(stream['height']*scale);avbox=[1054-w,1580-h,w,h]
     return avatar, avbox
 
 

@@ -491,7 +491,30 @@ def build(job):
             working_src = orig
             normalized = False
             rot = int(row.get('rotation') or 0)
-            if orig.suffix.lower() in ('.heic', '.heif') or (row['kind'] == 'video' and rot % 360 != 0):
+            is_heif = orig.suffix.lower() in ('.heic', '.heif')
+            need_rot_norm = False
+            if row['kind'] == 'video' and rot % 360 != 0:
+                if os.environ.get('MONTAGE_FORCE_ROTATED_NORMALIZE') == '1':
+                    need_rot_norm = True
+                else:
+                    render_mode = str(os.environ.get('MONTAGE_RENDER_ENGINE') or '').strip().lower()
+                    cfg_engine = str((cfg.get('render') or {}).get('engine') or '').strip().lower()
+                    if render_mode == 'hyperframes' or cfg_engine == 'hyperframes':
+                        need_rot_norm = True
+                    else:
+                        tmpl_cfg = cfg.get('template') or {}
+                        tmpl_id = tmpl_cfg.get('id')
+                        if tmpl_id:
+                            try:
+                                import style_registry as sr
+                                entry = sr.get_video(tmpl_id) if sr.video_exists(tmpl_id) else tmpl_cfg.get('_frozenEntry')
+                                if isinstance(entry, dict):
+                                    vspec = entry.get('videoSpec') or {}
+                                    if entry.get('animated') or vspec.get('animated') or entry.get('renderEngine') == 'hyperframes':
+                                        need_rot_norm = True
+                            except Exception:
+                                pass
+            if is_heif or need_rot_norm:
                 working_src, normalized = ensure_compatible_media(
                     orig,
                     row['sha256'],

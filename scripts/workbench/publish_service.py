@@ -1831,7 +1831,10 @@ class PublishService:
                     event="账号在线，开始上传视频与封面",
                 )
                 video_meta = self._get_or_upload_video(batch_id, item, provider)
-                cover_meta = provider.upload_file(Path(item["coverPath"]), platform_key=item["platform"], usage="cover")
+                from media_variants import ensure_cover_3x4
+                raw_cover_path = Path(item["coverPath"])
+                upload_cover_path = ensure_cover_3x4(raw_cover_path)
+                cover_meta = provider.upload_file(upload_cover_path, platform_key=item["platform"], usage="cover")
 
                 self._update_item(
                     batch_id,

@@ -37,8 +37,9 @@ def write_batch_packages_zip(stream, entries):
             if video and Path(video).is_file():
                 archive.write(Path(video), f'{prefix}{safe}.mp4')
                 if cover and Path(cover).is_file():
-                    from media_variants import cover_arcname
-                    archive.write(Path(cover), f'{prefix}{cover_arcname(safe, cover)}')
+                    from media_variants import cover_arcname, ensure_cover_3x4
+                    publish_cover = ensure_cover_3x4(Path(cover))
+                    archive.write(publish_cover, f'{prefix}{cover_arcname(safe, publish_cover)}')
                 if copy_path and Path(copy_path).is_file():
                     archive.write(Path(copy_path), f'{prefix}{safe}_发布文案.txt')
                 elif copy_text is not None:

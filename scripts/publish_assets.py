@@ -9,7 +9,7 @@ import uuid
 import zipfile
 
 
-from media_variants import cover_arcname, find_cover_file, save_delivery_cover
+from media_variants import cover_arcname, ensure_cover_3x4, find_cover_file, save_delivery_cover
 
 
 def publication_text(value):
@@ -19,11 +19,14 @@ def publication_text(value):
 def publish_zip(video, cover, publication, target):
     video,target=Path(video).resolve(),Path(target)
     cover=Path(cover) if cover else None
+    publish_cover = ensure_cover_3x4(cover) if cover and cover.is_file() else cover
     target.parent.mkdir(parents=True,exist_ok=True)
     text=publication_text(publication)
     safe=re.sub(r'[^\w\-\u3400-\u9fff（）()]','_',str(publication.get('title') or '养老院探访'))[:70]
     fingerprint={'video':str(video),'videoMtime':video.stat().st_mtime_ns,
-        'coverMtime':cover.stat().st_mtime_ns if cover and cover.is_file() else None,'publication':text}
+        'coverMtime':publish_cover.stat().st_mtime_ns if publish_cover and publish_cover.is_file() else None,
+        'coverFormat':'3x4' if (publish_cover and cover and publish_cover != cover) else 'original',
+        'publication':text}
     manifest=target.with_suffix('.json')
     try:previous=json.loads(manifest.read_text())
     except (OSError,ValueError):previous=None
@@ -32,7 +35,7 @@ def publish_zip(video, cover, publication, target):
     try:
         with zipfile.ZipFile(temp,'w',zipfile.ZIP_DEFLATED,compresslevel=1) as archive:
             archive.write(video,safe+'.mp4')
-            if cover and cover.is_file():archive.write(cover,cover_arcname(safe,cover))
+            if publish_cover and publish_cover.is_file():archive.write(publish_cover,cover_arcname(safe,publish_cover))
             archive.writestr(safe+'_发布文案.txt',text)
         with zipfile.ZipFile(temp) as archive:
             if archive.testzip():raise ValueError('发布包完整性检查失败')
@@ -95,8 +98,9 @@ def workspace_zip(stream, folder, title):
     safe = re.sub(r'[^\w\-\u3400-\u9fff（）()]', '_', title or '养老院探访')[:70]
     folder = Path(folder)
     cover = find_cover_file(folder)
+    publish_cover = ensure_cover_3x4(cover) if cover is not None and cover.is_file() else cover
     with zipfile.ZipFile(stream, 'w', zipfile.ZIP_STORED) as archive:
         archive.write(folder/'final.mp4', safe+'.mp4')
-        if cover is not None and cover.is_file():
-            archive.write(cover, cover_arcname(safe, cover))
+        if publish_cover is not None and publish_cover.is_file():
+            archive.write(publish_cover, cover_arcname(safe, publish_cover))
         archive.write(folder/'发布文案.txt', safe+'_发布文案.txt')
