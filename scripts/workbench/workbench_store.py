@@ -220,7 +220,6 @@ CREATE INDEX IF NOT EXISTS idx_pub_items_batch ON publish_items (batch_id);
 CREATE INDEX IF NOT EXISTS idx_pub_items_batch_filter ON publish_items (batch_id, platform, status, person_id);
 CREATE INDEX IF NOT EXISTS idx_pub_items_product_plat ON publish_items (product_key, platform, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pub_items_active ON publish_items (status, next_poll_at);
-CREATE INDEX IF NOT EXISTS idx_pub_items_scheduled ON publish_items (status, scheduled_at);
 
 CREATE TABLE IF NOT EXISTS institutions_index (
     id TEXT PRIMARY KEY,
