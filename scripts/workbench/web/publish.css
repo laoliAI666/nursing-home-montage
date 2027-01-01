@@ -355,6 +355,11 @@
   color: var(--warning);
 }
 
+.publish-chip.is-reviewing {
+  background: #e7f1f6;
+  color: #1d5c78;
+}
+
 .publish-chip.is-partial {
   background: #e8f1ee;
   color: var(--accent);
@@ -368,6 +373,30 @@
 .publish-chip.is-failed {
   background: var(--danger-surface);
   color: var(--danger);
+}
+
+.publish-chip.publish-sync-btn {
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--accent);
+  cursor: pointer;
+  font-weight: 500;
+  transition: background .14s, border-color .14s, color .14s;
+}
+
+.publish-chip.publish-sync-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+.publish-chip.publish-sync-btn:hover {
+  background: #edf4f1;
+  border-color: var(--accent);
+}
+
+.publish-chip.publish-sync-btn:disabled {
+  opacity: .6;
+  cursor: wait;
 }
 
 .publish-chip.is-outline {

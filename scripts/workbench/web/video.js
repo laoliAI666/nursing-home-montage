@@ -461,7 +461,8 @@ function openWorkPlayerModal(meta, opener) {
         };
       }
       if (!isRef && typeof renderProductPublishBadges === 'function') {
-        dialog.querySelector('#work-player-badges').innerHTML = renderProductPublishBadges(detail.pubInfo, true);
+        const pk = detail.key || `${detail.taskId}:${detail.index}:${detail.version || 'original'}`;
+        dialog.querySelector('#work-player-badges').innerHTML = renderProductPublishBadges(detail.pubInfo, true, pk);
       }
       if (detail.reviewNotices?.length && typeof previewReviewNotices === 'function') {
         dialog.querySelector('#work-player-notices').innerHTML = previewReviewNotices({ reviewNotices: detail.reviewNotices });

@@ -2033,3 +2033,41 @@ class WorkbenchStore:
             (now,),
         ).fetchall()
         return [(r["batch_id"], r["id"], "execute" if r["status"] == "queued" else "poll", str(r["platform"] or "")) for r in rows]
+
+    def reconcilable_failed_publish_items(
+        self,
+        now: float,
+        *,
+        window_seconds: float = 48 * 3600.0,
+        limit: int = 50,
+    ) -> list[tuple[str, str, str, str, float]]:
+        """Fast SQL lookup for recent failed/needs_verification items eligible for background Yixiaoer reconciliation."""
+        self.ensure_synced()
+        cutoff = float(now) - float(window_seconds)
+        rows = self._conn().execute(
+            """
+            SELECT batch_id, id, product_key, platform, updated_at FROM publish_items
+            WHERE status IN ('failed', 'needs_verification')
+              AND updated_at >= ?
+              AND (task_set_id != '' OR item_json LIKE '%taskSetId%')
+              AND NOT EXISTS (
+                  SELECT 1 FROM publish_items p2
+                  WHERE p2.product_key = publish_items.product_key
+                    AND p2.platform = publish_items.platform
+                    AND p2.status IN ('published', 'queued', 'checking', 'uploading', 'validating', 'submitting', 'polling')
+              )
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (cutoff, int(limit)),
+        ).fetchall()
+        return [
+            (
+                str(r["batch_id"]),
+                str(r["id"]),
+                str(r["product_key"] or ""),
+                str(r["platform"] or ""),
+                float(r["updated_at"] or 0.0),
+            )
+            for r in rows
+        ]

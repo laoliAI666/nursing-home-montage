@@ -2964,6 +2964,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "publish.update")
                 res = self.app.publish.batch_refresh_batches(v.get("batchIds"))
                 return self.reply(200, {**res, "publish": self.app.publish.public_state()})
+            if url.path == "/api/publish/products/refresh":
+                self.require_perm(actor, "publish.update")
+                pk = str(v.get("productKey") or "").strip()
+                res = self.app.publish.refresh_product_items(pk)
+                self.app.auth.log_audit(
+                    actor,
+                    action="publish.refresh_product",
+                    resource_type="product",
+                    resource_id=pk,
+                    summary=f"手动同步作品发布状态（核对 {res['checked']} 项，已发布 +{res['syncedPublished']}，审核中/进行中 +{res['syncedPolling']}）",
+                    detail={
+                        "checked": res["checked"],
+                        "syncedPublished": res["syncedPublished"],
+                        "syncedPolling": res["syncedPolling"],
+                    },
+                    ip=ip,
+                )
+                return self.reply(200, {**res, "publish": self.app.publish.public_state()})
             if url.path == "/api/publish/batches/batch-delete":
                 self.require_perm(actor, "publish.delete")
                 res = self.app.publish.batch_delete_batches(v.get("batchIds"))

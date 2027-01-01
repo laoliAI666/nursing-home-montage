@@ -72,7 +72,12 @@ function productPublishInfo(taskId, index, version = 'original') {
   return fallbackKey ? map[fallbackKey] : null;
 }
 
-function publishChipClass(status) {
+function isPublishItemReviewing(item) {
+  return Boolean(item && item.status === 'polling' && (item.step === '平台审核中' || item.remoteStatus === 'push:success'));
+}
+
+function publishChipClass(status, item = null) {
+  if (isPublishItemReviewing(item)) return 'is-reviewing';
   if (status === 'published') return 'is-published';
   if (status === 'partial') return 'is-partial';
   if (status === 'needs_verification' || status === 'paused') return 'is-verify';
@@ -85,41 +90,57 @@ function renderProductPublishStatusChip(info) {
   if (!info || info.overall === 'unpublished') {
     return '<span class="publish-chip">未发布</span>';
   }
+  const platforms = Object.values(info.platforms || {});
+  const activePlatforms = platforms.filter(p => PUBLISH_ACTIVE_STATUSES.includes(p.status));
+  const allReviewing = info.overall === 'publishing' && activePlatforms.length > 0 && activePlatforms.every(isPublishItemReviewing);
   const overallLabel = info.overall === 'published'
     ? '已发布'
     : info.overall === 'publishing'
-      ? `发布中（${info.publishedCount}/${info.totalPlatforms}）`
+      ? `${allReviewing ? '审核中' : '发布中'}（${info.publishedCount}/${info.totalPlatforms}）`
       : info.overall === 'partial'
         ? `部分发布（${info.publishedCount}/${info.totalPlatforms}）`
         : info.overall === 'needs_verification'
           ? '待核实'
           : '发布失败';
-  return `<span class="publish-chip ${publishChipClass(info.overall)}">${E(overallLabel)}</span>`;
+  const chipCls = allReviewing ? 'is-reviewing' : publishChipClass(info.overall);
+  return `<span class="publish-chip ${chipCls}">${E(overallLabel)}</span>`;
 }
 
-function renderProductPublishPlatformChips(info) {
+function renderProductPublishPlatformChips(info, productKey = '') {
   const list = Object.values(info?.platforms || {});
   if (!list.length) return '<span class="work-list-empty">—</span>';
-  return list.map(p => {
+  const chipsHtml = list.map(p => {
+    const reviewing = isPublishItemReviewing(p);
     const suffix = p.status === 'published'
       ? ' ✓'
       : p.status === 'needs_verification'
         ? ' 待核实'
         : p.status === 'failed'
           ? ' 失败'
-          : ' 发布中';
+          : p.status === 'paused'
+            ? ' 已暂停'
+            : reviewing
+              ? ' 审核中'
+              : ' 发布中';
     const vis = p.visibility === 'private' ? '·私密' : '';
     const targetHref = p.batchId ? `#publish/${E(p.batchId)}` : '#publish';
-    return `<a href="${targetHref}" class="publish-chip is-link ${publishChipClass(p.status)}" title="${E(p.accountName ? p.accountName + ' · ' + p.message : p.message)}">${E(p.platformName)}${vis}${suffix}</a>`;
+    const tipText = p.accountName ? `${p.accountName} · ${p.message || ''}` : (p.message || '');
+    return `<a href="${targetHref}" class="publish-chip is-link ${publishChipClass(p.status, p)}" title="${E(tipText)}">${E(p.platformName)}${vis}${suffix}</a>`;
   }).join('');
+  const canUpdate = !window.hasPerm || window.hasPerm('publish.update');
+  const hasSyncable = Boolean(productKey && canUpdate && list.some(p => ['failed', 'needs_verification', 'polling'].includes(p.status)));
+  const syncBtn = hasSyncable
+    ? `<button type="button" class="publish-chip publish-sync-btn" data-action="publish-sync-product" data-product-key="${E(productKey)}" title="向蚁小二查询该视频的最新发布/审核状态（含后台手动重发结果）">${icon('retry')} 同步状态</button>`
+    : '';
+  return chipsHtml + syncBtn;
 }
 
-function renderProductPublishBadges(info) {
+function renderProductPublishBadges(info, _compact = false, productKey = '') {
   if (!info || info.overall === 'unpublished') {
     return '<div class="work-publish-status-row"><span class="publish-chip">未发布</span></div>';
   }
   const statusChip = renderProductPublishStatusChip(info);
-  const platformChips = Object.values(info.platforms || {}).length ? renderProductPublishPlatformChips(info) : '';
+  const platformChips = Object.values(info.platforms || {}).length ? renderProductPublishPlatformChips(info, productKey) : '';
   return `<div class="work-publish-status-row">${statusChip}${platformChips}</div>`;
 }
 
@@ -533,7 +554,7 @@ function renderSingleWorkCard(item) {
       </div>`
     : `<div class="work-publish-top"><span class="publish-chip">删除中</span></div>`;
 
-  const badges = renderProductPublishBadges(item.pubInfo, true);
+  const badges = renderProductPublishBadges(item.pubInfo, true, item.key);
   const trigger = workPlayerTriggerAttrs({
     taskId: item.taskId,
     index: item.index,
@@ -1151,6 +1172,40 @@ document.addEventListener('click', async e => {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/force-retry`, { confirmed: true });
         await refreshPublishAfterAction();
         notify('已确认强制重新加入发布队列');
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-sync-product') {
+    const pk = btn.dataset.productKey || '';
+    if (!pk) return;
+    await busy(btn, async () => {
+      try {
+        const res = await api('/api/publish/products/refresh', { productKey: pk });
+        if (res.publish && state) {
+          state.publish = res.publish;
+          updatePublishNavBadge();
+        }
+        const playerBadges = document.querySelector('#work-player-badges');
+        if (playerBadges && res.productStatus) {
+          playerBadges.innerHTML = renderProductPublishBadges(res.productStatus, true, pk);
+        }
+        if (typeof loadWorksPage === 'function' && currentRoute?.page === 'works') {
+          await loadWorksPage(false);
+        } else {
+          await refreshPublishAfterAction();
+        }
+        if (res.syncedPublished > 0) {
+          notify(`已同步 ${res.syncedPublished} 个平台为「已发布」`);
+        } else if (res.syncedPolling > 0) {
+          notify(`已同步 ${res.syncedPolling} 个平台为平台审核/处理中`);
+        } else if ((res.errors || []).length) {
+          notify(`同步状态时有 ${res.errors.length} 项查询失败：${res.errors[0].error || '请稍后重试'}`, true);
+        } else {
+          notify(`已向蚁小二核对（${res.checked || 0} 项），暂无新状态变化`);
+        }
       } catch (err) {
         notify(err.message, true);
       }

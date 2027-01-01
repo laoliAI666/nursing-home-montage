@@ -38,6 +38,11 @@ DEFAULT_PUBLISH_SETTINGS = {
 ACTIVE_ITEM_STATUSES = ("queued", "checking", "uploading", "validating", "submitting", "polling")
 POLL_INTERVAL_SECONDS = 8.0
 POLL_TIMEOUT_SECONDS = 900.0
+REVIEW_POLL_INTERVAL_SECONDS = 30.0
+REVIEW_POLL_TIMEOUT_SECONDS = 2700.0
+AUTO_RECONCILE_WINDOW_SECONDS = 48 * 3600.0
+AUTO_RECONCILE_ITEM_COOLDOWN_SECONDS = 600.0
+AUTO_RECONCILE_GLOBAL_MIN_INTERVAL_SECONDS = 15.0
 RISK_CIRCUIT_THRESHOLD = 3
 _EVENT_TASK_SET_ID_RE = re.compile(r"taskSetId\s*[:=]\s*([A-Za-z0-9._-]+)")
 
@@ -164,6 +169,8 @@ class PublishService:
         recover: bool = True,
         jitter: bool = True,
         pacing: bool | None = None,
+        auto_reconcile_cooldown: float = AUTO_RECONCILE_ITEM_COOLDOWN_SECONDS,
+        auto_reconcile_global_interval: float = AUTO_RECONCILE_GLOBAL_MIN_INTERVAL_SECONDS,
     ):
         self.app = app
         self.read = read_fn
@@ -171,6 +178,8 @@ class PublishService:
         self.provider_factory = provider_factory
         self.jitter = jitter
         self.pacing = bool(jitter) if pacing is None else bool(pacing)
+        self.auto_reconcile_cooldown = float(auto_reconcile_cooldown)
+        self.auto_reconcile_global_interval = float(auto_reconcile_global_interval)
         self.root = app.data / "publish"
         self.batches_dir = self.root / "batches"
         self.accounts_path = self.root / "accounts.json"
@@ -183,6 +192,9 @@ class PublishService:
         self._running_items: set[str] = set()
         self._platform_next_allowed_at: dict[str, float] = {}
         self._dry_run_expired_accounts: dict[str, float] = {}
+        self._last_auto_reconcile_at: float = 0.0
+        self._item_auto_reconcile_at: dict[str, float] = {}
+        self._auto_reconcile_running: bool = False
         if recover:
             self._recover_batches()
 
@@ -1031,6 +1043,7 @@ class PublishService:
         item: dict[str, Any],
         *,
         apply_failed: bool = False,
+        source_label: str = "防重发反查",
     ) -> dict[str, Any]:
         """Query Yixiaoer across all known taskSetIds for an item before retrying or on refresh."""
         tids = collect_item_task_set_ids(item)
@@ -1049,12 +1062,13 @@ class PublishService:
                 continue
             state = res.get("state")
             if state == "published":
+                ev_suffix = "并拦截重发" if source_label == "防重发反查" else ""
                 self._apply_poll_result(
                     batch_id,
                     item["id"],
                     res,
                     resolved_task_set_id=tid,
-                    reconciled_event=f"防重发反查：蚁小二原单（{tid}）已发布成功，已自动同步为「已发布」并拦截重发",
+                    reconciled_event=f"{source_label}：蚁小二原单（{tid}）已发布成功，已自动同步为「已发布」{ev_suffix}",
                 )
                 return {"checked": True, "outcome": "published", "taskSetId": tid, "result": res}
             if state == "polling":
@@ -1062,22 +1076,27 @@ class PublishService:
                     self._apply_poll_result(batch_id, item["id"], res, resolved_task_set_id=tid)
                 else:
                     now = time.time()
+                    is_reviewing = bool(res.get("reviewing"))
+                    next_step = "平台审核中" if is_reviewing else "等待平台确认"
+                    next_interval = (REVIEW_POLL_INTERVAL_SECONDS if is_reviewing else POLL_INTERVAL_SECONDS) if self.jitter else 0.0
+                    ev_tail = "，已恢复跟踪并拦截重发" if source_label == "防重发反查" else "，已自动恢复跟踪"
+                    state_desc = "已推送至平台，正在审核放出" if is_reviewing else "仍在平台处理中"
                     self._update_item(
                         batch_id,
                         item["id"],
                         status="polling",
-                        step="等待平台确认",
-                        message=self.app.redact(str(res.get("message") or "蚁小二原单仍在处理中，已恢复跟踪…"))[:600],
+                        step=next_step,
+                        message=self.app.redact(str(res.get("message") or ("已推送至平台，等待平台审核放出…" if is_reviewing else "蚁小二原单仍在处理中，已恢复跟踪…")))[:600],
                         taskSetId=tid,
                         remoteStatus=res.get("rawStatus"),
                         pollStartedAt=now,
-                        nextPollAt=now + POLL_INTERVAL_SECONDS,
+                        nextPollAt=now + next_interval,
                         errorCategory="",
                         errorLabel="",
                         errorActionHint="",
                         record_task_set_id=tid,
-                        event=f"防重发反查：蚁小二原单（{tid}）仍在处理中，已恢复跟踪并拦截重发",
-                        event_kind="warning",
+                        event=f"{source_label}：蚁小二原单（{tid}）{state_desc}{ev_tail}",
+                        event_kind="info" if is_reviewing else "warning",
                     )
                 return {"checked": True, "outcome": "polling", "taskSetId": tid, "result": res}
             if latest_failed is None:
@@ -1294,10 +1313,56 @@ class PublishService:
         tids = collect_item_task_set_ids(item)
         if not tids:
             raise ValueError("该条尚未提交到蚁小二平台，暂无远端任务编号可查询。")
-        rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=True)
+        rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=True, source_label="手动刷新状态")
         if rec["outcome"] == "error":
             raise PublishError(f"查询蚁小二状态失败：{rec.get('error') or '未知错误'}")
         return self.public_batch(self.read(self._batch_path(batch_id), batch))
+
+    def refresh_product_items(self, product_key_val: str) -> dict[str, Any]:
+        """Refresh all non-published remote publish records for a single product across batches."""
+        pk = str(product_key_val or "").strip()
+        if not pk:
+            raise ValueError("缺少作品标识（productKey）。")
+        targets: list[tuple[str, dict[str, Any]]] = []
+        for batch in self.batches():
+            bid = str(batch.get("id") or "")
+            if not bid:
+                continue
+            for item in batch.get("items") or []:
+                if item.get("productKey") != pk:
+                    continue
+                if item.get("status") == "published":
+                    continue
+                if collect_item_task_set_ids(item):
+                    targets.append((bid, dict(item)))
+        checked = 0
+        synced_published = 0
+        synced_polling = 0
+        errors: list[dict[str, str]] = []
+        for bid, item in targets:
+            apply_failed = item.get("status") == "needs_verification"
+            rec = self._reconcile_item_remote_status(
+                bid,
+                item,
+                apply_failed=apply_failed,
+                source_label="手动同步状态",
+            )
+            if rec["outcome"] == "error":
+                errors.append({"itemId": str(item.get("id") or ""), "error": self.app.redact(str(rec.get("error") or ""))[:240]})
+            elif rec["checked"]:
+                checked += 1
+                if rec["outcome"] == "published":
+                    synced_published += 1
+                elif rec["outcome"] == "polling":
+                    synced_polling += 1
+        return {
+            "productKey": pk,
+            "checked": checked,
+            "syncedPublished": synced_published,
+            "syncedPolling": synced_polling,
+            "errors": errors,
+            "productStatus": self.product_statuses().get(pk),
+        }
 
     def resume_platform_circuit(self, batch_id: str, platform: str) -> dict[str, Any]:
         """Reset a tripped per-platform risk circuit breaker and resume paused items."""
@@ -1491,7 +1556,7 @@ class PublishService:
         synced_published = 0
         errors: list[dict[str, str]] = []
         for item in targets:
-            rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=True)
+            rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=True, source_label="批量刷新状态")
             if rec["outcome"] == "error":
                 errors.append({"itemId": str(item.get("id") or ""), "error": self.app.redact(str(rec.get("error") or ""))[:240]})
             elif rec["checked"]:
@@ -1666,6 +1731,107 @@ class PublishService:
         for batch_id, item_id, mode in to_launch:
             target = self._run_item if mode == "execute" else self._poll_item
             threading.Thread(target=target, args=(batch_id, item_id), daemon=True).start()
+        self._maybe_launch_auto_reconcile(now)
+
+    def _pick_auto_reconcile_candidate(self, now: float) -> tuple[str, str] | None:
+        """Pick at most one recent failed/needs_verification item eligible for background Yixiaoer reconciliation."""
+        cooldown = max(0.0, self.auto_reconcile_cooldown)
+        cutoff = now - AUTO_RECONCILE_WINDOW_SECONDS
+        raw_candidates: list[tuple[str, str, str, str, float]] = []
+        if hasattr(self.app, "store") and hasattr(self.app.store, "reconcilable_failed_publish_items"):
+            raw_candidates = self.app.store.reconcilable_failed_publish_items(now, window_seconds=AUTO_RECONCILE_WINDOW_SECONDS)
+        else:
+            resolved_pairs: set[tuple[str, str]] = set()
+            all_batches = self.batches()
+            for batch in all_batches:
+                for item in batch.get("items") or []:
+                    st = item.get("status")
+                    if st == "published" or st in ACTIVE_ITEM_STATUSES:
+                        resolved_pairs.add((str(item.get("productKey") or ""), str(item.get("platform") or "")))
+            for batch in all_batches:
+                bid = str(batch.get("id") or "")
+                for item in batch.get("items") or []:
+                    st = item.get("status")
+                    pk = str(item.get("productKey") or "")
+                    plat = str(item.get("platform") or "")
+                    updated = float(item.get("updated") or item.get("created") or 0.0)
+                    if st in ("failed", "needs_verification") and updated >= cutoff and (pk, plat) not in resolved_pairs:
+                        raw_candidates.append((
+                            bid,
+                            str(item.get("id") or ""),
+                            pk,
+                            plat,
+                            updated,
+                        ))
+            raw_candidates.sort(key=lambda r: r[4], reverse=True)
+
+        if not raw_candidates:
+            return None
+
+        batch_cache: dict[str, dict[str, Any] | None] = {}
+        for bid, iid, _pk, _plat, updated in raw_candidates:
+            key = f"{bid}:{iid}"
+            if key in self._running_items:
+                continue
+            if cooldown > 0.0 and (now - updated) < cooldown:
+                continue
+            last_checked = self._item_auto_reconcile_at.get(key, 0.0)
+            if cooldown > 0.0 and (now - last_checked) < cooldown:
+                continue
+            if bid not in batch_cache:
+                batch_cache[bid] = self.read(self._batch_path(bid), None)
+            batch = batch_cache[bid]
+            if not batch:
+                continue
+            item = next((i for i in batch.get("items") or [] if i.get("id") == iid), None)
+            if not item or item.get("status") not in ("failed", "needs_verification"):
+                continue
+            if not collect_item_task_set_ids(item):
+                continue
+            return (bid, iid)
+        return None
+
+    def _maybe_launch_auto_reconcile(self, now: float) -> None:
+        if self.auto_reconcile_cooldown < 0 or not self.api_key():
+            return
+        chosen: tuple[str, str] | None = None
+        with self._dispatch_lock:
+            if self._auto_reconcile_running:
+                return
+            if self.auto_reconcile_global_interval > 0.0 and (now - self._last_auto_reconcile_at) < self.auto_reconcile_global_interval:
+                return
+            chosen = self._pick_auto_reconcile_candidate(now)
+            if not chosen:
+                return
+            bid, iid = chosen
+            key = f"{bid}:{iid}"
+            self._auto_reconcile_running = True
+            self._last_auto_reconcile_at = now
+            self._item_auto_reconcile_at[key] = now
+            self._running_items.add(key)
+        threading.Thread(target=self._auto_reconcile_item, args=chosen, daemon=True).start()
+
+    def _auto_reconcile_item(self, batch_id: str, item_id: str) -> None:
+        run_key = f"{batch_id}:{item_id}"
+        try:
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                return
+            item = next((i for i in batch.get("items") or [] if i.get("id") == item_id), None)
+            if not item or item.get("status") not in ("failed", "needs_verification"):
+                return
+            self._reconcile_item_remote_status(
+                batch_id,
+                item,
+                apply_failed=False,
+                source_label="后台自动对账",
+            )
+        except Exception:
+            pass
+        finally:
+            with self._dispatch_lock:
+                self._running_items.discard(run_key)
+                self._auto_reconcile_running = False
 
     def _update_item(
         self,
@@ -2019,7 +2185,45 @@ class PublishService:
             batch = self.read(self._batch_path(batch_id), {})
             item = next((i for i in batch.get("items") or [] if i["id"] == item_id), {})
             started = float(item.get("pollStartedAt") or item.get("updated") or now)
-            if now - started > POLL_TIMEOUT_SECONDS:
+            is_reviewing = bool(result.get("reviewing"))
+            if is_reviewing:
+                publish_id = str(result.get("publishId") or "").strip()
+                id_note = f"（作品 ID: {publish_id}）" if publish_id else ""
+                if now - started > REVIEW_POLL_TIMEOUT_SECONDS:
+                    updated_item = self._update_item(
+                        batch_id,
+                        item_id,
+                        status="published",
+                        step="已发布",
+                        message=f"已推送至平台（平台暂未回传公开链接，请以平台主页为准）{id_note}",
+                        remoteStatus=result.get("rawStatus") or "push:success",
+                        publishUrl=str(result.get("publishUrl") or ""),
+                        publishedAt=now,
+                        errorCategory="",
+                        errorLabel="",
+                        errorActionHint="",
+                        record_task_set_id=resolved_task_set_id,
+                        event=f"平台审核跟踪已满 45 分钟，作品已推送至平台{id_note}，自动归档为「已发布」",
+                        **extra_tid,
+                    )
+                    if updated_item:
+                        self._reset_risk_control_streak(batch_id, str(updated_item.get("platform") or ""))
+                else:
+                    entering_review = item.get("step") != "平台审核中"
+                    next_delay = REVIEW_POLL_INTERVAL_SECONDS if self.jitter else 0.0
+                    self._update_item(
+                        batch_id,
+                        item_id,
+                        status="polling",
+                        step="平台审核中",
+                        message=msg or f"已推送至平台，等待平台审核放出{id_note}",
+                        remoteStatus=result.get("rawStatus") or "push:success",
+                        nextPollAt=now + next_delay,
+                        record_task_set_id=resolved_task_set_id,
+                        event=f"已推送至平台，等待平台审核放出{id_note}" if entering_review else "",
+                        **extra_tid,
+                    )
+            elif now - started > POLL_TIMEOUT_SECONDS:
                 self._update_item(
                     batch_id,
                     item_id,
@@ -2038,7 +2242,7 @@ class PublishService:
                     step="等待平台确认",
                     message=msg or "等待平台回传最终发布结果…",
                     remoteStatus=result.get("rawStatus"),
-                    nextPollAt=now + POLL_INTERVAL_SECONDS,
+                    nextPollAt=now + (POLL_INTERVAL_SECONDS if self.jitter else 0.0),
                 )
 
     def _poll_item(self, batch_id: str, item_id: str) -> None:

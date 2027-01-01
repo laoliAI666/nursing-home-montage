@@ -459,7 +459,7 @@ function renderPagedWorkCard(item) {
       </div>`
     : `<div class="work-publish-top"><span class="publish-chip">删除中</span></div>`;
 
-  const badges = renderProductPublishBadges(item.pubInfo, true);
+  const badges = renderProductPublishBadges(item.pubInfo, true, item.key);
   const fakeTask = { id: item.taskId };
   const fakeProd = { index: item.index, title: item.title, deletionPending: item.deletionPending };
   const inlineTrigger = workPlayerTriggerAttrs(item, 'play-work-inline');
@@ -519,7 +519,7 @@ function renderPagedWorkRow(item) {
     : renderProductPublishStatusChip(item.pubInfo);
   const platformsHtml = item.deletionPending
     ? '<span class="work-list-empty">—</span>'
-    : renderProductPublishPlatformChips(item.pubInfo);
+    : renderProductPublishPlatformChips(item.pubInfo, item.key);
   const metaText = `${item.institutionName || ''} · ${item.personName || ''}`.replace(/^\s*·\s*|\s*·\s*$/g, '');
 
   const platformsEmpty = platformsHtml.includes('work-list-empty');
@@ -1314,7 +1314,7 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
           <small>${visText} · ${it.channel === 'cloud' ? '云发布' : '本机'}${it.attempts ? ` · 第 ${it.attempts} 次尝试` : ''}</small>
         </div>
         <div class="pub-modal-plat-status">
-          <span class="publish-chip ${publishChipClass(it.status)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
+          <span class="publish-chip ${publishChipClass(it.status, it)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
           <small class="subtle">${dateText(it.publishedAt || it.updated)} · ${it.publishedAt ? '已发布' : '最近更新'}</small>
         </div>
       </div>
@@ -1422,7 +1422,7 @@ function openPublishEventLogModal(batchId, item) {
     <div class="ui-confirm-body">
       <div class="pub-log-meta-head">
         <span>作品：<strong>${E(item.title || '')}</strong></span>
-        <span class="publish-chip ${publishChipClass(item.status)}">${E(stepText)}</span>
+        <span class="publish-chip ${publishChipClass(item.status, item)}">${E(stepText)}</span>
       </div>
       ${item.message ? `<div class="pub-modal-plat-msg ${msgCls}" style="margin-bottom:14px"><p>${E(item.message)}</p><button type="button" class="text-button pub-copy-msg-btn" data-action="publish-copy-text" data-copy-text="${E(item.message)}" data-copy-label="状态说明">${icon('copy')} 复制全文</button></div>` : ''}
       ${item.taskSetId ? `<p class="subtle" style="margin:0 0 12px">远端单号：<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(item.taskSetId)}">${icon('copy')} ${E(item.taskSetId)}</button></p>` : ''}
@@ -1746,15 +1746,18 @@ function paintPublishBatchDetail() {
       const metaSub = [w.institutionName || '未关联机构', w.personName, durText].filter(Boolean).join(' · ');
 
       const platChips = (w.items || []).map(it => {
+        const reviewing = typeof isPublishItemReviewing === 'function' && isPublishItemReviewing(it);
         const sym = it.status === 'published'
           ? '✓'
           : it.status === 'failed'
             ? '失败'
             : it.status === 'needs_verification'
               ? '待核实'
-              : (PUBLISH_STATUS_TEXT[it.status] || it.step || it.status);
+              : reviewing
+                ? '审核中'
+                : (PUBLISH_STATUS_TEXT[it.status] || it.step || it.status);
         const titleTip = `点击查看 ${it.platformName}（${it.accountName || it.accountId}）详情`;
-        return `<button type="button" class="publish-chip is-clickable ${publishChipClass(it.status)}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(it.id)}" title="${E(titleTip)}">${E(it.platformName)} ${E(sym)}</button>`;
+        return `<button type="button" class="publish-chip is-clickable ${publishChipClass(it.status, it)}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(it.id)}" title="${E(titleTip)}">${E(it.platformName)} ${E(sym)}</button>`;
       }).join('');
 
       const overallLabel = w.overall === 'published'
@@ -1884,7 +1887,7 @@ function paintPublishBatchDetail() {
           </div>
         </td>
         <td data-label="当前状态">
-          <span class="publish-chip ${publishChipClass(it.status)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
+          <span class="publish-chip ${publishChipClass(it.status, it)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
         </td>
         <td data-label="进度说明 / 单号">
           ${itMsgHtml}

@@ -291,7 +291,8 @@ def parse_details_status(payload: dict[str, Any], account_id: str = "") -> dict[
             err_texts.append(v.strip())
     stage_status = str(target.get("stageStatus") or "").strip().lower()
     stage_name = str(target.get("stages") or "").strip().lower()
-    publish_id = str(target.get("publishId") or target.get("documentId") or "").strip()
+    document_id = str(target.get("documentId") or "").strip()
+    publish_id = str(target.get("publishId") or document_id or "").strip()
     upload_progress = target.get("uploadProgress")
     raw_status = next(
         (target.get(k) for k in ("stageStatus", "publishStatus", "taskStatus", "queryStatus", "status", "state") if target.get(k) is not None),
@@ -323,10 +324,22 @@ def parse_details_status(payload: dict[str, Any], account_id: str = "") -> dict[
             "publishId": publish_id,
         }
 
-    # 2. Yixiaoer v3.2+ stageStatus + stages / publishId structure
-    terminal_stages = ("", "success", "push", "publish", "published", "done", "finish", "finished", "complete", "completed", "draft")
+    # 2. Yixiaoer v3.2+ stageStatus + stages / publishId / documentId / openUrl structure
+    # Note: stages="push" + stageStatus="success" with empty openUrl & documentId means the video
+    # has been pushed to the target platform's creator backend and is still under platform audit/transcoding.
+    terminal_stages = ("", "success", "publish", "published", "done", "finish", "finished", "complete", "completed", "draft")
     if stage_status in ("success", "succeeded", "published", "done", "completed"):
-        if stage_name in terminal_stages or publish_id or publish_url:
+        if stage_name == "push" and not publish_url and not document_id:
+            id_note = f"（作品 ID: {publish_id}）" if publish_id else ""
+            return {
+                "state": "polling",
+                "reviewing": True,
+                "message": f"已推送至平台，等待平台审核放出{id_note}",
+                "rawStatus": "push:success",
+                "publishUrl": "",
+                "publishId": publish_id,
+            }
+        if stage_name in terminal_stages or publish_id or publish_url or document_id:
             id_note = f"（作品 ID: {publish_id}）" if publish_id else ""
             return {
                 "state": "published",
