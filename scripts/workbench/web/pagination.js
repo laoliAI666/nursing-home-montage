@@ -40,9 +40,6 @@ const pagerState = {
     sortBy: 'order',
     sortOrder: 'asc',
     selected: new Set(),
-    expandedWorks: new Set(),
-    highlightItemId: '',
-    autoExpandedBatchId: '',
     data: null,
     seq: 0,
   },
@@ -1045,14 +1042,14 @@ function paintPublishBatchesPaginated() {
   host.innerHTML = `${bulkBarHtml}<div class="pub-table-wrap">
     <table class="pub-table pub-batch-table" aria-label="发布批次列表">
       <colgroup>
-        <col style="width:42px">
-        <col style="width:27%">
+        <col style="width:44px">
+        <col style="width:25%">
         <col style="width:16%">
-        <col style="width:10%">
-        <col style="width:10%">
-        <col style="width:14%">
-        <col style="width:12%">
-        <col style="width:218px">
+        <col style="width:96px">
+        <col style="width:112px">
+        <col>
+        <col style="width:132px">
+        <col style="width:214px">
       </colgroup>
       <thead>
         <tr>
@@ -1184,8 +1181,207 @@ function renderPublishBatchListPage() {
 }
 
 // ---- Level 2: Single Batch Detail (#publish/<batchId>) ----
+let activePublishWorkModal = null;
+let activeMsgPopover = null;
+let msgPopoverShowTimer = null;
+let msgPopoverHideTimer = null;
+
+function hidePublishMsgPopover(immediate = false) {
+  clearTimeout(msgPopoverShowTimer);
+  clearTimeout(msgPopoverHideTimer);
+  const remove = () => {
+    if (activeMsgPopover) {
+      activeMsgPopover.remove();
+      activeMsgPopover = null;
+    }
+  };
+  if (immediate) remove();
+  else msgPopoverHideTimer = setTimeout(remove, 160);
+}
+
+function showPublishMsgPopover(anchor) {
+  const fullMsg = anchor?.dataset?.fullMsg || '';
+  if (!fullMsg || fullMsg === '—') return;
+  clearTimeout(msgPopoverHideTimer);
+  clearTimeout(msgPopoverShowTimer);
+  msgPopoverShowTimer = setTimeout(() => {
+    if (!anchor.isConnected) return;
+    hidePublishMsgPopover(true);
+    const title = anchor.dataset.msgTitle || '进度与异常详情';
+    const tone = anchor.dataset.msgTone || '';
+    const pop = document.createElement('div');
+    pop.className = `pub-msg-popover ${tone}`;
+    pop.setAttribute('role', 'tooltip');
+    pop.innerHTML = `<div class="pub-msg-popover-head"><strong>${E(title)}</strong><span>点击行内文字查看详情</span></div><div class="pub-msg-popover-body">${E(fullMsg)}</div>`;
+    pop.addEventListener('mouseenter', () => clearTimeout(msgPopoverHideTimer));
+    pop.addEventListener('mouseleave', () => hidePublishMsgPopover(false));
+    document.body.append(pop);
+    activeMsgPopover = pop;
+
+    const r = anchor.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const margin = 12;
+    let left = Math.max(margin, Math.min(r.left, window.innerWidth - pr.width - margin));
+    let top = r.bottom + 8;
+    if (top + pr.height > window.innerHeight - margin && r.top - pr.height - 8 > margin) {
+      top = r.top - pr.height - 8;
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    pop.classList.add('is-visible');
+  }, 120);
+}
+
+document.addEventListener('mouseover', e => {
+  const trigger = e.target.closest('.pub-msg-trigger');
+  if (trigger) showPublishMsgPopover(trigger);
+});
+document.addEventListener('mouseout', e => {
+  const trigger = e.target.closest('.pub-msg-trigger');
+  if (trigger && (!e.relatedTarget || (!trigger.contains(e.relatedTarget) && !activeMsgPopover?.contains(e.relatedTarget)))) {
+    hidePublishMsgPopover(false);
+  }
+});
+document.addEventListener('scroll', () => hidePublishMsgPopover(true), true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') hidePublishMsgPopover(true); });
+
+function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsSet) {
+  const canUpdate = !window.hasPerm || window.hasPerm('publish.update');
+  const durText = typeof formatVideoDuration === 'function' ? formatVideoDuration(work.duration) : '';
+  const metaSub = [work.institutionName || '未关联机构', work.personName, durText].filter(Boolean).join(' · ');
+
+  const summaryBar = `<div class="pub-modal-work-summary">
+    <div class="pub-modal-work-meta">
+      <strong>#${Number(work.order || 0)} ${E(work.title || '')}</strong>
+      <span>${E(metaSub)} · 已发布 ${work.published} / ${work.total}${work.failed ? ` · 失败 ${work.failed}` : ''}${work.needsVerification ? ` · 待核实 ${work.needsVerification}` : ''}</span>
+    </div>
+    <div class="pub-modal-work-actions">
+      ${canUpdate && work.failed > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-retry-work" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}">${icon('retry')} 重试失败 (${work.failed})</button>` : ''}
+      ${canUpdate && work.refreshableCount > 0 ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-refresh-work" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}">${icon('retry')} 刷新状态</button>` : ''}
+    </div>
+  </div>`;
+
+  const cardsHtml = (work.items || []).map(it => {
+    const isHi = Boolean(highlightItemId && it.id === highlightItemId);
+    const visText = it.visibility === 'private' ? (it.platform === 'channels' ? '草稿/私密' : '私密') : '公开';
+    const stepText = it.step || PUBLISH_STATUS_TEXT[it.status] || it.status;
+    const active = PUBLISH_ACTIVE_STATUSES.includes(it.status);
+    const published = it.status === 'published';
+    const failed = it.status === 'failed';
+    const needsVerify = it.status === 'needs_verification';
+    const msgCls = failed ? 'is-error' : needsVerify ? 'is-verify' : '';
+    const events = it.events || [];
+    const logsOpen = openLogsSet.has(it.id);
+
+    const logsHtml = logsOpen
+      ? `<div class="pub-modal-inline-logs">
+          ${events.length
+            ? `<ul class="pub-event-list">${[...events].reverse().map(ev =>
+                `<li class="${E(ev.kind || 'info')}"><time>${dateText(ev.time)}</time><span>${E(ev.message)}</span></li>`
+              ).join('')}</ul>`
+            : '<p class="subtle" style="margin:0">暂无执行记录。</p>'}
+        </div>`
+      : '';
+
+    return `<article class="pub-modal-plat-card ${isHi ? 'is-highlight' : ''}" data-modal-item-id="${E(it.id)}">
+      <div class="pub-modal-plat-head">
+        <div class="pub-sub-account">
+          <strong>${E(it.platformName)} · ${E(it.accountName || it.accountId)}</strong>
+          <small>${visText} · ${it.channel === 'cloud' ? '云发布' : '本机'}${it.attempts ? ` · 第 ${it.attempts} 次尝试` : ''}</small>
+        </div>
+        <div class="pub-modal-plat-status">
+          <span class="publish-chip ${publishChipClass(it.status)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
+          <small class="subtle">${dateText(it.publishedAt || it.updated)} · ${it.publishedAt ? '已发布' : '最近更新'}</small>
+        </div>
+      </div>
+      <div class="pub-modal-plat-msg ${msgCls}">
+        <p>${E(it.message || '暂无状态说明')}</p>
+        ${it.message ? `<button type="button" class="text-button pub-copy-msg-btn" data-action="publish-copy-text" data-copy-text="${E(it.message)}" data-copy-label="状态说明">${icon('copy')} 复制</button>` : ''}
+      </div>
+      <div class="pub-modal-plat-foot">
+        <div>
+          ${it.taskSetId ? `<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(it.taskSetId)}" title="点击复制远端单号">${icon('copy')} 单号：${E(it.taskSetId)}</button>` : '<span class="subtle">暂无远端任务单号</span>'}
+        </div>
+        <div class="pub-row-actions">
+          ${it.publishUrl ? `<a class="text-button" href="${E(it.publishUrl)}" target="_blank" rel="noopener">查看作品 ${icon('arrow-up-right')}</a>` : ''}
+          ${canUpdate && it.taskSetId && !published ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-refresh-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
+          ${canUpdate && failed ? `<button type="button" class="primary pub-btn-xs" data-action="publish-retry-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">重试</button>` : ''}
+          ${canUpdate && needsVerify ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-confirm-submitted" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-task-set-id="${E(it.taskSetId || '')}">填单号 / 标已发</button><button type="button" class="danger-button pub-btn-xs" data-action="publish-force-retry" data-batch="${E(batchId)}" data-item="${E(it.id)}">强制重发</button>` : ''}
+          <button type="button" class="text-button" data-action="publish-modal-toggle-log" data-item="${E(it.id)}">${icon('text')} ${logsOpen ? '收起日志' : `日志 (${events.length})`}</button>
+        </div>
+      </div>
+      ${logsHtml}
+    </article>`;
+  }).join('');
+
+  return `${summaryBar}<div class="pub-modal-plat-list">${cardsHtml}</div>`;
+}
+
+function openPublishWorkDetailModal(batchId, work, highlightItemId = '') {
+  hidePublishMsgPopover(true);
+  if (activePublishWorkModal?.dialog) {
+    if (activePublishWorkModal.dialog.open) activePublishWorkModal.dialog.close();
+    activePublishWorkModal.dialog.remove();
+    activePublishWorkModal = null;
+  }
+  const openLogs = new Set();
+  const d = document.createElement('dialog');
+  d.className = 'ui-confirm-dialog pub-work-detail-dialog';
+  d.innerHTML = `<div class="ui-confirm-inner">
+    <div class="ui-confirm-head">
+      <h2>作品平台分发详情（${(work.items || []).length} 个平台）</h2>
+      <button type="button" class="ui-confirm-close" data-close aria-label="关闭">${icon('close')}</button>
+    </div>
+    <div class="ui-confirm-body" data-work-modal-body>${renderPublishWorkModalContent(batchId, work, highlightItemId, openLogs)}</div>
+    <div class="ui-confirm-foot">
+      <button type="button" class="secondary" data-close>关闭</button>
+    </div>
+  </div>`;
+  document.body.append(d);
+  activePublishWorkModal = { dialog: d, batchId, productKey: work.productKey, highlightItemId, openLogs };
+
+  const close = () => {
+    if (d.open) d.close();
+    d.remove();
+    if (activePublishWorkModal?.dialog === d) activePublishWorkModal = null;
+  };
+  d.addEventListener('click', ev => { if (ev.target === d) close(); });
+  d.addEventListener('cancel', () => {
+    if (activePublishWorkModal?.dialog === d) activePublishWorkModal = null;
+    d.remove();
+  });
+  d.querySelectorAll('[data-close]').forEach(b => { b.onclick = close; });
+  d.showModal();
+  if (typeof window.applyPagePermissions === 'function') window.applyPagePermissions();
+  if (highlightItemId) {
+    const targetCard = d.querySelector(`[data-modal-item-id="${CSS.escape(highlightItemId)}"]`);
+    targetCard?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+}
+
+function syncActivePublishWorkModal() {
+  if (!activePublishWorkModal || !activePublishWorkModal.dialog?.isConnected) return;
+  const dp = pagerState.publishDetail;
+  if (dp.mode !== 'works' || dp.batchId !== activePublishWorkModal.batchId) return;
+  const work = (dp.data?.items || []).find(w => w.productKey === activePublishWorkModal.productKey);
+  if (!work) return;
+  const body = activePublishWorkModal.dialog.querySelector('[data-work-modal-body]');
+  if (body) {
+    body.innerHTML = renderPublishWorkModalContent(
+      activePublishWorkModal.batchId,
+      work,
+      activePublishWorkModal.highlightItemId,
+      activePublishWorkModal.openLogs
+    );
+    if (typeof window.applyPagePermissions === 'function') window.applyPagePermissions();
+  }
+}
+
 function openPublishEventLogModal(batchId, item) {
+  hidePublishMsgPopover(true);
   const events = item?.events || [];
+  const stepText = item.step || PUBLISH_STATUS_TEXT[item.status] || item.status;
+  const msgCls = item.status === 'failed' ? 'is-error' : item.status === 'needs_verification' ? 'is-verify' : '';
   const listHtml = events.length
     ? `<ul class="pub-event-list">${[...events].reverse().map(ev =>
         `<li class="${E(ev.kind || 'info')}"><time>${dateText(ev.time)}</time><span>${E(ev.message)}</span></li>`
@@ -1195,11 +1391,17 @@ function openPublishEventLogModal(batchId, item) {
   d.className = 'ui-confirm-dialog pub-log-dialog';
   d.innerHTML = `<div class="ui-confirm-inner">
     <div class="ui-confirm-head">
-      <h2>执行记录 · ${E(item.platformName || item.platform)}（${E(item.accountName || item.accountId)}）</h2>
+      <h2>发布详情与日志 · ${E(item.platformName || item.platform)}（${E(item.accountName || item.accountId)}）</h2>
       <button type="button" class="ui-confirm-close" data-close aria-label="关闭">${icon('close')}</button>
     </div>
     <div class="ui-confirm-body">
-      <p class="subtle" style="margin:0 0 12px">作品：<strong>${E(item.title || '')}</strong>${item.taskSetId ? ` · 远端单号 <code class="pub-id-code">${E(item.taskSetId)}</code>` : ''}</p>
+      <div class="pub-log-meta-head">
+        <span>作品：<strong>${E(item.title || '')}</strong></span>
+        <span class="publish-chip ${publishChipClass(item.status)}">${E(stepText)}</span>
+      </div>
+      ${item.message ? `<div class="pub-modal-plat-msg ${msgCls}" style="margin-bottom:14px"><p>${E(item.message)}</p><button type="button" class="text-button pub-copy-msg-btn" data-action="publish-copy-text" data-copy-text="${E(item.message)}" data-copy-label="状态说明">${icon('copy')} 复制全文</button></div>` : ''}
+      ${item.taskSetId ? `<p class="subtle" style="margin:0 0 12px">远端单号：<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(item.taskSetId)}">${icon('copy')} ${E(item.taskSetId)}</button></p>` : ''}
+      <div class="pub-log-section-title">执行时间线（${events.length} 条）</div>
       ${listHtml}
     </div>
     <div class="ui-confirm-foot">
@@ -1284,15 +1486,9 @@ async function loadPublishBatchDetail(resetPage = false) {
     if (seq !== dp.seq) return;
     dp.data = data;
     dp.page = data.page;
-    // Auto-expand first anomaly/active work once when opening a batch for the first time
-    if (dp.mode === 'works' && dp.autoExpandedBatchId !== dp.batchId) {
-      dp.autoExpandedBatchId = dp.batchId;
-      dp.expandedWorks.clear();
-      const firstHit = (data.items || []).find(w => (w.failed || 0) > 0 || (w.needsVerification || 0) > 0 || (w.active || 0) > 0);
-      if (firstHit) dp.expandedWorks.add(firstHit.productKey);
-    }
     if (route === 'publish' && selectedPublishBatchId === dp.batchId) {
       paintPublishBatchDetail();
+      syncActivePublishWorkModal();
     }
   } catch (err) {
     if (route === 'publish' && selectedPublishBatchId === dp.batchId) {
@@ -1501,7 +1697,6 @@ function paintPublishBatchDetail() {
     const pageAllChecked = rows.length > 0 && rows.every(w => dp.selected.has(w.productKey));
     const bodyHtml = rows.map(w => {
       const isSel = dp.selected.has(w.productKey);
-      const isExp = dp.expandedWorks.has(w.productKey);
       const coverSrc = w.coverThumb || w.cover || w.coverUrl || '';
       const mediaAttrs = publishDetailMediaAttrs(w, batch.id);
       const durText = typeof formatVideoDuration === 'function' ? formatVideoDuration(w.duration) : '';
@@ -1515,8 +1710,8 @@ function paintPublishBatchDetail() {
             : it.status === 'needs_verification'
               ? '待核实'
               : (PUBLISH_STATUS_TEXT[it.status] || it.step || it.status);
-        const titleTip = `${it.platformName} · ${it.accountName || it.accountId}：${it.message || ''}`;
-        return `<button type="button" class="publish-chip is-clickable ${publishChipClass(it.status)}" data-action="publish-toggle-work" data-product-key="${E(w.productKey)}" data-highlight-item="${E(it.id)}" title="${E(titleTip)}">${E(it.platformName)} ${E(sym)}</button>`;
+        const titleTip = `点击查看 ${it.platformName}（${it.accountName || it.accountId}）详情`;
+        return `<button type="button" class="publish-chip is-clickable ${publishChipClass(it.status)}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(it.id)}" title="${E(titleTip)}">${E(it.platformName)} ${E(sym)}</button>`;
       }).join('');
 
       const overallLabel = w.overall === 'published'
@@ -1529,8 +1724,18 @@ function paintPublishBatchDetail() {
               ? '待核实'
               : '发布失败';
       const msgCls = w.highlightStatus === 'failed' ? 'is-error' : w.highlightStatus === 'needs_verification' ? 'is-verify' : '';
+      const focusItem = (w.items || []).find(x => x.status === 'needs_verification')
+        || (w.items || []).find(x => x.status === 'failed')
+        || (w.items || []).find(x => PUBLISH_ACTIVE_STATUSES.includes(x.status))
+        || (w.items || [])[0];
+      const msgTitle = focusItem
+        ? `${focusItem.platformName} · ${focusItem.step || PUBLISH_STATUS_TEXT[focusItem.status] || focusItem.status}`
+        : '最新状态说明';
+      const msgHtml = w.highlightMessage
+        ? `<button type="button" class="pub-msg-trigger pub-msg-line ${msgCls}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(focusItem?.id || '')}" data-full-msg="${E(w.highlightMessage)}" data-msg-title="${E(msgTitle)}" data-msg-tone="${E(msgCls)}">${E(w.highlightMessage)}</button>`
+        : '<span class="subtle">—</span>';
 
-      const mainRow = `<tr class="pub-main-row ${isSel ? 'is-selected' : ''} ${isExp ? 'is-expanded' : ''}">
+      return `<tr class="pub-main-row ${isSel ? 'is-selected' : ''}">
         <td class="pub-col-check"><input type="checkbox" class="pub-row-check" data-publish-detail-check="${E(w.productKey)}" ${isSel ? 'checked' : ''} aria-label="勾选作品 ${E(w.title)}"></td>
         <td data-label="作品信息">
           <div class="pub-work-cell">
@@ -1548,9 +1753,7 @@ function paintPublishBatchDetail() {
         <td data-label="发布状态">
           <span class="publish-chip ${publishChipClass(w.overall)}">${w.active > 0 ? cleanupSpinner() : ''}${E(overallLabel)} · ${w.published}/${w.total}</span>
         </td>
-        <td data-label="最新进度 / 异常">
-          <div class="pub-msg-line ${msgCls}" title="${E(w.highlightMessage || '')}">${E(w.highlightMessage || '—')}</div>
-        </td>
+        <td data-label="最新进度 / 异常">${msgHtml}</td>
         <td data-label="最近更新">
           <div class="pub-time-cell">
             <strong>${dateText(w.updated)}</strong>
@@ -1561,56 +1764,28 @@ function paintPublishBatchDetail() {
           <div class="pub-row-actions">
             ${canUpdate && w.failed > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-retry-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">重试失败</button>` : ''}
             ${canUpdate && w.refreshableCount > 0 && w.failed === 0 ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-refresh-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">刷新</button>` : ''}
-            <button type="button" class="secondary pub-btn-sm" data-action="publish-toggle-work" data-product-key="${E(w.productKey)}">${isExp ? '收起' : `明细 (${w.total})`} ${icon(isExp ? 'chevron-up' : 'chevron-down')}</button>
+            <button type="button" class="secondary pub-btn-sm" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}">明细 (${w.total})</button>
           </div>
         </td>
       </tr>`;
-
-      const expRow = isExp
-        ? `<tr class="pub-expand-row"><td colspan="7"><div class="pub-sub-platform-box">${(w.items || []).map(it => {
-            const isHi = dp.highlightItemId === it.id;
-            const visText = it.visibility === 'private' ? (it.platform === 'channels' ? '草稿/私密' : '私密') : '公开';
-            const stepText = it.step || PUBLISH_STATUS_TEXT[it.status] || it.status;
-            const active = PUBLISH_ACTIVE_STATUSES.includes(it.status);
-            const itMsgCls = it.status === 'failed' ? 'is-error' : it.status === 'needs_verification' ? 'is-verify' : '';
-            return `<div class="pub-sub-platform-row ${isHi ? 'is-highlight' : ''}">
-              <div class="pub-sub-account">
-                <strong>${E(it.platformName)} · ${E(it.accountName || it.accountId)}</strong>
-                <small>${visText} · ${it.channel === 'cloud' ? '云发布' : '本机'}${it.attempts ? ` · 第 ${it.attempts} 次` : ''}</small>
-              </div>
-              <div><span class="publish-chip ${publishChipClass(it.status)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span></div>
-              <div style="min-width:0">
-                <div class="pub-msg-line ${itMsgCls}" title="${E(it.message || '')}">${E(it.message || '—')}</div>
-                ${it.taskSetId ? `<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(it.taskSetId)}" title="点击复制远端单号">${icon('copy')} ${E(it.taskSetId)}</button>` : ''}
-              </div>
-              <div class="pub-time-cell">
-                <strong>${dateText(it.publishedAt || it.updated)}</strong>
-                <span>${it.publishedAt ? '已发布' : '最近更新'}</span>
-              </div>
-              ${renderPlatformItemActions(it)}
-            </div>`;
-          }).join('')}</div></td></tr>`
-        : '';
-
-      return mainRow + expRow;
     }).join('');
 
     tableHtml = `<div class="pub-table-wrap">
       <table class="pub-table pub-works-table" aria-label="本批次作品列表">
         <colgroup>
-          <col style="width:42px">
-          <col style="width:25%">
-          <col style="width:21%">
-          <col style="width:13%">
-          <col style="width:18%">
-          <col style="width:10%">
-          <col style="width:212px">
+          <col style="width:44px">
+          <col style="width:27%">
+          <col style="width:17%">
+          <col style="width:120px">
+          <col>
+          <col style="width:108px">
+          <col style="width:188px">
         </colgroup>
         <thead>
           <tr>
             <th><input type="checkbox" class="pub-row-check" data-publish-detail-check-all ${pageAllChecked ? 'checked' : ''} aria-label="全选本页作品"></th>
             <th>${pubSortHeaderHtml('作品信息', 'title', dp.sortBy, dp.sortOrder, 'publish-detail-sort')}</th>
-            <th>本批平台分发状态（点击展开）</th>
+            <th>平台分发状态（点击查看）</th>
             <th>${pubSortHeaderHtml('发布状态', 'status', dp.sortBy, dp.sortOrder, 'publish-detail-sort')}</th>
             <th>最新进度 / 异常摘要</th>
             <th>${pubSortHeaderHtml('最近更新', 'updated', dp.sortBy, dp.sortOrder, 'publish-detail-sort')}</th>
@@ -1631,6 +1806,10 @@ function paintPublishBatchDetail() {
       const active = PUBLISH_ACTIVE_STATUSES.includes(it.status);
       const itMsgCls = it.status === 'failed' ? 'is-error' : it.status === 'needs_verification' ? 'is-verify' : '';
       const metaSub = [it.institutionName || '未关联机构', it.personName].filter(Boolean).join(' · ');
+      const msgTitle = `${it.platformName} · ${stepText}`;
+      const itMsgHtml = it.message
+        ? `<button type="button" class="pub-msg-trigger pub-msg-line ${itMsgCls}" data-action="publish-view-log" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-full-msg="${E(it.message)}" data-msg-title="${E(msgTitle)}" data-msg-tone="${E(itMsgCls)}">${E(it.message)}</button>`
+        : '<span class="subtle">—</span>';
 
       return `<tr class="pub-main-row ${isSel ? 'is-selected' : ''}">
         <td class="pub-col-check"><input type="checkbox" class="pub-row-check" data-publish-detail-check="${E(it.id)}" ${isSel ? 'checked' : ''} aria-label="勾选 ${E(it.title)}"></td>
@@ -1656,7 +1835,7 @@ function paintPublishBatchDetail() {
           <span class="publish-chip ${publishChipClass(it.status)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
         </td>
         <td data-label="进度说明 / 单号">
-          <div class="pub-msg-line ${itMsgCls}" title="${E(it.message || '')}">${E(it.message || '—')}</div>
+          ${itMsgHtml}
           ${it.taskSetId ? `<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(it.taskSetId)}" title="点击复制远端单号">${icon('copy')} ${E(it.taskSetId)}</button>` : ''}
         </td>
         <td data-label="更新时间">
@@ -1672,13 +1851,13 @@ function paintPublishBatchDetail() {
     tableHtml = `<div class="pub-table-wrap">
       <table class="pub-table pub-items-table" aria-label="本批次平台发布明细">
         <colgroup>
-          <col style="width:42px">
+          <col style="width:44px">
           <col style="width:24%">
           <col style="width:15%">
-          <col style="width:14%">
-          <col style="width:21%">
-          <col style="width:10%">
-          <col style="width:236px">
+          <col style="width:136px">
+          <col>
+          <col style="width:108px">
+          <col style="width:228px">
         </colgroup>
         <thead>
           <tr>
@@ -1711,9 +1890,6 @@ function renderPublishBatchDetailPage(batchId) {
     dp.sortBy = 'order';
     dp.sortOrder = 'asc';
     dp.selected.clear();
-    dp.expandedWorks.clear();
-    dp.highlightItemId = '';
-    dp.autoExpandedBatchId = '';
     dp.data = null;
   }
   const isWorksMode = dp.mode === 'works';
@@ -1741,7 +1917,7 @@ function renderPublishBatchDetailPage(batchId) {
       </div>
     </div>
     <div class="page-tools paged-tools pub-toolbar">
-      <label class="search-field">${icon('search')}<input type="search" id="publish-detail-search" aria-label="搜索作品标题、机构、数字人、平台账号或任务单号" placeholder="搜索作品标题、机构、数字人、平台账号或任务单号" value="${E(dp.q)}"></label>
+      <label class="search-field">${icon('search')}<input type="search" id="publish-detail-search" aria-label="搜索作品标题、机构、数字人、账号或单号" placeholder="搜索作品标题、机构、数字人、账号或单号" value="${E(dp.q)}"></label>
       <div class="paged-filters pub-filters">
         <select class="institution-filter" id="publish-detail-platform" data-search="false" aria-label="按平台筛选"><option value="">全部平台</option></select>
         <select class="institution-filter" id="publish-detail-person" aria-label="按数字人筛选"><option value="">全部数字人</option></select>
@@ -2127,20 +2303,30 @@ document.addEventListener('click', async e => {
     paintPublishBatchDetail();
     return;
   }
-  if (action === 'publish-toggle-work') {
+  if (action === 'publish-open-work-modal') {
     const pk = btn.dataset.productKey || '';
     const hi = btn.dataset.highlightItem || '';
     const dp = pagerState.publishDetail;
-    if (hi) {
-      dp.expandedWorks.add(pk);
-      dp.highlightItemId = hi;
-    } else if (dp.expandedWorks.has(pk)) {
-      dp.expandedWorks.delete(pk);
-      dp.highlightItemId = '';
-    } else {
-      dp.expandedWorks.add(pk);
+    const work = (dp.data?.items || []).find(w => w.productKey === pk);
+    if (work) openPublishWorkDetailModal(dp.batchId, work, hi);
+    return;
+  }
+  if (action === 'publish-modal-toggle-log') {
+    const iid = btn.dataset.item || '';
+    if (activePublishWorkModal && iid) {
+      if (activePublishWorkModal.openLogs.has(iid)) activePublishWorkModal.openLogs.delete(iid);
+      else activePublishWorkModal.openLogs.add(iid);
+      syncActivePublishWorkModal();
     }
-    paintPublishBatchDetail();
+    return;
+  }
+  if (action === 'publish-copy-text') {
+    const text = btn.dataset.copyText || '';
+    const lbl = btn.dataset.copyLabel || '内容';
+    if (text) {
+      if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+      notify(`已复制${lbl}`);
+    }
     return;
   }
   if (action === 'publish-retry-work') {

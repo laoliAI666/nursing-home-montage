@@ -1327,18 +1327,6 @@
     width: 100%;
   }
 
-  .pub-table tbody tr.pub-expand-row {
-    display: block !important;
-    margin-top: -6px !important;
-  }
-
-  .pub-table tbody tr.pub-expand-row td {
-    display: block !important;
-    padding: 0 !important;
-    background: transparent !important;
-    border: 0 !important;
-  }
-
   .pub-filters > *,
   .pub-filters .institution-filter,
   .pub-filters .field-select {
