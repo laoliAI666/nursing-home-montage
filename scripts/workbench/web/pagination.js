@@ -764,7 +764,7 @@ renderWorks = function () {
 
   main.innerHTML = `${heading('成品库', '视频完成即自动归档入库；平铺点封面原地播放，列表点标题弹窗播放，支持修改封面与一键分发。', `<a class="secondary" href="#publish">${icon('send')} 发布任务</a>`)}
     <div class="filter-tabs" role="group" aria-label="按发布状态筛选成品">
-      ${[['all', '全部成品'], ['unpublished', '待发布'], ['publishing', '发布中'], ['published', '已发布']].map(([id, label]) =>
+      ${[['all', '全部成品'], ['unpublished', '待发布'], ['scheduled', '已定时'], ['publishing', '发布中'], ['published', '已发布']].map(([id, label]) =>
         `<button type="button" data-action="works-publish-filter-paged" data-filter="${id}" class="${st.publishStatus === id ? 'active' : ''}" aria-pressed="${st.publishStatus === id}">${label}</button>`
       ).join('')}
     </div>
@@ -801,6 +801,8 @@ renderWorks = function () {
 // 3. Publish Tasks Page (#publish & #publish/<batchId>) — Two-level Paginated & Sortable Tables
 // =========================================================================
 const PUBLISH_BATCH_STATUS_TEXT = {
+  scheduled: '定时待发',
+  cancelled: '已取消',
   queued: '排队中',
   running: '发布中',
   published: '全部已发布',
@@ -839,11 +841,28 @@ function syncPublishToolbarSelect(selector, value) {
   if (el && el.value !== value) el.value = value;
 }
 
+function renderScheduledOfflineWarningHtml(summary) {
+  const list = summary?.scheduledOfflineAccounts || [];
+  if (!list.length) return '';
+  const names = list.slice(0, 4).map(a => `${a.platformName || a.platform}「${a.accountName || a.accountId}」(${a.count} 条)`).join('、');
+  const more = list.length > 4 ? ` 等 ${list.length} 个账号` : '';
+  return `<div class="pub-circuit-banner pub-schedule-offline-warn" role="alert" style="margin:0 0 16px">
+    <div class="pub-circuit-banner-text">
+      <strong>定时发布账号离线预警</strong>
+      <span>以下账号有尚未触发的定时任务，但当前登录已过期：${E(names)}${more}。请提前在蚁小二扫码续期并点「同步账号」，以免到点发布失败。</span>
+    </div>
+    <button type="button" class="secondary pub-btn-sm" data-action="publish-sync-page">${icon('retry')} 同步账号状态</button>
+  </div>`;
+}
+
 function updatePublishBatchKpisAndTabs(data) {
   const st = pagerState.publish;
   const summary = data?.summary || {};
   const totalItems = Number(summary.totalItems || 0);
   const activeItems = Number(summary.activeItems || 0);
+  const scheduledItems = Number(summary.scheduledItems || 0);
+  const scheduledBatches = Number(summary.scheduledBatches || 0);
+  const nextScheduledAt = summary.nextScheduledAt || null;
   const publishedItems = Number(summary.publishedItems || 0);
   const failedItems = Number(summary.failedItems || 0);
   const pausedItems = Number(summary.pausedItems || 0);
@@ -853,6 +872,13 @@ function updatePublishBatchKpisAndTabs(data) {
   const successRate = totalItems > 0 ? Math.round((publishedItems / totalItems) * 100) : 0;
 
   const setText = (sel, val) => { const el = $(sel); if (el) el.textContent = val; };
+  setText('#pub-stat-scheduled', String(scheduledItems));
+  setText(
+    '#pub-stat-scheduled-sub',
+    scheduledItems > 0 && nextScheduledAt
+      ? `最近触发 ${formatScheduleShort(nextScheduledAt)}（${scheduleCountdownText(nextScheduledAt)}）`
+      : `分布在 ${scheduledBatches} 个定时批次`
+  );
   setText('#pub-stat-active', String(activeItems));
   setText('#pub-stat-active-sub', `分布在 ${activeBatches} 个进行中批次 · 共 ${totalBatches} 批`);
   setText('#pub-stat-published', String(publishedItems));
@@ -860,6 +886,9 @@ function updatePublishBatchKpisAndTabs(data) {
   setText('#pub-stat-published-sub', `整体发布成功率 ${successRate}%`);
   setText('#pub-stat-issues', String(failedItems + pausedItems + verifyItems));
   setText('#pub-stat-issues-sub', `失败 ${failedItems} · 暂停 ${pausedItems} · 待核实 ${verifyItems}`);
+
+  const warnSlot = $('#pub-scheduled-offline-slot');
+  if (warnSlot) warnSlot.innerHTML = renderScheduledOfflineWarningHtml(summary);
 
   main.querySelectorAll('[data-action="publish-kpi-filter"]').forEach(card => {
     card.classList.toggle('is-selected', st.status === card.dataset.filter);
@@ -933,7 +962,7 @@ function paintPublishBatchesPaginated() {
     if (!b) { selDel += 1; return; }
     selFail += Number(b.summary?.failed || 0);
     selRef += Number(b.refreshableCount || 0);
-    if ((b.summary?.active || 0) === 0) selDel += 1;
+    if ((b.summary?.active || 0) === 0 && (b.summary?.scheduled || 0) === 0) selDel += 1;
   });
   const bulkBarHtml = selectedIds.length > 0
     ? `<div class="pub-bulk-bar">
@@ -961,11 +990,14 @@ function paintPublishBatchesPaginated() {
   const pageAllChecked = batches.length > 0 && batches.every(b => st.selected.has(b.id));
 
   const rowsHtml = batches.map(b => {
-    const s = b.summary || { total: 0, published: 0, failed: 0, needsVerification: 0, active: 0, status: 'queued' };
+    const s = b.summary || { total: 0, published: 0, failed: 0, needsVerification: 0, active: 0, scheduled: 0, cancelled: 0, status: 'queued' };
     const isSel = st.selected.has(b.id);
     const totalC = Number(s.total || 0);
     const pubC = Number(s.published || 0);
     const actC = Number(s.active || 0);
+    const schedC = Number(s.scheduled || 0);
+    const cancelC = Number(s.cancelled || 0);
+    const nextSched = s.nextScheduledAt || null;
     const failC = Number(s.failed || 0);
     const pausedC = Number(s.paused || 0);
     const verifyC = Number(s.needsVerification || 0);
@@ -973,6 +1005,7 @@ function paintPublishBatchesPaginated() {
     const pct = b.progressPercent != null ? Number(b.progressPercent) : (totalC ? Math.round((pubC / totalC) * 100) : 0);
     const okPct = totalC ? (pubC / totalC) * 100 : 0;
     const actPct = totalC ? (actC / totalC) * 100 : 0;
+    const schedPct = totalC ? (schedC / totalC) * 100 : 0;
     const failPct = totalC ? ((failC + pausedC + verifyC) / totalC) * 100 : 0;
 
     const insts = b.institutions || [];
@@ -989,16 +1022,28 @@ function paintPublishBatchesPaginated() {
     const statusLabel = PUBLISH_BATCH_STATUS_TEXT[s.status] || PUBLISH_STATUS_TEXT[s.status] || s.status;
 
     const platChips = (b.platforms || []).map(pl => {
-      const cls = pl.failed > 0 ? 'is-failed' : pl.needsVerification > 0 ? 'is-verify' : pl.active > 0 ? 'is-active' : 'is-published';
-      const tip = `${pl.platformName}：已发布 ${pl.published}/${pl.total}${pl.failed ? `，失败 ${pl.failed}` : ''}${pl.needsVerification ? `，待核实 ${pl.needsVerification}` : ''}${pl.active ? `，进行中 ${pl.active}` : ''}`;
+      const cls = pl.failed > 0
+        ? 'is-failed'
+        : pl.needsVerification > 0
+          ? 'is-verify'
+          : pl.active > 0
+            ? 'is-active'
+            : pl.scheduled > 0
+              ? 'is-scheduled'
+              : (pl.cancelled > 0 && pl.published === 0)
+                ? 'is-cancelled'
+                : 'is-published';
+      const tip = `${pl.platformName}：已发布 ${pl.published}/${pl.total}${pl.scheduled ? `，定时待发 ${pl.scheduled}` : ''}${pl.failed ? `，失败 ${pl.failed}` : ''}${pl.needsVerification ? `，待核实 ${pl.needsVerification}` : ''}${pl.active ? `，进行中 ${pl.active}` : ''}`;
       return `<span class="publish-chip ${cls}" title="${E(tip)}">${E(pl.platformName)} ${pl.published}/${pl.total}</span>`;
     }).join('') || '<span class="subtle">—</span>';
 
     const subParts = [];
+    if (schedC) subParts.push(`<span class="pub-txt-sched">定时待发 ${schedC}${nextSched ? `（${formatScheduleShort(nextSched)}）` : ''}</span>`);
     if (actC) subParts.push(`<span class="pub-txt-warn">进行中 ${actC}</span>`);
     if (failC) subParts.push(`<span class="pub-txt-danger">失败 ${failC}</span>`);
     if (pausedC) subParts.push(`<span class="pub-txt-warn">风控暂停 ${pausedC}</span>`);
     if (verifyC) subParts.push(`<span class="pub-txt-warn">待核实 ${verifyC}</span>`);
+    if (cancelC && !schedC && !actC) subParts.push(`<span class="subtle">已取消 ${cancelC}</span>`);
     if (!subParts.length && totalC > 0 && pubC === totalC) subParts.push('<span class="pub-txt-success">全部平台已确认</span>');
 
     const creatorSub = b.createdByName ? ` · ${E(b.createdByName)}` : '';
@@ -1036,6 +1081,7 @@ function paintPublishBatchesPaginated() {
           <div class="pub-progress-track" aria-hidden="true">
             <div class="pub-seg-ok" style="width:${okPct}%"></div>
             <div class="pub-seg-active" style="width:${actPct}%"></div>
+            <div class="pub-seg-scheduled" style="width:${schedPct}%"></div>
             <div class="pub-seg-fail" style="width:${failPct}%"></div>
           </div>
           <div class="pub-progress-sub">${subParts.join(' · ')}</div>
@@ -1050,9 +1096,10 @@ function paintPublishBatchesPaginated() {
       <td class="pub-col-actions" data-label="操作">
         <div class="pub-row-actions">
           <a class="secondary pub-btn-sm" href="#publish/${E(b.id)}">作品明细</a>
+          ${canUpdate && schedC > 0 ? `<button type="button" class="text-button pub-btn-danger-link" data-action="publish-cancel-batch-scheduled" data-batch="${E(b.id)}" title="取消该批次所有尚未触发的定时任务">取消定时</button>` : ''}
           ${canUpdate && failC > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-retry-batch" data-batch="${E(b.id)}" title="一键重试该批次所有可安全重试的失败项">重试失败</button>` : ''}
           ${canUpdate && refreshable > 0 && failC === 0 ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-refresh-batch" data-batch="${E(b.id)}" title="刷新在途与待核实项的平台状态">刷新</button>` : ''}
-          ${canDelete && actC === 0 ? `<button type="button" class="text-button pub-btn-danger-link" data-action="publish-delete-batch" data-batch="${E(b.id)}">删除</button>` : ''}
+          ${canDelete && actC === 0 && schedC === 0 ? `<button type="button" class="text-button pub-btn-danger-link" data-action="publish-delete-batch" data-batch="${E(b.id)}">删除</button>` : ''}
         </div>
       </td>
     </tr>`;
@@ -1097,6 +1144,9 @@ function renderPublishBatchListPage() {
   const expiredAccounts = Math.max(0, totalAccounts - onlineAccounts);
   const syncedText = pub.accounts?.syncedAt ? `${dateText(pub.accounts.syncedAt)} 同步` : '尚未同步';
   const totalItems = Number(sum.totalItems || 0);
+  const scheduledItems = Number(sum.scheduledItems || 0);
+  const scheduledBatches = Number(sum.scheduledBatches || 0);
+  const nextScheduledAt = sum.nextScheduledAt || null;
   const publishedItems = Number(sum.publishedItems || 0);
   const failedItems = Number(sum.failedItems || 0);
   const pausedItems = Number(sum.pausedItems || 0);
@@ -1105,11 +1155,17 @@ function renderPublishBatchListPage() {
 
   main.innerHTML = `${heading(
     '发布任务',
-    '按发布批次统一管理分发进度；点击任意批次进入查看该批次下所有作品的发布明细与状态。',
+    '按发布批次统一管理即时与定时分发进度；点击任意批次进入查看该批次下所有作品的发布明细、改期或取消定时。',
     `<div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="secondary" data-action="publish-sync-page">${icon('retry')} 同步账号</button><a class="primary" href="#works">${icon('send')} 勾选成品发布</a></div>`
   )}
   ${!pub.settings?.apiKeyConfigured ? `<div class="inline-note" style="margin-bottom:18px">尚未配置蚁小二 API Key 与 ClientID。<a class="text-button" href="#settings">前往设置 →</a></div>` : ''}
-  <div class="publish-summary-grid">
+  <div id="pub-scheduled-offline-slot">${renderScheduledOfflineWarningHtml(sum)}</div>
+  <div class="publish-summary-grid is-five-cols">
+    <button type="button" class="publish-stat-card is-scheduled is-clickable ${st.status === 'scheduled' ? 'is-selected' : ''}" data-action="publish-kpi-filter" data-filter="scheduled">
+      <span class="pub-kpi-top"><span>定时待发</span><span>点击筛选 →</span></span>
+      <div class="pub-kpi-val"><strong id="pub-stat-scheduled">${scheduledItems}</strong><small>项</small></div>
+      <span class="pub-kpi-sub" id="pub-stat-scheduled-sub">${scheduledItems > 0 && nextScheduledAt ? `最近触发 ${formatScheduleShort(nextScheduledAt)}（${scheduleCountdownText(nextScheduledAt)}）` : `分布在 ${scheduledBatches} 个定时批次`}</span>
+    </button>
     <button type="button" class="publish-stat-card is-active is-clickable ${st.status === 'active' ? 'is-selected' : ''}" data-action="publish-kpi-filter" data-filter="active">
       <span class="pub-kpi-top"><span>进行中子项</span><span>点击筛选 →</span></span>
       <div class="pub-kpi-val"><strong id="pub-stat-active">${sum.activeItems || 0}</strong><small>项</small></div>
@@ -1134,6 +1190,7 @@ function renderPublishBatchListPage() {
   <div class="filter-tabs" role="group" aria-label="按批次状态筛选发布任务">
     ${[
       ['all', '全部批次'],
+      ['scheduled', '定时待发'],
       ['active', '进行中'],
       ['published', '全部已发布'],
       ['partial', '部分已发布'],
@@ -1273,9 +1330,11 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
   const summaryBar = `<div class="pub-modal-work-summary">
     <div class="pub-modal-work-meta">
       <strong>#${Number(work.order || 0)} ${E(work.title || '')}</strong>
-      <span>${E(metaSub)} · 已发布 ${work.published} / ${work.total}${work.failed ? ` · 失败 ${work.failed}` : ''}${work.needsVerification ? ` · 待核实 ${work.needsVerification}` : ''}</span>
+      <span>${E(metaSub)} · 已发布 ${work.published} / ${work.total}${work.scheduled ? ` · 定时待发 ${work.scheduled}` : ''}${work.failed ? ` · 失败 ${work.failed}` : ''}${work.needsVerification ? ` · 待核实 ${work.needsVerification}` : ''}</span>
     </div>
     <div class="pub-modal-work-actions">
+      ${canUpdate && (work.scheduled > 0 || work.missed > 0) ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-reschedule-work" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}" data-scheduled-at="${E(work.nextScheduledAt || '')}">${icon('clock')} 改期</button>` : ''}
+      ${canUpdate && work.scheduled > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-trigger-work-scheduled" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}">立即发布</button><button type="button" class="danger-button pub-btn-sm" data-action="publish-cancel-work-scheduled" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}">取消定时</button>` : ''}
       ${canUpdate && work.failed > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-retry-work" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}">${icon('retry')} 重试失败 (${work.failed})</button>` : ''}
       ${canUpdate && work.refreshableCount > 0 ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-refresh-work" data-batch="${E(batchId)}" data-product-key="${E(work.productKey)}">${icon('retry')} 刷新状态</button>` : ''}
     </div>
@@ -1286,16 +1345,21 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
     const visText = it.visibility === 'private' ? (it.platform === 'channels' ? '草稿/私密' : '私密') : '公开';
     const stepText = it.step || PUBLISH_STATUS_TEXT[it.status] || it.status;
     const active = PUBLISH_ACTIVE_STATUSES.includes(it.status);
+    const scheduled = it.status === 'scheduled';
     const published = it.status === 'published';
     const failed = it.status === 'failed';
     const paused = it.status === 'paused';
     const needsVerify = it.status === 'needs_verification';
+    const canReschedule = scheduled || (failed && !itemHasRefreshableTid(it));
     const msgCls = failed ? 'is-error' : (needsVerify || paused) ? 'is-verify' : '';
     const events = it.events || [];
     const logsOpen = openLogsSet.has(it.id);
     const errMetaHtml = (failed || paused || needsVerify) && it.errorLabel
       ? `<div class="pub-err-meta"><span class="pub-err-badge is-${E(it.errorCategory || 'other')}">${E(it.errorLabel)}</span>${it.errorActionHint ? `<span class="pub-err-hint">${E(it.errorActionHint)}</span>` : ''}</div>`
       : '';
+    const timeMeta = scheduled && it.scheduledAt
+      ? `预定 ${formatScheduleDateTime(it.scheduledAt)}（${scheduleCountdownText(it.scheduledAt)}）`
+      : `${dateText(it.publishedAt || it.updated)} · ${it.publishedAt ? '已发布' : '最近更新'}`;
 
     const logsHtml = logsOpen
       ? `<div class="pub-modal-inline-logs">
@@ -1315,7 +1379,7 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
         </div>
         <div class="pub-modal-plat-status">
           <span class="publish-chip ${publishChipClass(it.status, it)}">${active ? cleanupSpinner() : ''}${E(stepText)}</span>
-          <small class="subtle">${dateText(it.publishedAt || it.updated)} · ${it.publishedAt ? '已发布' : '最近更新'}</small>
+          <small class="subtle">${E(timeMeta)}</small>
         </div>
       </div>
       <div class="pub-modal-plat-msg ${msgCls}">
@@ -1325,12 +1389,14 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
       ${errMetaHtml}
       <div class="pub-modal-plat-foot">
         <div>
-          ${it.taskSetId ? `<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(it.taskSetId)}" title="点击复制远端单号">${icon('copy')} 单号：${E(it.taskSetId)}</button>` : '<span class="subtle">暂无远端任务单号</span>'}
+          ${it.taskSetId ? `<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(it.taskSetId)}" title="点击复制远端单号">${icon('copy')} 单号：${E(it.taskSetId)}</button>` : (scheduled && it.scheduledAt ? `<span class="subtle">${icon('clock')} 预定：${E(formatScheduleDateTime(it.scheduledAt))}</span>` : '<span class="subtle">暂无远端任务单号</span>')}
         </div>
         <div class="pub-row-actions">
           ${it.publishUrl ? `<a class="text-button" href="${E(it.publishUrl)}" target="_blank" rel="noopener">查看作品 ${icon('arrow-up-right')}</a>` : ''}
+          ${canUpdate && canReschedule ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-reschedule-item" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-scheduled-at="${E(it.scheduledAt || '')}" data-item-title="${E(`${it.platformName} · ${it.title || ''}`)}">改期</button>` : ''}
+          ${canUpdate && scheduled ? `<button type="button" class="primary pub-btn-xs" data-action="publish-trigger-item-now" data-batch="${E(batchId)}" data-item="${E(it.id)}">立即发布</button><button type="button" class="danger-button pub-btn-xs" data-action="publish-cancel-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">取消定时</button>` : ''}
           ${canUpdate && itemHasRefreshableTid(it) ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-refresh-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
-          ${canUpdate && (failed || paused) ? `<button type="button" class="primary pub-btn-xs" data-action="publish-retry-item" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-err-cat="${E(it.errorCategory || '')}">${paused ? '单独重试' : '重试'}</button>` : ''}
+          ${canUpdate && (failed || paused) ? `<button type="button" class="primary pub-btn-xs" data-action="publish-retry-item" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-err-cat="${E(it.errorCategory || '')}">${paused ? '单独重试' : (it.errorCategory === 'schedule_missed' ? '立即补发' : '重试')}</button>` : ''}
           ${canUpdate && needsVerify ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-confirm-submitted" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-task-set-id="${E(it.taskSetId || '')}">填单号 / 标已发</button><button type="button" class="danger-button pub-btn-xs" data-action="publish-force-retry" data-batch="${E(batchId)}" data-item="${E(it.id)}">强制重发</button>` : ''}
           <button type="button" class="text-button" data-action="publish-modal-toggle-log" data-item="${E(it.id)}">${icon('text')} ${logsOpen ? '收起日志' : `日志 (${events.length})`}</button>
         </div>
@@ -1536,6 +1602,8 @@ function paintPublishBatchDetailHeader(batch) {
   const totalC = Number(s.total || 0);
   const pubC = Number(s.published || 0);
   const actC = Number(s.active || 0);
+  const schedC = Number(s.scheduled || 0);
+  const nextSched = s.nextScheduledAt || null;
   const failC = Number(s.failed || 0);
   const pausedC = Number(s.paused || 0);
   const verifyC = Number(s.needsVerification || 0);
@@ -1543,6 +1611,7 @@ function paintPublishBatchDetailHeader(batch) {
   const refreshable = Number(s.refreshableCount || 0);
   const okPct = totalC ? (pubC / totalC) * 100 : 0;
   const actPct = totalC ? (actC / totalC) * 100 : 0;
+  const schedPct = totalC ? (schedC / totalC) * 100 : 0;
   const failPct = totalC ? ((failC + pausedC + verifyC) / totalC) * 100 : 0;
   const statusLabel = PUBLISH_BATCH_STATUS_TEXT[s.status] || PUBLISH_STATUS_TEXT[s.status] || s.status;
   const canUpdate = !window.hasPerm || window.hasPerm('publish.update');
@@ -1575,26 +1644,29 @@ function paintPublishBatchDetailHeader(batch) {
       </h1>
       <div class="pub-detail-meta">
         <span>${icon('clock')} 创建于 ${dateText(batch.created)}</span>
+        ${schedC > 0 && nextSched ? `<span class="pub-txt-sched">下次定时触发：${E(formatScheduleDateTime(nextSched))}（${E(scheduleCountdownText(nextSched))}）</span>` : ''}
         <span>最近更新 ${dateText(batch.updated)}</span>
         ${batch.createdByName ? `<span>${icon('person')} 发起人：${E(batch.createdByName)}</span>` : ''}
         ${instText ? `<span>${E(instText)}</span>` : ''}
       </div>
     </div>
     <div class="pub-detail-actions">
+      ${canUpdate && schedC > 0 ? `<button type="button" class="danger-button" data-action="publish-cancel-batch-scheduled" data-batch="${E(batch.id)}">取消全部定时 (${schedC})</button>` : ''}
       ${canUpdate && failC > 0 ? `<button type="button" class="primary" data-action="publish-retry-batch" data-batch="${E(batch.id)}">${icon('retry')} 批量重试失败 (${failC})</button>` : ''}
       ${canUpdate && refreshable > 0 ? `<button type="button" class="secondary" data-action="publish-refresh-batch" data-batch="${E(batch.id)}">${icon('retry')} 同步蚁小二状态 (${refreshable})</button>` : ''}
-      ${canDelete && actC === 0 ? `<button type="button" class="danger-button" data-action="publish-delete-batch" data-batch="${E(batch.id)}">${icon('trash')} 删除批次记录</button>` : ''}
+      ${canDelete && actC === 0 && schedC === 0 ? `<button type="button" class="danger-button" data-action="publish-delete-batch" data-batch="${E(batch.id)}">${icon('trash')} 删除批次记录</button>` : ''}
     </div>
   </div>
   ${trippedBanners}
   <div class="pub-progress-track is-tall" aria-label="批次完成进度 ${s.progressPercent || 0}%">
     <div class="pub-seg-ok" style="width:${okPct}%"></div>
     <div class="pub-seg-active" style="width:${actPct}%"></div>
+    <div class="pub-seg-scheduled" style="width:${schedPct}%"></div>
     <div class="pub-seg-fail" style="width:${failPct}%"></div>
   </div>
   <div class="pub-detail-metrics">
     <div class="pub-mini-stat"><span>包含作品</span><strong>${workC} 条</strong></div>
-    <div class="pub-mini-stat"><span>总发布项</span><strong>${totalC} 项</strong></div>
+    <div class="pub-mini-stat is-scheduled"><span>定时待发</span><strong>${schedC}</strong></div>
     <div class="pub-mini-stat is-ok"><span>已发布成功</span><strong>${pubC}</strong></div>
     <div class="pub-mini-stat is-active"><span>进行中</span><strong>${actC}</strong></div>
     <div class="pub-mini-stat is-fail"><span>发布失败</span><strong>${failC}</strong></div>
@@ -1721,15 +1793,19 @@ function paintPublishBatchDetail() {
   }
 
   const renderPlatformItemActions = (it, smallCls = 'pub-btn-xs') => {
+    const scheduled = it.status === 'scheduled';
     const published = it.status === 'published';
     const failed = it.status === 'failed';
     const paused = it.status === 'paused';
     const needsVerify = it.status === 'needs_verification';
+    const canReschedule = scheduled || (failed && !itemHasRefreshableTid(it));
     const evCount = (it.events || []).length;
     return `<div class="pub-row-actions">
       ${it.publishUrl ? `<a class="text-button" href="${E(it.publishUrl)}" target="_blank" rel="noopener">查看作品 ${icon('arrow-up-right')}</a>` : ''}
+      ${canUpdate && canReschedule ? `<button type="button" class="secondary ${smallCls}" data-action="publish-reschedule-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-scheduled-at="${E(it.scheduledAt || '')}" data-item-title="${E(`${it.platformName} · ${it.title || ''}`)}">改期</button>` : ''}
+      ${canUpdate && scheduled ? `<button type="button" class="primary ${smallCls}" data-action="publish-trigger-item-now" data-batch="${E(batch.id)}" data-item="${E(it.id)}">立即发</button><button type="button" class="danger-button ${smallCls}" data-action="publish-cancel-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}">取消</button>` : ''}
       ${canUpdate && itemHasRefreshableTid(it) ? `<button type="button" class="secondary ${smallCls}" data-action="publish-refresh-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
-      ${canUpdate && (failed || paused) ? `<button type="button" class="primary ${smallCls}" data-action="publish-retry-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-err-cat="${E(it.errorCategory || '')}">${paused ? '单独重试' : '重试'}</button>` : ''}
+      ${canUpdate && (failed || paused) ? `<button type="button" class="primary ${smallCls}" data-action="publish-retry-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-err-cat="${E(it.errorCategory || '')}">${paused ? '单独重试' : (it.errorCategory === 'schedule_missed' ? '立即补发' : '重试')}</button>` : ''}
       ${canUpdate && needsVerify ? `<button type="button" class="secondary ${smallCls}" data-action="publish-confirm-submitted" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-task-set-id="${E(it.taskSetId || '')}">填单号 / 标已发</button><button type="button" class="danger-button ${smallCls}" data-action="publish-force-retry" data-batch="${E(batch.id)}" data-item="${E(it.id)}">强制重发</button>` : ''}
       <button type="button" class="text-button" data-action="publish-view-log" data-batch="${E(batch.id)}" data-item="${E(it.id)}">${icon('text')} 日志 (${evCount})</button>
     </div>`;
@@ -1747,35 +1823,45 @@ function paintPublishBatchDetail() {
 
       const platChips = (w.items || []).map(it => {
         const reviewing = typeof isPublishItemReviewing === 'function' && isPublishItemReviewing(it);
+        const schedShort = it.scheduledAt ? formatScheduleShort(it.scheduledAt) : '';
         const sym = it.status === 'published'
           ? '✓'
-          : it.status === 'failed'
-            ? '失败'
-            : it.status === 'needs_verification'
-              ? '待核实'
-              : reviewing
-                ? '审核中'
-                : (PUBLISH_STATUS_TEXT[it.status] || it.step || it.status);
+          : it.status === 'scheduled'
+            ? `定时${schedShort ? ' ' + schedShort : ''}`
+            : it.status === 'cancelled'
+              ? '已取消'
+              : it.status === 'failed'
+                ? (it.errorCategory === 'schedule_missed' ? '已错过' : '失败')
+                : it.status === 'needs_verification'
+                  ? '待核实'
+                  : reviewing
+                    ? '审核中'
+                    : (PUBLISH_STATUS_TEXT[it.status] || it.step || it.status);
         const titleTip = `点击查看 ${it.platformName}（${it.accountName || it.accountId}）详情`;
         return `<button type="button" class="publish-chip is-clickable ${publishChipClass(it.status, it)}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(it.id)}" title="${E(titleTip)}">${E(it.platformName)} ${E(sym)}</button>`;
       }).join('');
 
       const overallLabel = w.overall === 'published'
         ? '已发布'
-        : w.overall === 'running'
-          ? '发布中'
-          : w.overall === 'partial'
-            ? '部分发布'
-            : w.overall === 'paused'
-              ? '风控暂停'
-              : w.overall === 'needs_verification'
-                ? '待核实'
-                : '发布失败';
+        : w.overall === 'scheduled'
+          ? '定时待发'
+          : w.overall === 'cancelled'
+            ? '已取消'
+            : w.overall === 'running'
+              ? '发布中'
+              : w.overall === 'partial'
+                ? '部分发布'
+                : w.overall === 'paused'
+                  ? '风控暂停'
+                  : w.overall === 'needs_verification'
+                    ? '待核实'
+                    : '发布失败';
       const msgCls = w.highlightStatus === 'failed' ? 'is-error' : (w.highlightStatus === 'needs_verification' || w.highlightStatus === 'paused') ? 'is-verify' : '';
       const focusItem = (w.items || []).find(x => x.status === 'needs_verification')
         || (w.items || []).find(x => x.status === 'failed')
         || (w.items || []).find(x => x.status === 'paused')
         || (w.items || []).find(x => PUBLISH_ACTIVE_STATUSES.includes(x.status))
+        || (w.items || []).find(x => x.status === 'scheduled')
         || (w.items || [])[0];
       const errBadge = w.highlightErrorLabel
         ? `<span class="pub-err-badge is-${E(w.highlightErrorCategory || 'other')}">${E(w.highlightErrorLabel)}</span> `
@@ -1808,14 +1894,16 @@ function paintPublishBatchDetail() {
         <td data-label="最新进度 / 异常">${msgHtml}</td>
         <td data-label="最近更新">
           <div class="pub-time-cell">
-            <strong>${dateText(w.updated)}</strong>
-            <span>${w.total} 个平台</span>
+            <strong>${w.scheduled > 0 && w.nextScheduledAt ? E(formatScheduleShort(w.nextScheduledAt)) : dateText(w.updated)}</strong>
+            <span>${w.scheduled > 0 && w.nextScheduledAt ? E(`定时 · ${scheduleCountdownText(w.nextScheduledAt)}`) : `${w.total} 个平台`}</span>
           </div>
         </td>
         <td class="pub-col-actions" data-label="操作">
           <div class="pub-row-actions">
-            ${canUpdate && w.failed > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-retry-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">重试失败</button>` : ''}
-            ${canUpdate && w.refreshableCount > 0 && w.failed === 0 ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-refresh-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">刷新</button>` : ''}
+            ${canUpdate && (w.scheduled > 0 || w.missed > 0) ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-reschedule-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}" data-scheduled-at="${E(w.nextScheduledAt || '')}">改期</button>` : ''}
+            ${canUpdate && w.scheduled > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-trigger-work-scheduled" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">立即发</button>` : ''}
+            ${canUpdate && w.failed > 0 ? `<button type="button" class="primary pub-btn-sm" data-action="publish-retry-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">${w.missed > 0 && w.missed === w.failed ? '立即补发' : '重试失败'}</button>` : ''}
+            ${canUpdate && w.refreshableCount > 0 && w.failed === 0 && w.scheduled === 0 ? `<button type="button" class="secondary pub-btn-sm" data-action="publish-refresh-work" data-batch="${E(batch.id)}" data-product-key="${E(w.productKey)}">刷新</button>` : ''}
             <button type="button" class="secondary pub-btn-sm" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}">明细 (${w.total})</button>
           </div>
         </td>
@@ -1895,8 +1983,8 @@ function paintPublishBatchDetail() {
         </td>
         <td data-label="更新时间">
           <div class="pub-time-cell">
-            <strong>${dateText(it.publishedAt || it.updated)}</strong>
-            <span>${it.publishedAt ? '已发布' : '最近更新'}</span>
+            <strong>${it.status === 'scheduled' && it.scheduledAt ? E(formatScheduleShort(it.scheduledAt)) : dateText(it.publishedAt || it.updated)}</strong>
+            <span>${it.status === 'scheduled' && it.scheduledAt ? E(`定时 · ${scheduleCountdownText(it.scheduledAt)}`) : (it.publishedAt ? '已发布' : '最近更新')}</span>
           </div>
         </td>
         <td class="pub-col-actions" data-label="操作">${renderPlatformItemActions(it)}</td>
@@ -1958,6 +2046,7 @@ function renderPublishBatchDetailPage(batchId) {
       <div class="filter-tabs" role="group" aria-label="按状态筛选本批次作品">
         ${[
           ['all', isWorksMode ? '全部作品' : '全部子项'],
+          ['scheduled', '定时待发'],
           ['active', '进行中'],
           ['published', '已发布'],
           ['failed', '发布失败'],

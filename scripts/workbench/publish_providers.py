@@ -39,6 +39,15 @@ def classify_publish_error(message: str, *, code: str = "", status: str = "") ->
             }
         return {"category": "", "label": "", "actionHint": ""}
 
+    if (
+        code_u == "SCHEDULE_MISSED"
+        or any(tok in raw for tok in ("错过预定发布时间", "错过了预定发布时间", "错过定时窗口"))
+    ):
+        return {
+            "category": "schedule_missed",
+            "label": "错过定时窗口",
+            "actionHint": "工作台离线或重启导致错过预定发布时间，未自动补发。请点击「改期」重新设定发布时间，或点击「重试」立即补发。",
+        }
     if any(tok in raw for tok in ("存在风险", "创作者中心", "跳出验证", "安全验证", "滑块验证", "风控", "账号异常")):
         return {
             "category": "risk_control",

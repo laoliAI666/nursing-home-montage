@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 from pathlib import Path
 import random
 import re
@@ -44,7 +45,57 @@ AUTO_RECONCILE_WINDOW_SECONDS = 48 * 3600.0
 AUTO_RECONCILE_ITEM_COOLDOWN_SECONDS = 600.0
 AUTO_RECONCILE_GLOBAL_MIN_INTERVAL_SECONDS = 15.0
 RISK_CIRCUIT_THRESHOLD = 3
+SCHEDULE_GRACE_SECONDS = 15 * 60.0
+MAX_SCHEDULE_HORIZON_SECONDS = 90 * 24 * 3600.0
 _EVENT_TASK_SET_ID_RE = re.compile(r"taskSetId\s*[:=]\s*([A-Za-z0-9._-]+)")
+
+
+def format_schedule_time(ts: float | None) -> str:
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except Exception:
+        return ""
+
+
+def parse_scheduled_at(raw: Any, *, now: float | None = None, require_future: bool = True) -> float | None:
+    """Parse an optional scheduled publish timestamp (Unix seconds, 13-digit ms, or ISO-8601 string)."""
+    if raw is None or raw == "" or raw is False:
+        return None
+    ts: float | None = None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        ts = val / 1000.0 if val > 1e12 else val
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+            if num <= 0:
+                return None
+            ts = num / 1000.0 if num > 1e12 else num
+        except ValueError:
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            try:
+                dt = datetime.fromisoformat(iso)
+            except ValueError:
+                raise ValueError("定时发布时间格式不正确，请重新选择日期和时间。") from None
+            ts = dt.timestamp()
+    else:
+        raise ValueError("定时发布时间格式不正确。")
+    if ts is None:
+        return None
+    ref_now = time.time() if now is None else float(now)
+    if require_future:
+        if ts <= ref_now:
+            raise ValueError("定时发布时间必须晚于当前时间。")
+        if ts > ref_now + MAX_SCHEDULE_HORIZON_SECONDS:
+            raise ValueError("定时发布时间不能超过未来 90 天。")
+    return round(ts, 3)
 
 
 def collect_item_task_set_ids(item: dict[str, Any]) -> list[str]:
@@ -171,6 +222,8 @@ class PublishService:
         pacing: bool | None = None,
         auto_reconcile_cooldown: float = AUTO_RECONCILE_ITEM_COOLDOWN_SECONDS,
         auto_reconcile_global_interval: float = AUTO_RECONCILE_GLOBAL_MIN_INTERVAL_SECONDS,
+        schedule_grace_seconds: float = SCHEDULE_GRACE_SECONDS,
+        now_fn=None,
     ):
         self.app = app
         self.read = read_fn
@@ -180,6 +233,8 @@ class PublishService:
         self.pacing = bool(jitter) if pacing is None else bool(pacing)
         self.auto_reconcile_cooldown = float(auto_reconcile_cooldown)
         self.auto_reconcile_global_interval = float(auto_reconcile_global_interval)
+        self.schedule_grace_seconds = max(0.0, float(schedule_grace_seconds))
+        self._now = now_fn if callable(now_fn) else time.time
         self.root = app.data / "publish"
         self.batches_dir = self.root / "batches"
         self.accounts_path = self.root / "accounts.json"
@@ -715,6 +770,7 @@ class PublishService:
                 existing = existing_map.get(pkey)
                 already_published = bool(existing and existing.get("status") == "published")
                 in_progress = bool(existing and existing.get("status") in ACTIVE_ITEM_STATUSES)
+                is_scheduled = bool(existing and existing.get("status") == "scheduled")
                 needs_verify = bool(existing and existing.get("status") == "needs_verification")
                 paused_circuit = bool(existing and existing.get("status") == "paused")
 
@@ -729,6 +785,9 @@ class PublishService:
                     reason = "账号登录已过期，请先到蚁小二扫码续期"
                 elif in_progress:
                     reason = "该平台已有发布任务进行中"
+                elif is_scheduled:
+                    sched_txt = format_schedule_time(existing.get("scheduledAt"))
+                    reason = f"该平台已设定时发布（{sched_txt or '待触发'}），如需调整请到「发布任务」改期或取消"
                 elif needs_verify:
                     reason = "该平台有待核实的历史发布，请先在「发布任务」核实结果，避免重复发帖"
                 elif paused_circuit:
@@ -810,6 +869,14 @@ class PublishService:
         paused = sum(1 for i in items if i.get("status") == "paused")
         needs_verification = sum(1 for i in items if i.get("status") == "needs_verification")
         active = sum(1 for i in items if i.get("status") in ACTIVE_ITEM_STATUSES)
+        scheduled_times = [
+            float(i["scheduledAt"])
+            for i in items
+            if i.get("status") == "scheduled" and i.get("scheduledAt")
+        ]
+        scheduled = sum(1 for i in items if i.get("status") == "scheduled")
+        cancelled = sum(1 for i in items if i.get("status") == "cancelled")
+        next_scheduled_at = min(scheduled_times) if scheduled_times else None
         breakers = batch.get("platformCircuitBreakers") or {}
         tripped_platforms = sorted(
             pkey for pkey, info in breakers.items()
@@ -817,6 +884,8 @@ class PublishService:
         )
         if active:
             status = "running" if any(i.get("status") != "queued" for i in items) else "queued"
+        elif scheduled:
+            status = "scheduled"
         elif total and published == total:
             status = "published"
         elif needs_verification:
@@ -827,6 +896,10 @@ class PublishService:
             status = "partial"
         elif failed:
             status = "failed"
+        elif total and cancelled == total:
+            status = "cancelled"
+        elif published:
+            status = "partial"
         else:
             status = "published"
         return {
@@ -836,11 +909,15 @@ class PublishService:
             "paused": paused,
             "needsVerification": needs_verification,
             "active": active,
+            "scheduled": scheduled,
+            "cancelled": cancelled,
+            "nextScheduledAt": next_scheduled_at,
             "trippedPlatforms": tripped_platforms,
             "status": status,
         }
 
     def _recover_batches(self) -> None:
+        now = float(self._now())
         for batch in self.batches():
             changed = False
             for item in batch.get("items") or []:
@@ -849,22 +926,140 @@ class PublishService:
                     item["status"] = "failed"
                     item["step"] = "发布失败"
                     item["message"] = "工作台已重启，该条发布在提交前中断，可安全点击重试。"
-                    item["updated"] = time.time()
+                    item["updated"] = now
                     changed = True
                 elif st == "submitting" or (st == "polling" and not item.get("taskSetId")):
                     item["status"] = "needs_verification"
                     item["step"] = "状态不明 · 待核实"
                     item["message"] = "提交发布时工作台重启或未收到任务回执，无法确认是否已发帖。请先登录蚁小二后台核实，再选择登记单号或确认未发出后强制重发。"
-                    item["updated"] = time.time()
+                    item["updated"] = now
                     changed = True
                 elif st == "failed" and item.get("step") == "查询超时" and item.get("taskSetId"):
                     item["status"] = "needs_verification"
                     item["step"] = "查询超时 · 待核实"
                     item["message"] = "等待平台回传超时（超过 15 分钟），原任务仍可能在平台处理中，已拦截直接重试。请点击「刷新状态」或在蚁小二后台核实后再登记单号或确认重发。"
-                    item["updated"] = time.time()
+                    item["updated"] = now
                     changed = True
+                elif st == "scheduled" and item.get("scheduledAt"):
+                    sched_at = float(item["scheduledAt"])
+                    if now - sched_at > self.schedule_grace_seconds:
+                        self._mark_item_schedule_missed(item, now=now, reason_prefix="工作台离线或重启导致")
+                        changed = True
             if changed:
                 self._save_batch(batch)
+
+    def _mark_item_schedule_missed(self, item: dict[str, Any], *, now: float, reason_prefix: str = "工作台离线导致") -> None:
+        sched_at = float(item.get("scheduledAt") or 0)
+        lag_mins = max(1, int(round(max(0.0, now - sched_at) / 60.0)))
+        sched_str = format_schedule_time(sched_at) or "原定时间"
+        msg = f"{reason_prefix}错过预定发布时间（原定 {sched_str}，已超时约 {lag_mins} 分钟），未自动补发。请点击「改期」重新设定时间，或点击「重试」立即补发。"
+        info = classify_publish_error(msg, code="SCHEDULE_MISSED", status="failed")
+        item.update(
+            status="failed",
+            step="已错过定时",
+            message=msg,
+            errorCategory=info["category"],
+            errorLabel=info["label"],
+            errorActionHint=info["actionHint"],
+            updated=now,
+        )
+        item.setdefault("events", []).append({"time": now, "kind": "warning", "message": msg})
+        item["events"] = item["events"][-40:]
+
+    def _refresh_item_product_paths(self, item: dict[str, Any]) -> tuple[bool, str]:
+        """Refresh latest video/cover paths before triggering a scheduled item (handles cover edits or deletions)."""
+        try:
+            prod = self.resolve_accepted_product(
+                str(item.get("taskId") or ""),
+                int(item.get("index", 0)),
+                item.get("version") or None,
+            )
+        except ValueError as exc:
+            return False, str(exc)
+        item["videoPath"] = prod["videoPath"]
+        item["coverPath"] = prod["coverPath"]
+        item["videoSha256"] = prod.get("videoSha256") or item.get("videoSha256") or ""
+        item["coverSha256"] = prod.get("coverSha256") or item.get("coverSha256") or ""
+        item["coverUrl"] = prod.get("coverUrl") or item.get("coverUrl") or ""
+        return True, ""
+
+    def _process_due_scheduled_items(self, now: float) -> int:
+        """Promote due scheduled items to queued (within grace window) or mark missed if overdue."""
+        due_pairs: list[tuple[str, str]] = []
+        if hasattr(self.app, "store") and hasattr(self.app.store, "due_scheduled_publish_items"):
+            due_pairs = self.app.store.due_scheduled_publish_items(now)
+        else:
+            for batch in self.batches():
+                bid = str(batch.get("id") or "")
+                for item in batch.get("items") or []:
+                    if item.get("status") == "scheduled" and item.get("scheduledAt") and float(item["scheduledAt"]) <= now:
+                        due_pairs.append((bid, str(item.get("id") or "")))
+        if not due_pairs:
+            return 0
+
+        by_batch: dict[str, list[str]] = {}
+        for bid, iid in due_pairs:
+            by_batch.setdefault(bid, []).append(iid)
+
+        processed = 0
+        for bid, item_ids in by_batch.items():
+            id_set = set(item_ids)
+            with self.app.transaction():
+                batch = self.read(self._batch_path(bid), None)
+                if not batch:
+                    continue
+                changed = False
+                for item in batch.get("items") or []:
+                    if item.get("id") not in id_set:
+                        continue
+                    if item.get("status") != "scheduled":
+                        continue
+                    sched_at = float(item.get("scheduledAt") or 0)
+                    if not sched_at or sched_at > now:
+                        continue
+                    lag = now - sched_at
+                    if lag > self.schedule_grace_seconds:
+                        self._mark_item_schedule_missed(item, now=now)
+                    else:
+                        ok_media, media_err = self._refresh_item_product_paths(item)
+                        if not ok_media:
+                            msg = f"到达预定发布时间，但原成品不可用：{media_err}"
+                            item.update(
+                                status="failed",
+                                step="发布失败",
+                                message=msg,
+                                errorCategory="other",
+                                errorLabel="成品文件缺失",
+                                errorActionHint="原成品视频或封面已被删除，无法继续发布。",
+                                updated=now,
+                            )
+                            item.setdefault("events", []).append({"time": now, "kind": "error", "message": msg})
+                            item["events"] = item["events"][-40:]
+                        else:
+                            sched_str = format_schedule_time(sched_at)
+                            item.update(
+                                status="queued",
+                                step="排队中",
+                                message=f"已到达预定时间（{sched_str}），已自动进入发布队列",
+                                triggeredAt=now,
+                                errorCategory="",
+                                errorLabel="",
+                                errorActionHint="",
+                                nextPollAt=0.0,
+                                pollStartedAt=0.0,
+                                updated=now,
+                            )
+                            item.setdefault("events", []).append({
+                                "time": now,
+                                "kind": "info",
+                                "message": f"已到达预定发布时间（{sched_str}），自动进入发布队列",
+                            })
+                            item["events"] = item["events"][-40:]
+                    changed = True
+                    processed += 1
+                if changed:
+                    self._save_batch(batch)
+        return processed
 
     def active_count(self) -> int:
         return sum(1 for b in self.batches() for i in (b.get("items") or []) if i.get("status") in ACTIVE_ITEM_STATUSES)
@@ -896,12 +1091,24 @@ class PublishService:
         if not isinstance(entries, list) or not entries:
             raise ValueError("请至少选择一条要发布的成品和目标平台。")
 
+        now = float(self._now())
+        raw_mode = str(values.get("scheduleMode") or "").strip().lower()
+        batch_scheduled_at = parse_scheduled_at(values.get("scheduledAt"), now=now, require_future=True)
+        if raw_mode == "scheduled" and batch_scheduled_at is None:
+            has_entry_sched = any(
+                isinstance(e, dict) and e.get("scheduledAt") not in (None, "", 0, False)
+                for e in entries
+            )
+            if not has_entry_sched:
+                raise ValueError("已选择定时发布，请先设定晚于当前时间的发布时间。")
+        if raw_mode == "immediate":
+            batch_scheduled_at = None
+
         cfg = self.app.pc.load()
         people = cfg.get("people") or {}
         accounts = self.cached_accounts()["items"]
 
         batch_id = uuid.uuid4().hex[:12]
-        now = time.time()
         atomic_items: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
         resolved_titles: dict[tuple[str, str], str] = {}
@@ -916,6 +1123,12 @@ class PublishService:
                 continue
             title = str(entry.get("title") or prod["copy"]["title"] or prod["title"]).strip()
             description = str(entry.get("description") if entry.get("description") is not None else prod["copy"]["fullDescription"]).strip()
+            if raw_mode == "immediate":
+                entry_scheduled_at = None
+            elif "scheduledAt" in entry and entry.get("scheduledAt") not in (None, "", 0, False):
+                entry_scheduled_at = parse_scheduled_at(entry.get("scheduledAt"), now=now, require_future=True)
+            else:
+                entry_scheduled_at = batch_scheduled_at
             person = people.get(prod["personId"]) if prod["personId"] else None
             bindings = normalize_bindings((person or {}).get("platform_bindings"))
             manual = (person or {}).get("platform_accounts") or {}
@@ -948,6 +1161,10 @@ class PublishService:
                     raise ValueError(f"{PLATFORM_KEY_TO_CN[pkey]}账号「{live.get('name') or account_id}」登录已过期，请先到蚁小二扫码。")
 
                 account_name = (live or {}).get("name") or (binding or {}).get("accountName") or account_id
+                is_sched = entry_scheduled_at is not None
+                sched_str = format_schedule_time(entry_scheduled_at) if is_sched else ""
+                vis_cn = "私密" if visibility == "private" else "公开"
+                ch_cn = "本机客户端" if channel == "local" else "云发布"
                 atomic_items.append({
                     "id": uuid.uuid4().hex[:12],
                     "productKey": prod["productKey"],
@@ -972,9 +1189,11 @@ class PublishService:
                     "visibility": visibility,
                     "channel": channel,
                     "aiDeclaration": ai_declaration,
-                    "status": "queued",
-                    "step": "排队中",
-                    "message": "已加入发布队列，等待执行",
+                    "status": "scheduled" if is_sched else "queued",
+                    "step": "定时待发" if is_sched else "排队中",
+                    "message": f"已定时，将于 {sched_str} 自动发布" if is_sched else "已加入发布队列，等待执行",
+                    "scheduledAt": entry_scheduled_at,
+                    "triggeredAt": None,
                     "taskSetId": "",
                     "historyTaskSetIds": [],
                     "publishUrl": "",
@@ -985,12 +1204,21 @@ class PublishService:
                     "publishedAt": None,
                     "nextPollAt": 0.0,
                     "pollStartedAt": 0.0,
-                    "events": [{"time": now, "kind": "info", "message": f"已提交{PLATFORM_KEY_TO_CN[pkey]}发布任务（{'私密' if visibility == 'private' else '公开'} · {'本机客户端' if channel == 'local' else '云发布'}）"}],
+                    "events": [{
+                        "time": now,
+                        "kind": "info",
+                        "message": (
+                            f"已创建{PLATFORM_KEY_TO_CN[pkey]}定时发布任务，预定 {sched_str} 自动发布（{vis_cn} · {ch_cn}）"
+                            if is_sched
+                            else f"已提交{PLATFORM_KEY_TO_CN[pkey]}发布任务（{vis_cn} · {ch_cn}）"
+                        ),
+                    }],
                 })
 
         if not atomic_items:
             raise ValueError("没有可提交的发布子项，请检查目标平台勾选情况。")
 
+        has_scheduled = any(i.get("status") == "scheduled" for i in atomic_items)
         batch = {
             "id": batch_id,
             "created": now,
@@ -998,6 +1226,8 @@ class PublishService:
             "channel": channel,
             "visibility": visibility,
             "aiDeclaration": ai_declaration,
+            "scheduleMode": "scheduled" if has_scheduled else "immediate",
+            "scheduledAt": batch_scheduled_at,
             "createdBy": str(values.get("_actorId") or ""),
             "createdByName": str(values.get("_actorName") or ""),
             "uploadedVideos": {},
@@ -1013,6 +1243,9 @@ class PublishService:
                 prod_title = resolved_titles.get((pk, pkey)) or item["title"]
                 if existing and existing.get("status") in ACTIVE_ITEM_STATUSES:
                     raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}已有发布任务进行中，请勿重复提交。")
+                if existing and existing.get("status") == "scheduled":
+                    sched_txt = format_schedule_time(existing.get("scheduledAt"))
+                    raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}已设定时发布（{sched_txt or '待触发'}），请先改期或取消后再提交。")
                 if existing and existing.get("status") == "needs_verification":
                     raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}存在状态不明待核实的发布记录，请先在发布任务中核实，避免重复发帖。")
                 if existing and existing.get("status") == "paused":
@@ -1032,6 +1265,9 @@ class PublishService:
                 st = other.get("status")
                 if st in ACTIVE_ITEM_STATUSES:
                     raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}已有发布任务进行中，请勿重复提交。")
+                if st == "scheduled":
+                    sched_txt = format_schedule_time(other.get("scheduledAt"))
+                    raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}已设定时发布（{sched_txt or '待触发'}），请先取消或改期。")
                 if st == "needs_verification":
                     raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}存在待核实的发布记录，请先核实结果，避免重复发帖。")
                 if st == "paused":
@@ -1411,6 +1647,288 @@ class PublishService:
             "resumed": resumed,
         }
 
+    def reschedule_item(self, batch_id: str, item_id: str, *, scheduled_at: Any) -> dict[str, Any]:
+        """Update the scheduled time of a pending scheduled item or a failed item (e.g. missed schedule)."""
+        now = float(self._now())
+        new_ts = parse_scheduled_at(scheduled_at, now=now, require_future=True)
+        if new_ts is None:
+            raise ValueError("请选择有效的未来发布时间。")
+        new_str = format_schedule_time(new_ts)
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
+            if not item:
+                raise ValueError("发布子项不存在。")
+            st = item.get("status")
+            if st not in ("scheduled", "failed"):
+                raise ValueError("仅「定时待发」或「发布失败 / 错过定时」的子项支持修改定时时间。")
+            if st == "failed" and collect_item_task_set_ids(item):
+                raise ValueError("该失败项已有蚁小二远端单号，为防重复发帖请先「刷新状态」或点「重试」反查。")
+            self._assert_no_conflicting_publish_locked(item.get("productKey", ""), item.get("platform", ""), exclude_item_id=item_id)
+            old_str = format_schedule_time(item.get("scheduledAt"))
+            item.update(
+                status="scheduled",
+                step="定时待发",
+                message=f"已定时，将于 {new_str} 自动发布",
+                scheduledAt=new_ts,
+                triggeredAt=None,
+                errorCategory="",
+                errorLabel="",
+                errorActionHint="",
+                nextPollAt=0.0,
+                pollStartedAt=0.0,
+                updated=now,
+            )
+            ev_msg = f"修改定时发布时间：{old_str} → {new_str}" if old_str else f"重新设定定时发布时间：{new_str}"
+            item.setdefault("events", []).append({"time": now, "kind": "info", "message": ev_msg})
+            item["events"] = item["events"][-40:]
+            batch["scheduleMode"] = "scheduled"
+            self._save_batch(batch)
+        return self.public_batch(batch)
+
+    def cancel_scheduled_item(self, batch_id: str, item_id: str) -> dict[str, Any]:
+        """Cancel a single pending scheduled publish item before it fires."""
+        now = float(self._now())
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
+            if not item:
+                raise ValueError("发布子项不存在。")
+            if item.get("status") != "scheduled":
+                raise ValueError("仅尚未触发的「定时待发」子项可以取消定时。")
+            old_str = format_schedule_time(item.get("scheduledAt"))
+            item.update(
+                status="cancelled",
+                step="已取消",
+                message=f"已手动取消定时发布（原定 {old_str}）" if old_str else "已手动取消定时发布",
+                errorCategory="",
+                errorLabel="",
+                errorActionHint="",
+                updated=now,
+            )
+            item.setdefault("events", []).append({
+                "time": now,
+                "kind": "warning",
+                "message": f"手动取消定时发布（原定 {old_str}）" if old_str else "手动取消定时发布",
+            })
+            item["events"] = item["events"][-40:]
+            self._save_batch(batch)
+        return self.public_batch(batch)
+
+    def trigger_scheduled_item_now(self, batch_id: str, item_id: str) -> dict[str, Any]:
+        """Immediately trigger a pending scheduled item without waiting for scheduledAt."""
+        now = float(self._now())
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
+            if not item:
+                raise ValueError("发布子项不存在。")
+            if item.get("status") != "scheduled":
+                raise ValueError("仅「定时待发」状态的子项支持立即发布。")
+            ok_media, media_err = self._refresh_item_product_paths(item)
+            if not ok_media:
+                raise ValueError(f"原成品不可用，无法立即发布：{media_err}")
+            self._assert_no_conflicting_publish_locked(item.get("productKey", ""), item.get("platform", ""), exclude_item_id=item_id)
+            old_str = format_schedule_time(item.get("scheduledAt"))
+            item.update(
+                status="queued",
+                step="排队中",
+                message="已手动提前触发，正在排队发布",
+                triggeredAt=now,
+                errorCategory="",
+                errorLabel="",
+                errorActionHint="",
+                nextPollAt=0.0,
+                pollStartedAt=0.0,
+                updated=now,
+            )
+            item.setdefault("events", []).append({
+                "time": now,
+                "kind": "info",
+                "message": f"手动提前立即发布（原定 {old_str}）" if old_str else "手动提前立即发布",
+            })
+            item["events"] = item["events"][-40:]
+            self._save_batch(batch)
+        self.tick()
+        return self.public_batch(batch)
+
+    def cancel_batch_scheduled(
+        self,
+        batch_id: str,
+        *,
+        item_ids: list[str] | None = None,
+        product_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Cancel all (or selected) pending scheduled items in a batch."""
+        item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
+        product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
+        now = float(self._now())
+        cancelled = 0
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            for item in batch.get("items") or []:
+                if item_id_set is not None and item.get("id") not in item_id_set:
+                    continue
+                if product_key_set is not None and item.get("productKey") not in product_key_set:
+                    continue
+                if item.get("status") != "scheduled":
+                    continue
+                old_str = format_schedule_time(item.get("scheduledAt"))
+                item.update(
+                    status="cancelled",
+                    step="已取消",
+                    message=f"已批量取消定时发布（原定 {old_str}）" if old_str else "已批量取消定时发布",
+                    errorCategory="",
+                    errorLabel="",
+                    errorActionHint="",
+                    updated=now,
+                )
+                item.setdefault("events", []).append({
+                    "time": now,
+                    "kind": "warning",
+                    "message": f"批量取消定时发布（原定 {old_str}）" if old_str else "批量取消定时发布",
+                })
+                item["events"] = item["events"][-40:]
+                cancelled += 1
+            if cancelled > 0:
+                self._save_batch(batch)
+        return {"batch": self.public_batch(batch), "cancelled": cancelled}
+
+    def reschedule_batch_scheduled(
+        self,
+        batch_id: str,
+        *,
+        scheduled_at: Any,
+        item_ids: list[str] | None = None,
+        product_keys: list[str] | None = None,
+        include_missed: bool = True,
+    ) -> dict[str, Any]:
+        """Batch-reschedule pending scheduled (and optionally schedule_missed failed) items in a batch."""
+        now = float(self._now())
+        new_ts = parse_scheduled_at(scheduled_at, now=now, require_future=True)
+        if new_ts is None:
+            raise ValueError("请选择有效的未来发布时间。")
+        new_str = format_schedule_time(new_ts)
+        item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
+        product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
+        rescheduled = 0
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            for item in batch.get("items") or []:
+                if item_id_set is not None and item.get("id") not in item_id_set:
+                    continue
+                if product_key_set is not None and item.get("productKey") not in product_key_set:
+                    continue
+                st = item.get("status")
+                can_reschedule_missed = (
+                    include_missed
+                    and st == "failed"
+                    and item.get("errorCategory") == "schedule_missed"
+                    and not collect_item_task_set_ids(item)
+                )
+                if st != "scheduled" and not can_reschedule_missed:
+                    continue
+                self._assert_no_conflicting_publish_locked(
+                    item.get("productKey", ""),
+                    item.get("platform", ""),
+                    exclude_item_id=str(item.get("id") or ""),
+                )
+                old_str = format_schedule_time(item.get("scheduledAt"))
+                item.update(
+                    status="scheduled",
+                    step="定时待发",
+                    message=f"已定时，将于 {new_str} 自动发布",
+                    scheduledAt=new_ts,
+                    triggeredAt=None,
+                    errorCategory="",
+                    errorLabel="",
+                    errorActionHint="",
+                    nextPollAt=0.0,
+                    pollStartedAt=0.0,
+                    updated=now,
+                )
+                ev_msg = f"批量修改定时发布时间：{old_str} → {new_str}" if old_str else f"批量设定定时发布时间：{new_str}"
+                item.setdefault("events", []).append({"time": now, "kind": "info", "message": ev_msg})
+                item["events"] = item["events"][-40:]
+                rescheduled += 1
+            if rescheduled > 0:
+                batch["scheduleMode"] = "scheduled"
+                self._save_batch(batch)
+        return {"batch": self.public_batch(batch), "rescheduled": rescheduled, "scheduledAt": new_ts}
+
+    def trigger_batch_scheduled_now(
+        self,
+        batch_id: str,
+        *,
+        item_ids: list[str] | None = None,
+        product_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Immediately trigger pending scheduled items in a batch (or for specific works)."""
+        now = float(self._now())
+        item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
+        product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
+        triggered = 0
+        skipped: list[dict[str, str]] = []
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            for item in batch.get("items") or []:
+                if item_id_set is not None and item.get("id") not in item_id_set:
+                    continue
+                if product_key_set is not None and item.get("productKey") not in product_key_set:
+                    continue
+                if item.get("status") != "scheduled":
+                    continue
+                ok_media, media_err = self._refresh_item_product_paths(item)
+                if not ok_media:
+                    skipped.append({"itemId": str(item.get("id") or ""), "reason": media_err})
+                    continue
+                try:
+                    self._assert_no_conflicting_publish_locked(
+                        item.get("productKey", ""),
+                        item.get("platform", ""),
+                        exclude_item_id=str(item.get("id") or ""),
+                    )
+                except ValueError as exc:
+                    skipped.append({"itemId": str(item.get("id") or ""), "reason": str(exc)})
+                    continue
+                old_str = format_schedule_time(item.get("scheduledAt"))
+                item.update(
+                    status="queued",
+                    step="排队中",
+                    message="已手动提前触发，正在排队发布",
+                    triggeredAt=now,
+                    errorCategory="",
+                    errorLabel="",
+                    errorActionHint="",
+                    nextPollAt=0.0,
+                    pollStartedAt=0.0,
+                    updated=now,
+                )
+                item.setdefault("events", []).append({
+                    "time": now,
+                    "kind": "info",
+                    "message": f"手动提前立即发布（原定 {old_str}）" if old_str else "手动提前立即发布",
+                })
+                item["events"] = item["events"][-40:]
+                triggered += 1
+            if triggered > 0:
+                self._save_batch(batch)
+        if triggered > 0:
+            self.tick()
+        return {"batch": self.public_batch(batch), "triggered": triggered, "skipped": skipped}
+
     def delete_batch(self, batch_id: str) -> dict[str, Any]:
         with self.app.transaction():
             path = self._batch_path(batch_id)
@@ -1419,6 +1937,8 @@ class PublishService:
                 raise ValueError("发布批次不存在。")
             if any(i.get("status") in ACTIVE_ITEM_STATUSES for i in batch.get("items") or []):
                 raise ValueError("该批次还有发布任务进行中，请完成后再删除记录。")
+            if any(i.get("status") == "scheduled" for i in batch.get("items") or []):
+                raise ValueError("该批次还有未触发的定时发布任务，请先取消定时后再删除记录。")
             path.unlink(missing_ok=True)
             if hasattr(self.app, "store"):
                 self.app.store.delete_publish_batch(batch_id)
@@ -1662,7 +2182,8 @@ class PublishService:
         max_workers = settings["concurrency"]
         platform_interval = float(settings.get("platform_interval_seconds") or 0) if self.pacing else 0.0
         risk_cb_enabled = bool(settings.get("risk_circuit_breaker", True))
-        now = time.time()
+        now = float(self._now())
+        self._process_due_scheduled_items(now)
         to_launch: list[tuple[str, str, str]] = []
         with self._dispatch_lock:
             running_count = len(self._running_items)
@@ -2270,6 +2791,34 @@ class PublishService:
                 self._running_items.discard(run_key)
 
     # ---- Public state & product status aggregation ----
+    def scheduled_offline_accounts(self) -> list[dict[str, Any]]:
+        """List cached offline accounts that currently have pending scheduled publish items."""
+        accounts = self.cached_accounts()["items"]
+        if not accounts:
+            return []
+        acc_map = {str(a.get("id") or ""): a for a in accounts if isinstance(a, dict)}
+        counts: dict[str, dict[str, Any]] = {}
+        for batch in self.batches():
+            for item in batch.get("items") or []:
+                if item.get("status") != "scheduled":
+                    continue
+                aid = str(item.get("accountId") or "")
+                live = acc_map.get(aid)
+                if live is not None and not live.get("online"):
+                    entry = counts.setdefault(aid, {
+                        "accountId": aid,
+                        "accountName": live.get("name") or item.get("accountName") or aid,
+                        "platform": item.get("platform") or live.get("platform") or "",
+                        "platformName": item.get("platformName") or live.get("platformName") or "",
+                        "count": 0,
+                        "nextScheduledAt": None,
+                    })
+                    entry["count"] += 1
+                    sched = item.get("scheduledAt")
+                    if sched and (entry["nextScheduledAt"] is None or float(sched) < float(entry["nextScheduledAt"])):
+                        entry["nextScheduledAt"] = float(sched)
+        return sorted(counts.values(), key=lambda x: float(x.get("nextScheduledAt") or 0))
+
     def public_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         items = []
         for i in batch.get("items") or []:
@@ -2282,6 +2831,8 @@ class PublishService:
             "channel": batch.get("channel", "local"),
             "visibility": batch.get("visibility", "private"),
             "aiDeclaration": bool(batch.get("aiDeclaration", True)),
+            "scheduleMode": batch.get("scheduleMode") or ("scheduled" if any(i.get("scheduledAt") for i in items) else "immediate"),
+            "scheduledAt": batch.get("scheduledAt"),
             "createdBy": batch.get("createdBy") or "",
             "createdByName": batch.get("createdByName") or "",
             "platformCircuitBreakers": batch.get("platformCircuitBreakers") or {},
@@ -2293,7 +2844,7 @@ class PublishService:
         """Aggregate publish state per productKey across all batches (newest item per platform wins)."""
         by_product: dict[str, dict[str, dict[str, Any]]] = {}
         # Batches are newest first; keep the newest non-trivial record per (productKey, platform),
-        # while preferring an already-published record over a later failed attempt unless currently active.
+        # while preferring an already-published record over a later failed/cancelled attempt unless currently active/scheduled.
         for batch in self.batches():
             for item in batch.get("items") or []:
                 pk = item.get("productKey")
@@ -2309,6 +2860,7 @@ class PublishService:
                     "step": item.get("step") or "",
                     "visibility": item.get("visibility") or "private",
                     "accountName": item.get("accountName") or "",
+                    "scheduledAt": item.get("scheduledAt"),
                     "publishedAt": item.get("publishedAt"),
                     "updated": item.get("updated"),
                     "batchId": batch["id"],
@@ -2322,20 +2874,28 @@ class PublishService:
                     prev["status"] != "published"
                     and entry["status"] == "published"
                     and prev["status"] not in ACTIVE_ITEM_STATUSES
-                    and prev["status"] != "needs_verification"
+                    and prev["status"] not in ("needs_verification", "scheduled")
                 ):
+                    bucket[plat] = entry
+                elif prev["status"] == "cancelled" and entry["status"] != "cancelled":
                     bucket[plat] = entry
 
         out: dict[str, dict[str, Any]] = {}
         for pk, plat_map in by_product.items():
-            vals = list(plat_map.values())
+            # Hide cancelled-only entries from platform chips so works return cleanly to unpublished if all cancelled
+            effective_map = {p: v for p, v in plat_map.items() if v["status"] != "cancelled"}
+            vals = list(effective_map.values())
             published_n = sum(1 for v in vals if v["status"] == "published")
             active_n = sum(1 for v in vals if v["status"] in ACTIVE_ITEM_STATUSES)
+            scheduled_times = [float(v["scheduledAt"]) for v in vals if v["status"] == "scheduled" and v.get("scheduledAt")]
+            scheduled_n = sum(1 for v in vals if v["status"] == "scheduled")
             needs_verify_n = sum(1 for v in vals if v["status"] == "needs_verification")
             paused_n = sum(1 for v in vals if v["status"] == "paused")
             failed_n = sum(1 for v in vals if v["status"] == "failed")
             if active_n:
                 overall = "publishing"
+            elif scheduled_n:
+                overall = "scheduled"
             elif published_n and published_n == len(vals):
                 overall = "published"
             elif published_n:
@@ -2350,11 +2910,13 @@ class PublishService:
                 "overall": overall,
                 "publishedCount": published_n,
                 "activeCount": active_n,
+                "scheduledCount": scheduled_n,
+                "nextScheduledAt": min(scheduled_times) if scheduled_times else None,
                 "needsVerificationCount": needs_verify_n,
                 "pausedCount": paused_n,
                 "failedCount": failed_n,
                 "totalPlatforms": len(vals),
-                "platforms": plat_map,
+                "platforms": effective_map,
             }
         return out
 
@@ -2367,4 +2929,6 @@ class PublishService:
             "batches": batches[:80],
             "productStatuses": statuses,
             "activeCount": sum(b["summary"]["active"] for b in batches),
+            "scheduledCount": sum(b["summary"].get("scheduled", 0) for b in batches),
+            "scheduledOfflineAccounts": self.scheduled_offline_accounts(),
         }

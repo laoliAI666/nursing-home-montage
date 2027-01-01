@@ -2885,17 +2885,19 @@ class Handler(BaseHTTPRequestHandler):
                     self.require_perm(actor, "publish.create_private", "没有发起私密发布的权限。")
                 payload = {**v, "_actorId": actor.user_id, "_actorName": actor.display_name}
                 batch = self.app.publish.create_batch(payload)
+                sched_n = int((batch.get("summary") or {}).get("scheduled") or 0)
+                sched_tag = "定时" if sched_n > 0 else ""
                 self.app.auth.log_audit(
                     actor,
                     action="publish.create",
                     resource_type="publish_batch",
                     resource_id=batch["id"],
-                    summary=f"提交多平台{'公开' if vis == 'public' else '私密'}发布批次（共 {batch['summary']['total']} 条）",
-                    detail={"visibility": vis, "total": batch["summary"]["total"]},
+                    summary=f"提交多平台{'公开' if vis == 'public' else '私密'}{sched_tag}发布批次（共 {batch['summary']['total']} 条）",
+                    detail={"visibility": vis, "total": batch["summary"]["total"], "scheduled": sched_n},
                     ip=ip,
                 )
                 return self.reply(201, {"batch": batch, "publish": self.app.publish.public_state()})
-            match = re.fullmatch(r"/api/publish/items/([a-f0-9]{12})/([a-f0-9]{12})/(retry|refresh|confirm-submitted|force-retry)", url.path)
+            match = re.fullmatch(r"/api/publish/items/([a-f0-9]{12})/([a-f0-9]{12})/(retry|refresh|confirm-submitted|force-retry|reschedule|cancel|trigger-now)", url.path)
             if match:
                 self.require_perm(actor, "publish.update")
                 bid, iid, act = match.groups()
@@ -2913,6 +2915,37 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 elif act == "refresh":
                     batch = self.app.publish.refresh_item(bid, iid)
+                elif act == "reschedule":
+                    batch = self.app.publish.reschedule_item(bid, iid, scheduled_at=v.get("scheduledAt"))
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.reschedule",
+                        resource_type="publish_item",
+                        resource_id=f"{bid}:{iid}",
+                        summary="修改定时发布时间",
+                        detail={"scheduledAt": v.get("scheduledAt")},
+                        ip=ip,
+                    )
+                elif act == "cancel":
+                    batch = self.app.publish.cancel_scheduled_item(bid, iid)
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.cancel_scheduled",
+                        resource_type="publish_item",
+                        resource_id=f"{bid}:{iid}",
+                        summary="取消单条定时发布任务",
+                        ip=ip,
+                    )
+                elif act == "trigger-now":
+                    batch = self.app.publish.trigger_scheduled_item_now(bid, iid)
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.trigger_now",
+                        resource_type="publish_item",
+                        resource_id=f"{bid}:{iid}",
+                        summary="手动提前立即触发定时发布",
+                        ip=ip,
+                    )
                 elif act == "confirm-submitted":
                     batch = self.app.publish.confirm_submitted(
                         bid,
@@ -2995,7 +3028,7 @@ class Handler(BaseHTTPRequestHandler):
                         ip=ip,
                     )
                 return self.reply(200, {**res, "publish": self.app.publish.public_state()})
-            match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/(retry-failed|refresh|resume-platform)", url.path)
+            match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/(retry-failed|refresh|resume-platform|cancel-scheduled|reschedule-scheduled|trigger-scheduled)", url.path)
             if match:
                 self.require_perm(actor, "publish.update")
                 bid, act = match.groups()
@@ -3031,6 +3064,44 @@ class Handler(BaseHTTPRequestHandler):
                         resource_id=bid,
                         summary=f"批次 #{bid[:6]} 解除 {res['platformName']} 风控熔断并恢复 {res['resumed']} 条排队项",
                         detail={"platform": res["platform"], "resumed": res["resumed"]},
+                        ip=ip,
+                    )
+                elif act == "cancel-scheduled":
+                    res = self.app.publish.cancel_batch_scheduled(bid, item_ids=item_ids, product_keys=product_keys)
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.cancel_scheduled",
+                        resource_type="publish_batch",
+                        resource_id=bid,
+                        summary=f"批次 #{bid[:6]} 取消 {res['cancelled']} 条定时发布项",
+                        detail={"cancelled": res["cancelled"]},
+                        ip=ip,
+                    )
+                elif act == "reschedule-scheduled":
+                    res = self.app.publish.reschedule_batch_scheduled(
+                        bid,
+                        scheduled_at=v.get("scheduledAt"),
+                        item_ids=item_ids,
+                        product_keys=product_keys,
+                    )
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.reschedule",
+                        resource_type="publish_batch",
+                        resource_id=bid,
+                        summary=f"批次 #{bid[:6]} 修改 {res['rescheduled']} 条定时发布时间",
+                        detail={"rescheduled": res["rescheduled"], "scheduledAt": res["scheduledAt"]},
+                        ip=ip,
+                    )
+                elif act == "trigger-scheduled":
+                    res = self.app.publish.trigger_batch_scheduled_now(bid, item_ids=item_ids, product_keys=product_keys)
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.trigger_now",
+                        resource_type="publish_batch",
+                        resource_id=bid,
+                        summary=f"批次 #{bid[:6]} 手动提前触发 {res['triggered']} 条定时发布项",
+                        detail={"triggered": res["triggered"]},
                         ip=ip,
                     )
                 else:

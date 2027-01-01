@@ -18,6 +18,8 @@ const PUBLISH_PLATFORMS = [
 ];
 const PUBLISH_ACTIVE_STATUSES = ['queued', 'checking', 'uploading', 'validating', 'submitting', 'polling'];
 const PUBLISH_STATUS_TEXT = {
+  scheduled: '定时待发',
+  cancelled: '已取消',
   queued: '排队中',
   checking: '校验账号',
   uploading: '上传素材',
@@ -31,6 +33,152 @@ const PUBLISH_STATUS_TEXT = {
   partial: '部分已发布',
   running: '发布中',
 };
+
+function _pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatScheduleDateTime(ts) {
+  if (!ts) return '';
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
+}
+
+function formatScheduleShort(ts) {
+  if (!ts) return '';
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  const datePart = sameYear
+    ? `${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}`
+    : `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}`;
+  return `${datePart} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
+}
+
+function scheduleCountdownText(ts) {
+  if (!ts) return '';
+  const diffSec = Math.round(Number(ts) - Date.now() / 1000);
+  if (diffSec <= 0) return '即将触发';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${Math.max(1, mins)} 分钟后`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins ? `${hours} 小时 ${remMins} 分钟后` : `${hours} 小时后`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days} 天 ${remHours} 小时后` : `${days} 天后`;
+}
+
+function toDatetimeLocalValue(ts) {
+  if (!ts) return '';
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}T${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
+}
+
+function parseDatetimeLocalValue(val) {
+  const s = String(val || '').trim();
+  if (!s) return null;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return null;
+  return Math.floor(d.getTime() / 1000);
+}
+
+function defaultScheduledTimestamp(minutesAhead = 30) {
+  const nowMs = Date.now();
+  const targetMs = nowMs + minutesAhead * 60 * 1000;
+  const stepMs = 5 * 60 * 1000;
+  const rounded = Math.ceil(targetMs / stepMs) * stepMs;
+  return Math.floor(rounded / 1000);
+}
+
+function buildSchedulePresets() {
+  const now = new Date();
+  const nowTs = Math.floor(now.getTime() / 1000);
+  const presets = [
+    { label: '30 分钟后', ts: defaultScheduledTimestamp(30) },
+    { label: '1 小时后', ts: defaultScheduledTimestamp(60) },
+  ];
+  const makeDayTime = (dayOffset, hour, minute = 0) => {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, hour, minute, 0, 0);
+    return Math.floor(d.getTime() / 1000);
+  };
+  const today18 = makeDayTime(0, 18, 0);
+  if (today18 > nowTs + 300) presets.push({ label: '今天 18:00', ts: today18 });
+  const today20 = makeDayTime(0, 20, 0);
+  if (today20 > nowTs + 300 && presets.length < 4) presets.push({ label: '今天 20:00', ts: today20 });
+  presets.push({ label: '明天 09:00', ts: makeDayTime(1, 9, 0) });
+  presets.push({ label: '明天 18:00', ts: makeDayTime(1, 18, 0) });
+  return presets;
+}
+
+window.formatScheduleDateTime = formatScheduleDateTime;
+window.formatScheduleShort = formatScheduleShort;
+window.scheduleCountdownText = scheduleCountdownText;
+
+function openRescheduleDialog({ title = '修改定时发布时间', subtitle = '', currentScheduledAt = null, onConfirm }) {
+  const initTs = (currentScheduledAt && Number(currentScheduledAt) > Date.now() / 1000 + 60)
+    ? Number(currentScheduledAt)
+    : defaultScheduledTimestamp(30);
+  const presets = buildSchedulePresets();
+  const d = document.createElement('dialog');
+  d.className = 'ui-confirm-dialog pub-reschedule-dialog';
+  d.innerHTML = `<div class="ui-confirm-inner">
+    <div class="ui-confirm-head">
+      <h2>${E(title)}</h2>
+      <button type="button" class="ui-confirm-close" data-close aria-label="关闭">${icon('close')}</button>
+    </div>
+    <div class="ui-confirm-body">
+      ${subtitle ? `<p class="subtle" style="margin:0 0 12px">${E(subtitle)}</p>` : ''}
+      <div class="form-group" style="margin:0 0 10px">
+        <label class="field-label" for="reschedule-datetime-input">新的定时发布时间</label>
+        <input type="datetime-local" class="input" id="reschedule-datetime-input" value="${E(toDatetimeLocalValue(initTs))}" min="${E(toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 60))}">
+      </div>
+      <div class="pub-schedule-presets">
+        ${presets.map(p => `<button type="button" class="pub-preset-btn" data-reschedule-preset="${p.ts}">${E(p.label)}</button>`).join('')}
+      </div>
+      <p class="inline-error" role="alert" data-reschedule-err style="margin:10px 0 0"></p>
+    </div>
+    <div class="ui-confirm-foot">
+      <button type="button" class="secondary" data-close>取消</button>
+      <button type="button" class="primary" data-reschedule-submit>确认修改时间</button>
+    </div>
+  </div>`;
+  document.body.append(d);
+  const input = d.querySelector('#reschedule-datetime-input');
+  const errEl = d.querySelector('[data-reschedule-err]');
+  const submitBtn = d.querySelector('[data-reschedule-submit]');
+  const close = () => { if (d.open) d.close(); d.remove(); };
+  d.addEventListener('click', ev => { if (ev.target === d) close(); });
+  d.querySelectorAll('[data-close]').forEach(b => { b.onclick = close; });
+  d.querySelectorAll('[data-reschedule-preset]').forEach(b => {
+    b.onclick = () => {
+      input.value = toDatetimeLocalValue(Number(b.dataset.reschedulePreset));
+      errEl.textContent = '';
+    };
+  });
+  submitBtn.onclick = async () => {
+    errEl.textContent = '';
+    const ts = parseDatetimeLocalValue(input.value);
+    if (!ts || ts <= Math.floor(Date.now() / 1000)) {
+      errEl.textContent = '定时发布时间必须晚于当前时间。';
+      return;
+    }
+    await busy(submitBtn, async () => {
+      try {
+        await onConfirm(ts);
+        close();
+      } catch (err) {
+        errEl.textContent = err.message || '修改定时时间失败';
+      }
+    });
+  };
+  d.showModal();
+  input?.focus();
+}
+window.openRescheduleDialog = openRescheduleDialog;
 
 let publishFilter = 'all';
 let workPublishFilter = 'all';
@@ -78,6 +226,8 @@ function isPublishItemReviewing(item) {
 
 function publishChipClass(status, item = null) {
   if (isPublishItemReviewing(item)) return 'is-reviewing';
+  if (status === 'scheduled') return 'is-scheduled';
+  if (status === 'cancelled') return 'is-cancelled';
   if (status === 'published') return 'is-published';
   if (status === 'partial') return 'is-partial';
   if (status === 'needs_verification' || status === 'paused') return 'is-verify';
@@ -93,15 +243,18 @@ function renderProductPublishStatusChip(info) {
   const platforms = Object.values(info.platforms || {});
   const activePlatforms = platforms.filter(p => PUBLISH_ACTIVE_STATUSES.includes(p.status));
   const allReviewing = info.overall === 'publishing' && activePlatforms.length > 0 && activePlatforms.every(isPublishItemReviewing);
+  const nextSched = info.nextScheduledAt ? formatScheduleShort(info.nextScheduledAt) : '';
   const overallLabel = info.overall === 'published'
     ? '已发布'
-    : info.overall === 'publishing'
-      ? `${allReviewing ? '审核中' : '发布中'}（${info.publishedCount}/${info.totalPlatforms}）`
-      : info.overall === 'partial'
-        ? `部分发布（${info.publishedCount}/${info.totalPlatforms}）`
-        : info.overall === 'needs_verification'
-          ? '待核实'
-          : '发布失败';
+    : info.overall === 'scheduled'
+      ? `已定时${nextSched ? ' · ' + nextSched : ''}`
+      : info.overall === 'publishing'
+        ? `${allReviewing ? '审核中' : '发布中'}（${info.publishedCount}/${info.totalPlatforms}）`
+        : info.overall === 'partial'
+          ? `部分发布（${info.publishedCount}/${info.totalPlatforms}）`
+          : info.overall === 'needs_verification'
+            ? '待核实'
+            : '发布失败';
   const chipCls = allReviewing ? 'is-reviewing' : publishChipClass(info.overall);
   return `<span class="publish-chip ${chipCls}">${E(overallLabel)}</span>`;
 }
@@ -111,17 +264,20 @@ function renderProductPublishPlatformChips(info, productKey = '') {
   if (!list.length) return '<span class="work-list-empty">—</span>';
   const chipsHtml = list.map(p => {
     const reviewing = isPublishItemReviewing(p);
+    const schedShort = p.scheduledAt ? formatScheduleShort(p.scheduledAt) : '';
     const suffix = p.status === 'published'
       ? ' ✓'
-      : p.status === 'needs_verification'
-        ? ' 待核实'
-        : p.status === 'failed'
-          ? ' 失败'
-          : p.status === 'paused'
-            ? ' 已暂停'
-            : reviewing
-              ? ' 审核中'
-              : ' 发布中';
+      : p.status === 'scheduled'
+        ? ` 定时${schedShort ? ' ' + schedShort : ''}`
+        : p.status === 'needs_verification'
+          ? ' 待核实'
+          : p.status === 'failed'
+            ? ' 失败'
+            : p.status === 'paused'
+              ? ' 已暂停'
+              : reviewing
+                ? ' 审核中'
+                : ' 发布中';
     const vis = p.visibility === 'private' ? '·私密' : '';
     const targetHref = p.batchId ? `#publish/${E(p.batchId)}` : '#publish';
     const tipText = p.accountName ? `${p.accountName} · ${p.message || ''}` : (p.message || '');
@@ -538,6 +694,7 @@ function collectWorksCatalog(institutionFilter = '') {
 function matchesWorkPublishFilter(item) {
   if (workPublishFilter === 'all') return true;
   const overall = item.pubInfo?.overall || 'unpublished';
+  if (workPublishFilter === 'scheduled') return overall === 'scheduled';
   if (workPublishFilter === 'published') return overall === 'published' || overall === 'partial';
   if (workPublishFilter === 'publishing') return overall === 'publishing';
   if (workPublishFilter === 'unpublished') return overall === 'unpublished' || overall === 'failed';
@@ -726,6 +883,10 @@ async function openPublishDialog(itemsToPublish, opener) {
       ? '尚未配置蚁小二 API Key，请先前往「设置 → 多平台分发（蚁小二）」完成配置。'
       : (isLocal && !settings.clientId ? '当前为本机客户端发布模式，请先前往设置页填写蚁小二 ClientID。' : '');
 
+    const defaultSchedTs = defaultScheduledTimestamp(30);
+    const defaultSchedVal = toDatetimeLocalValue(defaultSchedTs);
+    const presets = buildSchedulePresets();
+
     const optionsHtml = `<div class="publish-dialog-options">
       <div class="form-group" style="margin:0">
         <label class="field-label" for="dlg-publish-visibility">本次发布可见性</label>
@@ -740,6 +901,26 @@ async function openPublishDialog(itemsToPublish, opener) {
           <option value="local" ${isLocal ? 'selected' : ''}>本机客户端发布${settings.clientId ? '' : '（未填 ClientID）'}</option>
           <option value="cloud" ${!isLocal ? 'selected' : ''}>云发布（需账号已配代理）</option>
         </select>
+      </div>
+      <div class="pub-schedule-box" style="grid-column:1 / -1">
+        <div class="pub-schedule-mode-row">
+          <span class="field-label" style="margin:0">发布时机</span>
+          <div class="pub-schedule-mode-switch" role="radiogroup" aria-label="选择发布时机">
+            <label class="pub-mode-pill is-active"><input type="radio" name="dlg-publish-schedule-mode" value="immediate" checked><span>立即发布</span></label>
+            <label class="pub-mode-pill"><input type="radio" name="dlg-publish-schedule-mode" value="scheduled"><span>${icon('clock')} 定时发布</span></label>
+          </div>
+        </div>
+        <div id="dlg-schedule-fields" class="pub-schedule-fields" hidden>
+          <div class="pub-schedule-input-row">
+            <label class="field-label" for="dlg-publish-scheduled-at" style="margin:0;white-space:nowrap">预定发布时间</label>
+            <input type="datetime-local" class="input" id="dlg-publish-scheduled-at" value="${E(defaultSchedVal)}" min="${E(toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 60))}">
+          </div>
+          <div class="pub-schedule-presets">
+            ${presets.map(p => `<button type="button" class="pub-preset-btn" data-dlg-sched-preset="${p.ts}">${E(p.label)}</button>`).join('')}
+          </div>
+          <p class="form-help" style="margin:6px 0 0">到点后自动提交至所选平台；未触发前可随时在「发布任务」修改时间、立即发布或取消。若工作台离线超过 15 分钟错过预定时间，将标记为「已错过定时」等待人工改期或补发。</p>
+          <div id="dlg-schedule-local-note" class="pub-schedule-local-note" ${isLocal ? '' : 'hidden'}>提示：当前为「本机客户端」通道，到点时请保持本机工作台与蚁小二桌面客户端处于运行状态；无人值守建议使用云服务器 + 云发布。</div>
+        </div>
       </div>
       <div class="switch-row" style="margin:0;grid-column:1 / -1">
         <label for="dlg-publish-ai">自动附带 AI 合成内容声明（抖音/小红书/视频号/快手）</label>
@@ -779,6 +960,11 @@ async function openPublishDialog(itemsToPublish, opener) {
           </div>
         </div>
         <div class="publish-dialog-platforms">${platChecks}</div>
+        <div class="pub-item-schedule-row" data-dlg-item-sched-wrap="${idx}" hidden>
+          <label for="dlg-item-sched-${idx}">${icon('clock')} 本条发布时间</label>
+          <input type="datetime-local" class="input" id="dlg-item-sched-${idx}" data-dlg-item-sched="${idx}" data-custom="0" value="${E(defaultSchedVal)}">
+          <button type="button" class="text-button" data-dlg-item-sched-reset="${idx}" hidden>跟随统一时间</button>
+        </div>
         <details class="publish-dialog-copy">
           <summary>预览/微调发布标题与文案（默认自动读取发布文案）</summary>
           <div class="publish-dialog-copy-fields">
@@ -793,14 +979,105 @@ async function openPublishDialog(itemsToPublish, opener) {
 
     body.querySelector('[data-go-settings]')?.addEventListener('click', () => d.close());
 
+    const getScheduleMode = () => body.querySelector('input[name="dlg-publish-schedule-mode"]:checked')?.value || 'immediate';
+    const globalSchedInput = body.querySelector('#dlg-publish-scheduled-at');
+    const syncGlobalTimeToCards = () => {
+      const val = globalSchedInput?.value || '';
+      body.querySelectorAll('input[data-dlg-item-sched]').forEach(inp => {
+        if (inp.dataset.custom !== '1') inp.value = val;
+      });
+    };
+
+    body.querySelectorAll('[data-dlg-sched-preset]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (globalSchedInput) {
+          globalSchedInput.value = toDatetimeLocalValue(Number(btn.dataset.dlgSchedPreset));
+          syncGlobalTimeToCards();
+          recalc();
+        }
+      });
+    });
+
+    globalSchedInput?.addEventListener('input', () => {
+      syncGlobalTimeToCards();
+      recalc();
+    });
+
+    body.querySelectorAll('input[data-dlg-item-sched]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const idx = inp.dataset.dlgItemSched;
+        const isDiff = inp.value !== (globalSchedInput?.value || '');
+        inp.dataset.custom = isDiff ? '1' : '0';
+        const resetBtn = body.querySelector(`[data-dlg-item-sched-reset="${idx}"]`);
+        if (resetBtn) resetBtn.hidden = !isDiff;
+        recalc();
+      });
+    });
+
+    body.querySelectorAll('[data-dlg-item-sched-reset]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = btn.dataset.dlgItemSchedReset;
+        const inp = body.querySelector(`input[data-dlg-item-sched="${idx}"]`);
+        if (inp) {
+          inp.dataset.custom = '0';
+          inp.value = globalSchedInput?.value || '';
+        }
+        btn.hidden = true;
+        recalc();
+      });
+    });
+
     const recalc = () => {
+      const mode = getScheduleMode();
+      const isScheduled = mode === 'scheduled';
+      body.querySelectorAll('.pub-mode-pill').forEach(pill => {
+        const radio = pill.querySelector('input[type="radio"]');
+        pill.classList.toggle('is-active', Boolean(radio?.checked));
+      });
+      const schedFields = body.querySelector('#dlg-schedule-fields');
+      if (schedFields) schedFields.hidden = !isScheduled;
+      const eligibleCount = (prep.items || []).filter(x => x.eligible).length;
+      body.querySelectorAll('[data-dlg-item-sched-wrap]').forEach(wrap => {
+        // Show per-item time override when scheduled mode is on and there are multiple works
+        wrap.hidden = !(isScheduled && eligibleCount > 1);
+      });
+
+      const curChannel = body.querySelector('#dlg-publish-channel')?.value || settings.channel || 'local';
+      const localNote = body.querySelector('#dlg-schedule-local-note');
+      if (localNote) localNote.hidden = !(isScheduled && curChannel === 'local');
+
       const checkedBoxes = [...body.querySelectorAll('input[data-dlg-platform]:checked')];
       const checkedCount = checkedBoxes.length;
-      submitBtn.textContent = checkedCount ? `确认提交发布（${checkedCount} 个平台子项）` : '请至少勾选一个可用平台';
-      submitBtn.disabled = Boolean(needConfigMsg) || checkedCount === 0;
+      let schedError = '';
+      if (isScheduled) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const globalTs = parseDatetimeLocalValue(globalSchedInput?.value);
+        if (!globalTs || globalTs <= nowSec) {
+          schedError = '定时发布时间必须晚于当前时间。';
+        } else if (eligibleCount > 1) {
+          const usedIdx = new Set(checkedBoxes.map(cb => cb.dataset.dlgItem));
+          for (const idx of usedIdx) {
+            const inp = body.querySelector(`input[data-dlg-item-sched="${idx}"]`);
+            const ts = parseDatetimeLocalValue(inp?.value);
+            if (!ts || ts <= nowSec) {
+              schedError = '每条视频的定时发布时间都必须晚于当前时间。';
+              break;
+            }
+          }
+        }
+      }
+      errSlot.textContent = schedError;
+      if (checkedCount) {
+        submitBtn.textContent = isScheduled
+          ? `确认创建定时发布（${checkedCount} 个平台子项）`
+          : `确认提交发布（${checkedCount} 个平台子项）`;
+      } else {
+        submitBtn.textContent = '请至少勾选一个可用平台';
+      }
+      submitBtn.disabled = Boolean(needConfigMsg) || checkedCount === 0 || Boolean(schedError);
+
       const warnBox = body.querySelector('#dlg-publish-proxy-warn');
       if (warnBox) {
-        const curChannel = body.querySelector('#dlg-publish-channel')?.value || settings.channel || 'local';
         const riskyShared = curChannel === 'cloud'
           ? checkedBoxes.filter(cb =>
               (cb.dataset.dlgPlatform === 'douyin' || cb.dataset.dlgPlatform === 'kuaishou')
@@ -822,6 +1099,15 @@ async function openPublishDialog(itemsToPublish, opener) {
 
     submitBtn.onclick = async () => {
       errSlot.textContent = '';
+      const mode = getScheduleMode();
+      const isScheduled = mode === 'scheduled';
+      const nowSec = Math.floor(Date.now() / 1000);
+      const batchScheduledAt = isScheduled ? parseDatetimeLocalValue(globalSchedInput?.value) : null;
+      if (isScheduled && (!batchScheduledAt || batchScheduledAt <= nowSec)) {
+        errSlot.textContent = '定时发布时间必须晚于当前时间。';
+        return;
+      }
+      const eligibleCount = (prep.items || []).filter(x => x.eligible).length;
       const payloadItems = [];
       (prep.items || []).forEach((item, idx) => {
         if (!item.eligible) return;
@@ -832,6 +1118,15 @@ async function openPublishDialog(itemsToPublish, opener) {
           if (cb.dataset.dlgAccount) accountIds[cb.dataset.dlgPlatform] = cb.dataset.dlgAccount;
           return cb.dataset.dlgPlatform;
         });
+        let itemScheduledAt = null;
+        if (isScheduled) {
+          if (eligibleCount > 1) {
+            const inp = body.querySelector(`input[data-dlg-item-sched="${idx}"]`);
+            itemScheduledAt = parseDatetimeLocalValue(inp?.value) || batchScheduledAt;
+          } else {
+            itemScheduledAt = batchScheduledAt;
+          }
+        }
         payloadItems.push({
           taskId: item.taskId,
           index: item.index,
@@ -840,10 +1135,15 @@ async function openPublishDialog(itemsToPublish, opener) {
           accountIds,
           title: body.querySelector(`[data-dlg-title="${idx}"]`)?.value || item.title,
           description: body.querySelector(`[data-dlg-desc="${idx}"]`)?.value ?? item.description,
+          ...(isScheduled ? { scheduledAt: itemScheduledAt } : {}),
         });
       });
       if (!payloadItems.length) {
         errSlot.textContent = '请至少勾选一个在线平台账号。';
+        return;
+      }
+      if (isScheduled && payloadItems.some(it => !it.scheduledAt || it.scheduledAt <= nowSec)) {
+        errSlot.textContent = '每条视频的定时发布时间都必须晚于当前时间。';
         return;
       }
       await busy(submitBtn, async () => {
@@ -852,12 +1152,19 @@ async function openPublishDialog(itemsToPublish, opener) {
             visibility: $('#dlg-publish-visibility')?.value || 'private',
             channel: $('#dlg-publish-channel')?.value || 'local',
             aiDeclaration: Boolean($('#dlg-publish-ai')?.checked),
+            scheduleMode: isScheduled ? 'scheduled' : 'immediate',
+            ...(isScheduled ? { scheduledAt: batchScheduledAt } : {}),
             items: payloadItems,
           });
           publishSelection.clear();
           await refresh(false);
           d.close();
-          notify('发布任务已提交，正在后台执行');
+          if (isScheduled) {
+            const nextAt = created?.batch?.summary?.nextScheduledAt || batchScheduledAt;
+            notify(`定时发布已创建，将于 ${formatScheduleDateTime(nextAt)} 自动发布`);
+          } else {
+            notify('发布任务已提交，正在后台执行');
+          }
           setRoute(created?.batch?.id ? `publish/${created.batch.id}` : 'publish');
         } catch (err) {
           errSlot.textContent = err.message;
@@ -1218,6 +1525,140 @@ document.addEventListener('click', async e => {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/refresh`, {});
         await refreshPublishAfterAction();
         notify('已刷新平台发布状态');
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-reschedule-item') {
+    const bid = btn.dataset.batch || '';
+    const iid = btn.dataset.item || '';
+    const curAt = btn.dataset.scheduledAt ? Number(btn.dataset.scheduledAt) : null;
+    openRescheduleDialog({
+      title: '修改定时发布时间',
+      subtitle: btn.dataset.itemTitle || '',
+      currentScheduledAt: curAt,
+      onConfirm: async ts => {
+        await api(`/api/publish/items/${bid}/${iid}/reschedule`, { scheduledAt: ts });
+        await refreshPublishAfterAction();
+        notify(`已修改定时发布时间为 ${formatScheduleDateTime(ts)}`);
+      },
+    });
+    return;
+  }
+  if (action === 'publish-cancel-item') {
+    const bid = btn.dataset.batch || '';
+    const iid = btn.dataset.item || '';
+    const ok = await window.uiConfirm({
+      title: '确认取消这条定时发布？',
+      message: '取消后到点将不会再自动发布，该作品可在成品库重新发起发布。',
+      confirmLabel: '确认取消定时',
+      danger: true,
+    });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        await api(`/api/publish/items/${bid}/${iid}/cancel`, {});
+        await refreshPublishAfterAction();
+        notify('已取消该条定时发布');
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-trigger-item-now') {
+    const bid = btn.dataset.batch || '';
+    const iid = btn.dataset.item || '';
+    const ok = await window.uiConfirm({
+      title: '确认立即发布这条定时任务？',
+      message: '将不再等待预定时间，立即进入后台发布队列执行。',
+      confirmLabel: '立即发布',
+    });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        await api(`/api/publish/items/${bid}/${iid}/trigger-now`, {});
+        await refreshPublishAfterAction();
+        notify('已立即触发，正在后台排队发布');
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-reschedule-work') {
+    const bid = btn.dataset.batch || '';
+    const pk = btn.dataset.productKey || '';
+    const curAt = btn.dataset.scheduledAt ? Number(btn.dataset.scheduledAt) : null;
+    openRescheduleDialog({
+      title: '修改该作品定时发布时间',
+      subtitle: '将同步修改该作品在此批次下所有待定时（或错过定时）平台的发布时间。',
+      currentScheduledAt: curAt,
+      onConfirm: async ts => {
+        const res = await api(`/api/publish/batches/${bid}/reschedule-scheduled`, { productKeys: [pk], scheduledAt: ts });
+        await refreshPublishAfterAction();
+        notify(`已修改 ${res.rescheduled || 0} 个平台的定时时间为 ${formatScheduleDateTime(ts)}`);
+      },
+    });
+    return;
+  }
+  if (action === 'publish-cancel-work-scheduled') {
+    const bid = btn.dataset.batch || '';
+    const pk = btn.dataset.productKey || '';
+    const ok = await window.uiConfirm({
+      title: '取消该作品所有定时发布？',
+      message: '将取消该作品在此批次下全部尚未触发的定时平台任务。',
+      confirmLabel: '确认取消定时',
+      danger: true,
+    });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        const res = await api(`/api/publish/batches/${bid}/cancel-scheduled`, { productKeys: [pk] });
+        await refreshPublishAfterAction();
+        notify(`已取消 ${res.cancelled || 0} 个平台的定时发布`);
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-trigger-work-scheduled') {
+    const bid = btn.dataset.batch || '';
+    const pk = btn.dataset.productKey || '';
+    const ok = await window.uiConfirm({
+      title: '立即发布该作品的所有定时平台？',
+      message: '将不等预定时间，立即将该作品下全部待定时平台切入发布队列。',
+      confirmLabel: '立即发布',
+    });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        const res = await api(`/api/publish/batches/${bid}/trigger-scheduled`, { productKeys: [pk] });
+        await refreshPublishAfterAction();
+        notify(`已提前触发 ${res.triggered || 0} 个平台，正在后台排队发布`);
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-cancel-batch-scheduled') {
+    const bid = btn.dataset.batch || '';
+    const ok = await window.uiConfirm({
+      title: `取消批次 #${bid.slice(0, 6)} 全部待定时任务？`,
+      message: '将取消该批次内所有尚未触发的定时发布项（已发布或正在发布中的项不受影响）。',
+      confirmLabel: '确认取消全部定时',
+      danger: true,
+    });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        const res = await api(`/api/publish/batches/${bid}/cancel-scheduled`, {});
+        await refreshPublishAfterAction();
+        notify(`已取消 ${res.cancelled || 0} 条待定时发布项`);
       } catch (err) {
         notify(err.message, true);
       }

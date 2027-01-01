@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 ACTIVE_TASK_STATUSES = ("draft", "queued", "running", "stopping", "needs_input", "interrupted", "failed")
 ACTIVE_PUBLISH_STATUSES = ("queued", "checking", "uploading", "validating", "submitting", "polling")
 
@@ -172,6 +172,9 @@ CREATE TABLE IF NOT EXISTS publish_batches (
     paused_count INTEGER NOT NULL DEFAULT 0,
     needs_verification_count INTEGER NOT NULL DEFAULT 0,
     active_count INTEGER NOT NULL DEFAULT 0,
+    scheduled_count INTEGER NOT NULL DEFAULT 0,
+    cancelled_count INTEGER NOT NULL DEFAULT 0,
+    next_scheduled_at REAL,
     circuit_breakers_json TEXT NOT NULL DEFAULT '{}',
     platforms_csv TEXT NOT NULL DEFAULT '',
     person_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -207,6 +210,7 @@ CREATE TABLE IF NOT EXISTS publish_items (
     task_set_id TEXT NOT NULL DEFAULT '',
     publish_url TEXT NOT NULL DEFAULT '',
     next_poll_at REAL NOT NULL DEFAULT 0,
+    scheduled_at REAL,
     published_at REAL,
     created_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0,
@@ -216,6 +220,7 @@ CREATE INDEX IF NOT EXISTS idx_pub_items_batch ON publish_items (batch_id);
 CREATE INDEX IF NOT EXISTS idx_pub_items_batch_filter ON publish_items (batch_id, platform, status, person_id);
 CREATE INDEX IF NOT EXISTS idx_pub_items_product_plat ON publish_items (product_key, platform, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pub_items_active ON publish_items (status, next_poll_at);
+CREATE INDEX IF NOT EXISTS idx_pub_items_scheduled ON publish_items (status, scheduled_at);
 
 CREATE TABLE IF NOT EXISTS institutions_index (
     id TEXT PRIMARY KEY,
@@ -373,7 +378,12 @@ class WorkbenchStore:
                 self._ensure_column(conn, "publish_batches", col, "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "publish_batches", "needs_verification_count", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "publish_batches", "paused_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "publish_batches", "scheduled_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "publish_batches", "cancelled_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "publish_batches", "next_scheduled_at", "REAL")
             self._ensure_column(conn, "publish_batches", "circuit_breakers_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "publish_items", "scheduled_at", "REAL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pub_items_scheduled ON publish_items (status, scheduled_at)")
             for col in ("created_by_name", "updated_by_name"):
                 self._ensure_column(conn, "institutions_index", col, "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "products", "duration_seconds", "REAL")
@@ -734,9 +744,10 @@ class WorkbenchStore:
             INSERT OR REPLACE INTO publish_batches (
                 id, channel, visibility, ai_declaration, status,
                 total_count, published_count, failed_count, paused_count, needs_verification_count, active_count,
+                scheduled_count, cancelled_count, next_scheduled_at,
                 circuit_breakers_json, platforms_csv, person_ids_json, search_text,
                 created_by, created_by_name, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pub["id"],
@@ -750,6 +761,9 @@ class WorkbenchStore:
                 int(summary.get("paused") or 0),
                 int(summary.get("needsVerification") or 0),
                 int(summary.get("active") or 0),
+                int(summary.get("scheduled") or 0),
+                int(summary.get("cancelled") or 0),
+                _opt_float(summary.get("nextScheduledAt")),
                 json.dumps(pub.get("platformCircuitBreakers") or batch.get("platformCircuitBreakers") or {}, ensure_ascii=False),
                 "," + ",".join(plats) + "," if plats else "",
                 json.dumps(pids, ensure_ascii=False),
@@ -775,8 +789,8 @@ class WorkbenchStore:
                     title, institution_name, person_id, person_name,
                     platform, platform_name, account_id, account_name,
                     visibility, channel, status, step, message, task_set_id,
-                    publish_url, next_poll_at, published_at, created_at, updated_at, item_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    publish_url, next_poll_at, scheduled_at, published_at, created_at, updated_at, item_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item["id"],
@@ -801,6 +815,7 @@ class WorkbenchStore:
                     str(item.get("taskSetId") or ""),
                     str(item.get("publishUrl") or ""),
                     float(item.get("nextPollAt") or 0),
+                    _opt_float(item.get("scheduledAt")),
                     item.get("publishedAt"),
                     float(item.get("created") or 0),
                     float(item.get("updated") or 0),
@@ -830,7 +845,7 @@ class WorkbenchStore:
         rows = conn.execute(
             f"""
             SELECT product_key, platform, platform_name, status, step, visibility,
-                   account_name, published_at, updated_at, batch_id, id, publish_url, message
+                   account_name, scheduled_at, published_at, updated_at, batch_id, id, publish_url, message
             FROM publish_items
             {where}
             ORDER BY created_at DESC, updated_at DESC
@@ -851,6 +866,7 @@ class WorkbenchStore:
                 "step": r["step"],
                 "visibility": r["visibility"],
                 "accountName": r["account_name"],
+                "scheduledAt": r["scheduled_at"],
                 "publishedAt": r["published_at"],
                 "updated": r["updated_at"],
                 "batchId": r["batch_id"],
@@ -860,19 +876,31 @@ class WorkbenchStore:
             }
             if prev is None:
                 bucket[plat] = entry
-            elif prev["status"] != "published" and entry["status"] == "published" and prev["status"] not in ACTIVE_PUBLISH_STATUSES:
+            elif (
+                prev["status"] != "published"
+                and entry["status"] == "published"
+                and prev["status"] not in ACTIVE_PUBLISH_STATUSES
+                and prev["status"] not in ("needs_verification", "scheduled")
+            ):
+                bucket[plat] = entry
+            elif prev["status"] == "cancelled" and entry["status"] != "cancelled":
                 bucket[plat] = entry
 
         out: dict[str, dict[str, Any]] = {}
         for pk, plat_map in by_product.items():
-            vals = list(plat_map.values())
+            effective_map = {p: v for p, v in plat_map.items() if v["status"] != "cancelled"}
+            vals = list(effective_map.values())
             published_n = sum(1 for v in vals if v["status"] == "published")
             active_n = sum(1 for v in vals if v["status"] in ACTIVE_PUBLISH_STATUSES)
+            sched_times = [float(v["scheduledAt"]) for v in vals if v["status"] == "scheduled" and v.get("scheduledAt")]
+            scheduled_n = sum(1 for v in vals if v["status"] == "scheduled")
             failed_n = sum(1 for v in vals if v["status"] == "failed")
             paused_n = sum(1 for v in vals if v["status"] == "paused")
             verify_n = sum(1 for v in vals if v["status"] == "needs_verification")
             if active_n:
                 overall = "publishing"
+            elif scheduled_n:
+                overall = "scheduled"
             elif published_n and published_n == len(vals):
                 overall = "published"
             elif verify_n:
@@ -887,11 +915,13 @@ class WorkbenchStore:
                 "overall": overall,
                 "publishedCount": published_n,
                 "activeCount": active_n,
+                "scheduledCount": scheduled_n,
+                "nextScheduledAt": min(sched_times) if sched_times else None,
                 "failedCount": failed_n,
                 "pausedCount": paused_n,
                 "needsVerificationCount": verify_n,
                 "totalPlatforms": len(vals),
-                "platforms": plat_map,
+                "platforms": effective_map,
             }
         return out
 
@@ -1006,6 +1036,8 @@ class WorkbenchStore:
 
         if publish_status == "unpublished":
             clauses.append("publish_overall IN ('unpublished','failed')")
+        elif publish_status == "scheduled":
+            clauses.append("publish_overall = 'scheduled'")
         elif publish_status == "publishing":
             clauses.append("publish_overall = 'publishing'")
         elif publish_status == "published":
@@ -1095,6 +1127,7 @@ class WorkbenchStore:
             SELECT COUNT(*) AS total,
                    COUNT(*) AS accepted_cnt,
                    SUM(CASE WHEN publish_overall IN ('unpublished','failed') THEN 1 ELSE 0 END) AS unpub_cnt,
+                   SUM(CASE WHEN publish_overall = 'scheduled' THEN 1 ELSE 0 END) AS sched_cnt,
                    SUM(CASE WHEN publish_overall = 'publishing' THEN 1 ELSE 0 END) AS pubing_cnt,
                    SUM(CASE WHEN publish_overall IN ('published','partial') THEN 1 ELSE 0 END) AS pubed_cnt
             FROM products
@@ -1110,6 +1143,7 @@ class WorkbenchStore:
                 "total": int(summary_row["total"] or 0),
                 "accepted": int(summary_row["accepted_cnt"] or 0),
                 "unpublished": int(summary_row["unpub_cnt"] or 0),
+                "scheduled": int(summary_row["sched_cnt"] or 0),
                 "publishing": int(summary_row["pubing_cnt"] or 0),
                 "published": int(summary_row["pubed_cnt"] or 0),
             },
@@ -1157,6 +1191,8 @@ class WorkbenchStore:
             active_placeholders = ",".join("?" for _ in ACTIVE_PUBLISH_STATUSES)
             item_clauses.append(f"pi.status IN ({active_placeholders})")
             item_params.extend(ACTIVE_PUBLISH_STATUSES)
+        elif status == "scheduled":
+            item_clauses.append("pi.status = 'scheduled'")
         elif status == "published":
             batch_clauses.append("pb.status = 'published'")
             item_clauses.append("pi.status = 'published'")
@@ -1257,7 +1293,9 @@ class WorkbenchStore:
             f"""
             SELECT pb.id, pb.channel, pb.visibility, pb.ai_declaration, pb.status,
                    pb.total_count, pb.published_count, pb.failed_count, pb.paused_count,
-                   pb.needs_verification_count, pb.active_count, pb.circuit_breakers_json,
+                   pb.needs_verification_count, pb.active_count,
+                   pb.scheduled_count, pb.cancelled_count, pb.next_scheduled_at,
+                   pb.circuit_breakers_json,
                    pb.created_by, pb.created_by_name, pb.created_at, pb.updated_at,
                    COALESCE(ba.work_count, 0) AS work_count
             FROM publish_batches pb
@@ -1339,6 +1377,8 @@ class WorkbenchStore:
                             "paused": 0,
                             "needsVerification": 0,
                             "active": 0,
+                            "scheduled": 0,
+                            "cancelled": 0,
                         },
                     )
                     ps["total"] += 1
@@ -1351,6 +1391,10 @@ class WorkbenchStore:
                         ps["paused"] += 1
                     elif st_val == "needs_verification":
                         ps["needsVerification"] += 1
+                    elif st_val == "scheduled":
+                        ps["scheduled"] += 1
+                    elif st_val == "cancelled":
+                        ps["cancelled"] += 1
                     elif st_val in ACTIVE_PUBLISH_STATUSES:
                         ps["active"] += 1
 
@@ -1420,6 +1464,9 @@ class WorkbenchStore:
             paused_c = int(r["paused_count"] or 0)
             verify_c = int(r["needs_verification_count"] or 0)
             active_c = int(r["active_count"] or 0)
+            sched_c = int(r["scheduled_count"] or 0)
+            cancel_c = int(r["cancelled_count"] or 0)
+            next_sched = r["next_scheduled_at"]
             work_c = int(r["work_count"] or len(bm.get("workKeys") or ()))
             try:
                 breakers = json.loads(r["circuit_breakers_json"] or "{}")
@@ -1457,6 +1504,9 @@ class WorkbenchStore:
                     "paused": paused_c,
                     "needsVerification": verify_c,
                     "active": active_c,
+                    "scheduled": sched_c,
+                    "cancelled": cancel_c,
+                    "nextScheduledAt": next_sched,
                     "trippedPlatforms": tripped_plats,
                     "status": r["status"],
                 },
@@ -1468,12 +1518,16 @@ class WorkbenchStore:
             """
             SELECT COALESCE(SUM(total_count), 0) AS total_items,
                    COALESCE(SUM(active_count), 0) AS active_items,
+                   COALESCE(SUM(scheduled_count), 0) AS scheduled_items,
+                   COALESCE(SUM(cancelled_count), 0) AS cancelled_items,
+                   MIN(CASE WHEN scheduled_count > 0 THEN next_scheduled_at END) AS next_scheduled_at,
                    COALESCE(SUM(published_count), 0) AS published_items,
                    COALESCE(SUM(failed_count), 0) AS failed_items,
                    COALESCE(SUM(paused_count), 0) AS paused_items,
                    COALESCE(SUM(needs_verification_count), 0) AS needs_verification_items,
                    COUNT(*) AS total_batches,
                    COALESCE(SUM(CASE WHEN active_count > 0 THEN 1 ELSE 0 END), 0) AS active_batches,
+                   COALESCE(SUM(CASE WHEN scheduled_count > 0 THEN 1 ELSE 0 END), 0) AS scheduled_batches,
                    COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS published_batches,
                    COALESCE(SUM(CASE WHEN status = 'partial' THEN 1 ELSE 0 END), 0) AS partial_batches,
                    COALESCE(SUM(CASE WHEN failed_count > 0 OR needs_verification_count > 0 OR paused_count > 0 THEN 1 ELSE 0 END), 0) AS failed_batches
@@ -1492,6 +1546,7 @@ class WorkbenchStore:
             "sortOrder": sort_order,
             "tabCounts": {
                 "all": int(agg["total_batches"] or 0),
+                "scheduled": int(agg["scheduled_batches"] or 0),
                 "active": int(agg["active_batches"] or 0),
                 "published": int(agg["published_batches"] or 0),
                 "partial": int(agg["partial_batches"] or 0),
@@ -1500,12 +1555,17 @@ class WorkbenchStore:
             "summary": {
                 "totalItems": int(agg["total_items"] or 0),
                 "activeItems": int(agg["active_items"] or 0),
+                "scheduledItems": int(agg["scheduled_items"] or 0),
+                "cancelledItems": int(agg["cancelled_items"] or 0),
+                "nextScheduledAt": agg["next_scheduled_at"],
                 "publishedItems": int(agg["published_items"] or 0),
                 "failedItems": int(agg["failed_items"] or 0),
                 "pausedItems": int(agg["paused_items"] or 0),
                 "needsVerificationItems": int(agg["needs_verification_items"] or 0),
                 "totalBatches": int(agg["total_batches"] or 0),
                 "activeBatches": int(agg["active_batches"] or 0),
+                "scheduledBatches": int(agg["scheduled_batches"] or 0),
+                "scheduledOfflineAccounts": self.app.publish.scheduled_offline_accounts(),
             },
         }
 
@@ -1539,7 +1599,9 @@ class WorkbenchStore:
             """
             SELECT id, channel, visibility, ai_declaration, status,
                    total_count, published_count, failed_count, paused_count,
-                   needs_verification_count, active_count, circuit_breakers_json,
+                   needs_verification_count, active_count,
+                   scheduled_count, cancelled_count, next_scheduled_at,
+                   circuit_breakers_json,
                    created_by, created_by_name, created_at, updated_at
             FROM publish_batches
             WHERE id = ?
@@ -1643,6 +1705,8 @@ class WorkbenchStore:
                         "paused": 0,
                         "needsVerification": 0,
                         "active": 0,
+                        "scheduled": 0,
+                        "cancelled": 0,
                     },
                 )
                 ps["total"] += 1
@@ -1655,6 +1719,10 @@ class WorkbenchStore:
                     ps["paused"] += 1
                 elif st_val == "needs_verification":
                     ps["needsVerification"] += 1
+                elif st_val == "scheduled":
+                    ps["scheduled"] += 1
+                elif st_val == "cancelled":
+                    ps["cancelled"] += 1
                 elif st_val in ACTIVE_PUBLISH_STATUSES:
                     ps["active"] += 1
 
@@ -1664,6 +1732,9 @@ class WorkbenchStore:
         paused_c = int(brow["paused_count"] or 0)
         verify_c = int(brow["needs_verification_count"] or 0)
         active_c = int(brow["active_count"] or 0)
+        sched_c = int(brow["scheduled_count"] or 0)
+        cancel_c = int(brow["cancelled_count"] or 0)
+        next_sched = brow["next_scheduled_at"]
         try:
             breakers = json.loads(brow["circuit_breakers_json"] or "{}")
             if not isinstance(breakers, dict):
@@ -1695,6 +1766,9 @@ class WorkbenchStore:
                 "paused": paused_c,
                 "needsVerification": verify_c,
                 "active": active_c,
+                "scheduled": sched_c,
+                "cancelled": cancel_c,
+                "nextScheduledAt": next_sched,
                 "trippedPlatforms": tripped_plats,
                 "status": brow["status"],
                 "workCount": len(work_order_map),
@@ -1713,9 +1787,11 @@ class WorkbenchStore:
             "polling": 6,
             "checking": 7,
             "queued": 8,
+            "scheduled": 8.2,
             "running": 5,
             "partial": 4,
             "published": 9,
+            "cancelled": 10,
         }
         reverse = sort_order == "desc"
 
@@ -1759,9 +1835,15 @@ class WorkbenchStore:
                 paused_n = sum(1 for x in sub if x.get("status") == "paused")
                 ver = sum(1 for x in sub if x.get("status") == "needs_verification")
                 act = sum(1 for x in sub if x.get("status") in ACTIVE_PUBLISH_STATUSES)
+                sched_n = sum(1 for x in sub if x.get("status") == "scheduled")
+                cancel_n = sum(1 for x in sub if x.get("status") == "cancelled")
+                missed_n = sum(1 for x in sub if x.get("status") == "failed" and x.get("errorCategory") == "schedule_missed")
+                sched_times = [float(x["scheduledAt"]) for x in sub if x.get("status") == "scheduled" and x.get("scheduledAt")]
                 ref = sum(1 for x in sub if collect_item_task_set_ids(x) and x.get("status") != "published")
                 if act:
                     overall = "running"
+                elif sched_n:
+                    overall = "scheduled"
                 elif tot and pub == tot:
                     overall = "published"
                 elif ver:
@@ -1772,6 +1854,10 @@ class WorkbenchStore:
                     overall = "partial"
                 elif fail:
                     overall = "failed"
+                elif tot and cancel_n == tot:
+                    overall = "cancelled"
+                elif pub:
+                    overall = "partial"
                 else:
                     overall = "published"
                 latest = max(sub, key=lambda x: float(x.get("updated") or 0))
@@ -1781,6 +1867,7 @@ class WorkbenchStore:
                     or next((x for x in sub if x.get("status") == "failed"), None)
                     or next((x for x in sub if x.get("status") == "paused"), None)
                     or next((x for x in sub if x.get("status") in ACTIVE_PUBLISH_STATUSES), None)
+                    or next((x for x in sub if x.get("status") == "scheduled"), None)
                     or latest
                 )
                 g.update({
@@ -1790,6 +1877,10 @@ class WorkbenchStore:
                     "paused": paused_n,
                     "needsVerification": ver,
                     "active": act,
+                    "scheduled": sched_n,
+                    "cancelled": cancel_n,
+                    "missed": missed_n,
+                    "nextScheduledAt": min(sched_times) if sched_times else None,
                     "refreshableCount": ref,
                     "overall": overall,
                     "updated": float(latest.get("updated") or brow["created_at"] or 0),
@@ -1803,15 +1894,19 @@ class WorkbenchStore:
 
             tab_counts = {
                 "all": len(all_works),
+                "scheduled": sum(1 for w in all_works if w["scheduled"] > 0),
                 "active": sum(1 for w in all_works if w["active"] > 0),
                 "published": sum(1 for w in all_works if w["overall"] == "published"),
                 "failed": sum(1 for w in all_works if w["failed"] > 0 or w["paused"] > 0),
                 "paused": sum(1 for w in all_works if w["paused"] > 0),
                 "needs_verification": sum(1 for w in all_works if w["needsVerification"] > 0),
+                "cancelled": sum(1 for w in all_works if w["cancelled"] > 0),
             }
 
             filtered_works = []
             for w in all_works:
+                if status == "scheduled" and w["scheduled"] == 0:
+                    continue
                 if status == "active" and w["active"] == 0:
                     continue
                 if status == "published" and w["overall"] != "published":
@@ -1821,6 +1916,8 @@ class WorkbenchStore:
                 if status == "paused" and w["paused"] == 0:
                     continue
                 if status == "needs_verification" and w["needsVerification"] == 0:
+                    continue
+                if status == "cancelled" and w["cancelled"] == 0:
                     continue
                 if status == "attention" and (w["failed"] + w["needsVerification"] + w["paused"]) == 0:
                     continue
@@ -1875,16 +1972,20 @@ class WorkbenchStore:
         # mode == "items" (flat platform items)
         tab_counts = {
             "all": len(all_items),
+            "scheduled": sum(1 for x in all_items if x.get("status") == "scheduled"),
             "active": sum(1 for x in all_items if x.get("status") in ACTIVE_PUBLISH_STATUSES),
             "published": sum(1 for x in all_items if x.get("status") == "published"),
             "failed": sum(1 for x in all_items if x.get("status") in ("failed", "paused")),
             "paused": sum(1 for x in all_items if x.get("status") == "paused"),
             "needs_verification": sum(1 for x in all_items if x.get("status") == "needs_verification"),
+            "cancelled": sum(1 for x in all_items if x.get("status") == "cancelled"),
         }
 
         filtered_items = []
         for it in all_items:
             st_val = it.get("status") or ""
+            if status == "scheduled" and st_val != "scheduled":
+                continue
             if status == "active" and st_val not in ACTIVE_PUBLISH_STATUSES:
                 continue
             if status == "published" and st_val != "published":
@@ -1894,6 +1995,8 @@ class WorkbenchStore:
             if status == "paused" and st_val != "paused":
                 continue
             if status == "needs_verification" and st_val != "needs_verification":
+                continue
+            if status == "cancelled" and st_val != "cancelled":
                 continue
             if status == "attention" and st_val not in ("failed", "needs_verification", "paused"):
                 continue
@@ -1967,11 +2070,15 @@ class WorkbenchStore:
         active_publish = int(
             conn.execute("SELECT COALESCE(SUM(active_count), 0) FROM publish_batches").fetchone()[0]
         )
+        scheduled_publish = int(
+            conn.execute("SELECT COALESCE(SUM(scheduled_count), 0) FROM publish_batches").fetchone()[0]
+        )
         return {
             "activeTasks": active_tasks,
             "totalTasks": total_tasks,
             "totalWorks": total_works,
             "activePublish": active_publish,
+            "scheduledPublish": scheduled_publish,
         }
 
     def active_or_recent_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -2015,7 +2122,22 @@ class WorkbenchStore:
             "summary": page_data["summary"],
             "productStatuses": statuses,
             "activeCount": page_data["summary"]["activeItems"],
+            "scheduledCount": page_data["summary"].get("scheduledItems", 0),
+            "scheduledOfflineAccounts": page_data["summary"].get("scheduledOfflineAccounts", []),
         }
+
+    def due_scheduled_publish_items(self, now: float) -> list[tuple[str, str]]:
+        """Fast SQL lookup for scheduled publish items whose scheduled_at has arrived."""
+        self.ensure_synced()
+        rows = self._conn().execute(
+            """
+            SELECT batch_id, id FROM publish_items
+            WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+            ORDER BY scheduled_at ASC, created_at ASC
+            """,
+            (float(now),),
+        ).fetchall()
+        return [(str(r["batch_id"]), str(r["id"])) for r in rows]
 
     def pending_publish_work(self, now: float) -> list[tuple[str, str, str]]:
         """Fast SQL lookup for publish_service.tick() instead of scanning batches directory."""
@@ -2054,7 +2176,7 @@ class WorkbenchStore:
                   SELECT 1 FROM publish_items p2
                   WHERE p2.product_key = publish_items.product_key
                     AND p2.platform = publish_items.platform
-                    AND p2.status IN ('published', 'queued', 'checking', 'uploading', 'validating', 'submitting', 'polling')
+                    AND p2.status IN ('published', 'scheduled', 'queued', 'checking', 'uploading', 'validating', 'submitting', 'polling')
               )
             ORDER BY updated_at DESC
             LIMIT ?
