@@ -573,10 +573,18 @@ function applyPagePermissions() {
     hide('[data-action="quick-publish-one"], [data-action="quick-publish-paged"], [data-action="open-publish-selected"], [data-action="select-unpublished-works"], [data-action="select-unpublished-page-works"]');
   }
   if (!window.hasPerm('publish.update')) {
-    hide('[data-action="publish-retry-item"], [data-action="publish-refresh-item"], [data-action="sync-person-publish-accounts"]');
+    hide(
+      '[data-action="publish-retry-item"], [data-action="publish-refresh-item"], ' +
+      '[data-action="publish-confirm-submitted"], [data-action="publish-force-retry"], ' +
+      '[data-action="publish-retry-batch"], [data-action="publish-refresh-batch"], ' +
+      '[data-action="publish-retry-work"], [data-action="publish-refresh-work"], ' +
+      '[data-action="publish-bulk-retry-batches"], [data-action="publish-bulk-refresh-batches"], ' +
+      '[data-action="publish-bulk-retry-detail"], [data-action="publish-bulk-refresh-detail"], ' +
+      '[data-action="publish-sync-page"], [data-action="sync-person-publish-accounts"]'
+    );
   }
   if (!window.hasPerm('publish.delete')) {
-    hide('[data-action="publish-delete-batch"]');
+    hide('[data-action="publish-delete-batch"], [data-action="publish-bulk-delete-batches"]');
   }
 
   // People permissions

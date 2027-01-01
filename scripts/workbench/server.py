@@ -2349,14 +2349,39 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             if url.path == "/api/publish/batches":
                 self.require_perm(actor, "publish.read")
+                inc_raw = str(query.get("includeItems", ["1"])[0]).strip().lower()
+                include_items = inc_raw not in ("0", "false", "no")
                 return self.reply(200, self.app.store.query_publish_batches(
                     page=query.get("page", [1])[0],
                     page_size=query.get("pageSize", [15])[0],
                     status=query.get("status", ["all"])[0],
                     platform=query.get("platform", [""])[0],
                     person_id=query.get("personId", [""])[0],
+                    channel=query.get("channel", [""])[0],
+                    visibility=query.get("visibility", [""])[0],
                     q=query.get("q", [""])[0],
+                    sort_by=query.get("sortBy", ["created"])[0],
+                    sort_order=query.get("sortOrder", ["desc"])[0],
+                    include_items=include_items,
                 ))
+            match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/items", url.path)
+            if match:
+                self.require_perm(actor, "publish.read")
+                try:
+                    return self.reply(200, self.app.store.query_publish_batch_detail(
+                        match[1],
+                        mode=query.get("mode", ["works"])[0],
+                        page=query.get("page", [1])[0],
+                        page_size=query.get("pageSize", [10])[0],
+                        status=query.get("status", ["all"])[0],
+                        platform=query.get("platform", [""])[0],
+                        person_id=query.get("personId", [""])[0],
+                        q=query.get("q", [""])[0],
+                        sort_by=query.get("sortBy", ["order"])[0],
+                        sort_order=query.get("sortOrder", ["asc"])[0],
+                    ))
+                except ValueError as exc:
+                    return self.reply(404, {"error": str(exc)})
             if url.path == "/api/publish/state":
                 self.require_perm(actor, "publish.read")
                 return self.reply(200, self.app.store.publish_overview_for_state(15))
@@ -2905,6 +2930,55 @@ class Handler(BaseHTTPRequestHandler):
                         ip=ip,
                     )
                 return self.reply(200, {"batch": batch, "publish": self.app.publish.public_state()})
+            if url.path == "/api/publish/batches/batch-retry-failed":
+                self.require_perm(actor, "publish.update")
+                res = self.app.publish.batch_retry_batches_failed(v.get("batchIds"))
+                self.app.auth.log_audit(
+                    actor,
+                    action="publish.batch_retry",
+                    resource_type="publish_batch",
+                    summary=f"批量重试 {res['batchesAffected']} 个批次中 {res['retried']} 条失败发布项",
+                    detail={"retried": res["retried"], "skippedNeedsVerification": res["skippedNeedsVerification"]},
+                    ip=ip,
+                )
+                return self.reply(200, {**res, "publish": self.app.publish.public_state()})
+            if url.path == "/api/publish/batches/batch-refresh":
+                self.require_perm(actor, "publish.update")
+                res = self.app.publish.batch_refresh_batches(v.get("batchIds"))
+                return self.reply(200, {**res, "publish": self.app.publish.public_state()})
+            if url.path == "/api/publish/batches/batch-delete":
+                self.require_perm(actor, "publish.delete")
+                res = self.app.publish.batch_delete_batches(v.get("batchIds"))
+                if res["deleted"]:
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.delete",
+                        resource_type="publish_batch",
+                        summary=f"批量删除 {len(res['deleted'])} 条历史发布批次记录",
+                        detail={"deleted": res["deleted"]},
+                        ip=ip,
+                    )
+                return self.reply(200, {**res, "publish": self.app.publish.public_state()})
+            match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/(retry-failed|refresh)", url.path)
+            if match:
+                self.require_perm(actor, "publish.update")
+                bid, act = match.groups()
+                item_ids = v.get("itemIds") if isinstance(v.get("itemIds"), list) else None
+                product_keys = v.get("productKeys") if isinstance(v.get("productKeys"), list) else None
+                if act == "retry-failed":
+                    res = self.app.publish.retry_batch_failed(bid, item_ids=item_ids, product_keys=product_keys)
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.batch_retry",
+                        resource_type="publish_batch",
+                        resource_id=bid,
+                        summary=f"批次 #{bid[:6]} 批量重试 {res['retried']} 条失败发布项",
+                        detail={"retried": res["retried"], "skippedNeedsVerification": res["skippedNeedsVerification"]},
+                        ip=ip,
+                    )
+                else:
+                    res = self.app.publish.refresh_batch_items(bid, item_ids=item_ids, product_keys=product_keys)
+                return self.reply(200, {**res, "publish": self.app.publish.public_state()})
             match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/delete", url.path)
             if match:
                 self.require_perm(actor, "publish.delete")

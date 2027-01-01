@@ -2,6 +2,12 @@
 // Multi-platform publishing (Yixiaoer CLI): settings, digital-human bindings, accepted-work selection, publish queue & statuses.
 
 paths.send = '<path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2z"/>';
+paths.layers = '<path d="m12 2 9 5-9 5-9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/>';
+paths.list = '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>';
+paths.copy = '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>';
+paths.trash = '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/>';
+paths['chevron-up'] = '<path d="m18 15-6-6-6 6"/>';
+paths['arrow-left'] = '<path d="M19 12H5m6 6-6-6 6-6"/>';
 labels.publish = '发布任务';
 
 const PUBLISH_PLATFORMS = [
@@ -27,6 +33,7 @@ const PUBLISH_STATUS_TEXT = {
 
 let publishFilter = 'all';
 let workPublishFilter = 'all';
+let selectedPublishBatchId = '';
 const publishSelection = new Map(); // key = productKey -> {taskId, index, version, title}
 
 function getPublishState() {
@@ -64,8 +71,10 @@ function productPublishInfo(taskId, index, version = 'original') {
 
 function publishChipClass(status) {
   if (status === 'published') return 'is-published';
-  if (status === 'failed' || status === 'needs_verification') return 'is-failed';
-  if (PUBLISH_ACTIVE_STATUSES.includes(status) || status === 'publishing' || status === 'running' || status === 'partial') return 'is-active';
+  if (status === 'partial') return 'is-partial';
+  if (status === 'needs_verification') return 'is-verify';
+  if (status === 'failed') return 'is-failed';
+  if (PUBLISH_ACTIVE_STATUSES.includes(status) || status === 'publishing' || status === 'running') return 'is-active';
   return '';
 }
 
@@ -97,7 +106,8 @@ function renderProductPublishPlatformChips(info) {
           ? ' 失败'
           : ' 发布中';
     const vis = p.visibility === 'private' ? '·私密' : '';
-    return `<a href="#publish" class="publish-chip is-link ${publishChipClass(p.status)}" title="${E(p.accountName ? p.accountName + ' · ' + p.message : p.message)}">${E(p.platformName)}${vis}${suffix}</a>`;
+    const targetHref = p.batchId ? `#publish/${E(p.batchId)}` : '#publish';
+    return `<a href="${targetHref}" class="publish-chip is-link ${publishChipClass(p.status)}" title="${E(p.accountName ? p.accountName + ' · ' + p.message : p.message)}">${E(p.platformName)}${vis}${suffix}</a>`;
   }).join('');
 }
 
@@ -762,7 +772,7 @@ async function openPublishDialog(itemsToPublish, opener) {
       }
       await busy(submitBtn, async () => {
         try {
-          await api('/api/publish/batches', {
+          const created = await api('/api/publish/batches', {
             visibility: $('#dlg-publish-visibility')?.value || 'private',
             channel: $('#dlg-publish-channel')?.value || 'local',
             aiDeclaration: Boolean($('#dlg-publish-ai')?.checked),
@@ -772,7 +782,7 @@ async function openPublishDialog(itemsToPublish, opener) {
           await refresh(false);
           d.close();
           notify('发布任务已提交，正在后台执行');
-          setRoute('publish');
+          setRoute(created?.batch?.id ? `publish/${created.batch.id}` : 'publish');
         } catch (err) {
           errSlot.textContent = err.message;
         }
@@ -911,12 +921,19 @@ function renderPublishPage() {
 const renderBeforePublish = render;
 render = function () {
   updatePublishNavBadge();
-  const hashHead = (location.hash.slice(1) || '').split('/')[0];
-  if (hashHead !== 'publish') {
+  const hashParts = (location.hash.slice(1) || '').split('/');
+  if (hashParts[0] !== 'publish') {
+    selectedPublishBatchId = '';
     return renderBeforePublish();
   }
+  const maybeId = (hashParts[1] || '').trim();
+  selectedPublishBatchId = /^[a-f0-9]{12}$/.test(maybeId) ? maybeId : '';
   route = 'publish';
   updateChrome();
+  if (selectedPublishBatchId) {
+    const pageLbl = $('#page-label');
+    if (pageLbl) pageLbl.textContent = `发布批次 #${selectedPublishBatchId.slice(0, 6)}`;
+  }
   renderPublishPage();
 };
 
@@ -926,12 +943,31 @@ refresh = async function (paint = true, force = false) {
   const out = await refreshBeforePublish(paint, force);
   updatePublishNavBadge();
   if (paint && JSON.stringify(state?.publish || null) !== prevPub) {
-    if (route === 'publish') renderPublishPage();
-    else if (route === 'works' && $('#works-content')) $('#works-content').innerHTML = worksContent();
-    else if (route === 'task') renderTask();
+    if (route === 'publish') {
+      if (typeof window.reloadPublishView === 'function') window.reloadPublishView(false);
+      else renderPublishPage();
+    } else if (route === 'works' && $('#works-content')) {
+      $('#works-content').innerHTML = worksContent();
+    } else if (route === 'task') {
+      renderTask();
+    }
   }
   return out;
 };
+
+async function refreshPublishAfterAction(deletedBatchId = '') {
+  await refresh(false);
+  if (deletedBatchId && selectedPublishBatchId === deletedBatchId) {
+    setRoute('publish');
+    return;
+  }
+  if (typeof window.reloadPublishView === 'function') {
+    await window.reloadPublishView(false);
+  } else {
+    renderPublishPage();
+  }
+}
+window.refreshPublishAfterAction = refreshPublishAfterAction;
 
 document.addEventListener('change', e => {
   const cb = e.target.closest('input[data-publish-select]');
@@ -997,8 +1033,7 @@ document.addEventListener('click', async e => {
     await busy(btn, async () => {
       try {
         const res = await api('/api/publish/sync-accounts', {});
-        await refresh(false);
-        renderPublishPage();
+        await refreshPublishAfterAction();
         const s = res.accounts?.summary || { total: 0, online: 0 };
         notify(`已同步 ${s.total} 个蚁小二账号（${s.online} 个在线）`);
       } catch (err) {
@@ -1011,8 +1046,7 @@ document.addEventListener('click', async e => {
     await busy(btn, async () => {
       try {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/retry`, {});
-        await refresh(false);
-        renderPublishPage();
+        await refreshPublishAfterAction();
         notify('已重新加入发布队列');
       } catch (err) {
         notify(err.message, true);
@@ -1026,14 +1060,14 @@ document.addEventListener('click', async e => {
       message: '若蚁小二后台已生成任务单号，可填入下方以便追踪平台发布状态；留空则直接标记为人工核实已提交。',
       label: '任务单号（taskSetId，可选）',
       placeholder: '例如：ts_20261220...',
+      defaultValue: btn.dataset.taskSetId || '',
       confirmLabel: '确认提交',
     });
     if (taskSetId === null) return;
     await busy(btn, async () => {
       try {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/confirm-submitted`, { taskSetId: taskSetId.trim() });
-        await refresh(false);
-        renderPublishPage();
+        await refreshPublishAfterAction();
         notify(taskSetId.trim() ? '已补录任务单号并开始查询平台状态' : '已标记为人工核实已提交');
       } catch (err) {
         notify(err.message, true);
@@ -1052,8 +1086,7 @@ document.addEventListener('click', async e => {
     await busy(btn, async () => {
       try {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/force-retry`, { confirmed: true });
-        await refresh(false);
-        renderPublishPage();
+        await refreshPublishAfterAction();
         notify('已确认强制重新加入发布队列');
       } catch (err) {
         notify(err.message, true);
@@ -1065,8 +1098,7 @@ document.addEventListener('click', async e => {
     await busy(btn, async () => {
       try {
         await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/refresh`, {});
-        await refresh(false);
-        renderPublishPage();
+        await refreshPublishAfterAction();
         notify('已刷新平台发布状态');
       } catch (err) {
         notify(err.message, true);
@@ -1075,11 +1107,18 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'publish-delete-batch') {
+    const bid = btn.dataset.batch || '';
+    const ok = await window.uiConfirm({
+      title: `删除发布批次 #${bid.slice(0, 6)}`,
+      message: '删除后仅移除本工作台的发布批次历史记录，不会影响已发布到各平台的视频，也不会删除成品库中的原视频。确认删除？',
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
     await busy(btn, async () => {
       try {
-        await api(`/api/publish/batches/${btn.dataset.batch}/delete`, {});
-        await refresh(false);
-        renderPublishPage();
+        await api(`/api/publish/batches/${bid}/delete`, {});
+        await refreshPublishAfterAction(bid);
         notify('发布记录已删除');
       } catch (err) {
         notify(err.message, true);

@@ -960,6 +960,179 @@ class PublishService:
                 self.app.store.delete_publish_batch(batch_id)
         return {"deleted": True, "id": batch_id}
 
+    def retry_batch_failed(
+        self,
+        batch_id: str,
+        *,
+        item_ids: list[str] | None = None,
+        product_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Safely retry failed items in a batch (never blindly retries needs_verification)."""
+        item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
+        product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
+        retried = 0
+        skipped_verify = 0
+        skipped: list[dict[str, str]] = []
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            now = time.time()
+            for item in batch.get("items") or []:
+                if item_id_set is not None and item.get("id") not in item_id_set:
+                    continue
+                if product_key_set is not None and item.get("productKey") not in product_key_set:
+                    continue
+                st = item.get("status")
+                if st == "needs_verification" or (item.get("taskSetId") and item.get("step") == "查询超时"):
+                    skipped_verify += 1
+                    continue
+                if st != "failed":
+                    continue
+                try:
+                    self._assert_no_conflicting_publish_locked(
+                        item.get("productKey", ""),
+                        item.get("platform", ""),
+                        exclude_item_id=str(item.get("id") or ""),
+                    )
+                except ValueError as exc:
+                    skipped.append({"itemId": str(item.get("id") or ""), "reason": str(exc)})
+                    continue
+                item.update(
+                    status="queued",
+                    step="排队中",
+                    message="批量重试：已重新加入发布队列",
+                    taskSetId="",
+                    remoteStatus=None,
+                    nextPollAt=0.0,
+                    pollStartedAt=0.0,
+                    updated=now,
+                )
+                item.setdefault("events", []).append({"time": now, "kind": "info", "message": "手动发起批量重试"})
+                item["events"] = item["events"][-40:]
+                retried += 1
+            if retried > 0:
+                self._save_batch(batch)
+        if retried > 0:
+            self.tick()
+        return {
+            "batch": self.public_batch(batch),
+            "retried": retried,
+            "skippedNeedsVerification": skipped_verify,
+            "skipped": skipped,
+        }
+
+    def refresh_batch_items(
+        self,
+        batch_id: str,
+        *,
+        item_ids: list[str] | None = None,
+        product_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Refresh remote status for non-published items in a batch that already have a taskSetId."""
+        item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
+        product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
+        batch = self.read(self._batch_path(batch_id), None)
+        if not batch:
+            raise ValueError("发布批次不存在。")
+        targets = []
+        for item in batch.get("items") or []:
+            if item_id_set is not None and item.get("id") not in item_id_set:
+                continue
+            if product_key_set is not None and item.get("productKey") not in product_key_set:
+                continue
+            if item.get("taskSetId") and item.get("status") != "published":
+                targets.append(dict(item))
+        refreshed = 0
+        errors: list[dict[str, str]] = []
+        for item in targets:
+            try:
+                provider = self.make_provider({"channel": item.get("channel")})
+                res = provider.query_details(item["taskSetId"], account_id=item.get("accountId", ""))
+                self._apply_poll_result(batch_id, item["id"], res)
+                refreshed += 1
+            except Exception as exc:
+                errors.append({"itemId": str(item.get("id") or ""), "error": self.app.redact(str(exc))[:240]})
+        latest = self.read(self._batch_path(batch_id), batch)
+        return {
+            "batch": self.public_batch(latest),
+            "refreshed": refreshed,
+            "errors": errors,
+        }
+
+    def _normalize_batch_ids(self, batch_ids: Any) -> list[str]:
+        if not isinstance(batch_ids, list) or not batch_ids:
+            raise ValueError("请至少勾选一个发布批次。")
+        out: list[str] = []
+        for raw in batch_ids:
+            bid = str(raw or "").strip()
+            if bid and bid not in out:
+                out.append(bid)
+        if not out:
+            raise ValueError("请至少勾选一个发布批次。")
+        if len(out) > 50:
+            raise ValueError("单次最多批量操作 50 个批次。")
+        return out
+
+    def batch_retry_batches_failed(self, batch_ids: list[str]) -> dict[str, Any]:
+        ids = self._normalize_batch_ids(batch_ids)
+        total_retried = 0
+        total_skipped_verify = 0
+        batches_affected = 0
+        skipped: list[dict[str, str]] = []
+        for bid in ids:
+            try:
+                res = self.retry_batch_failed(bid)
+            except ValueError as exc:
+                skipped.append({"batchId": bid, "reason": str(exc)})
+                continue
+            if res["retried"] > 0:
+                batches_affected += 1
+            total_retried += int(res["retried"])
+            total_skipped_verify += int(res["skippedNeedsVerification"])
+            for s in res.get("skipped") or []:
+                skipped.append({"batchId": bid, **s})
+        return {
+            "retried": total_retried,
+            "batchesAffected": batches_affected,
+            "skippedNeedsVerification": total_skipped_verify,
+            "skipped": skipped,
+        }
+
+    def batch_refresh_batches(self, batch_ids: list[str]) -> dict[str, Any]:
+        ids = self._normalize_batch_ids(batch_ids)
+        total_refreshed = 0
+        batches_affected = 0
+        errors: list[dict[str, str]] = []
+        for bid in ids:
+            try:
+                res = self.refresh_batch_items(bid)
+            except ValueError as exc:
+                errors.append({"batchId": bid, "error": str(exc)})
+                continue
+            if res["refreshed"] > 0:
+                batches_affected += 1
+            total_refreshed += int(res["refreshed"])
+            for err in res.get("errors") or []:
+                errors.append({"batchId": bid, **err})
+        return {
+            "refreshed": total_refreshed,
+            "batchesAffected": batches_affected,
+            "errors": errors,
+        }
+
+    def batch_delete_batches(self, batch_ids: list[str]) -> dict[str, Any]:
+        ids = self._normalize_batch_ids(batch_ids)
+        deleted: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for bid in ids:
+            try:
+                self.delete_batch(bid)
+                deleted.append(bid)
+            except ValueError as exc:
+                skipped.append({"batchId": bid, "reason": str(exc)})
+        return {"deleted": deleted, "skipped": skipped}
+
     # ---- Worker dispatch & execution ----
     def tick(self) -> None:
         settings = self.raw_settings()

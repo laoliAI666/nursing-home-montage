@@ -1115,25 +1115,46 @@ class WorkbenchStore:
         status: str = "all",
         platform: str = "",
         person_id: str = "",
+        channel: str = "",
+        visibility: str = "",
         q: str = "",
+        sort_by: str = "created",
+        sort_order: str = "desc",
+        include_items: bool = True,
     ) -> dict[str, Any]:
         self.ensure_synced()
         page, page_size = _clamp_pagination(page, page_size, default_size=15, max_size=100)
         status = (status or "all").strip()
         platform = (platform or "").strip()
         person_id = (person_id or "").strip()
+        channel = (channel or "").strip()
+        visibility = (visibility or "").strip()
+        sort_by = (sort_by or "created").strip().lower()
+        sort_order = "asc" if (sort_order or "desc").strip().lower() == "asc" else "desc"
         tokens = _search_tokens(q)
 
+        batch_clauses: list[str] = []
+        batch_params: list[Any] = []
         item_clauses: list[str] = []
         item_params: list[Any] = []
+
+        if channel in ("cloud", "local"):
+            batch_clauses.append("pb.channel = ?")
+            batch_params.append(channel)
+        if visibility in ("public", "private"):
+            batch_clauses.append("pb.visibility = ?")
+            batch_params.append(visibility)
 
         if status == "active":
             active_placeholders = ",".join("?" for _ in ACTIVE_PUBLISH_STATUSES)
             item_clauses.append(f"pi.status IN ({active_placeholders})")
             item_params.extend(ACTIVE_PUBLISH_STATUSES)
         elif status == "published":
+            batch_clauses.append("pb.status = 'published'")
             item_clauses.append("pi.status = 'published'")
-        elif status == "failed":
+        elif status == "partial":
+            batch_clauses.append("pb.status = 'partial'")
+        elif status in ("failed", "attention"):
             item_clauses.append("pi.status IN ('failed', 'needs_verification')")
         elif status and status != "all":
             item_clauses.append("pi.status = ?")
@@ -1147,6 +1168,8 @@ class WorkbenchStore:
             item_params.append(person_id)
         for tok in tokens:
             like = _like_contains(tok)
+            tok_id = tok.lstrip("#")
+            like_id = _like_contains(tok_id) if tok_id else like
             item_clauses.append(
                 "(LOWER(pi.title) LIKE ? ESCAPE '\\' "
                 "OR LOWER(pi.institution_name) LIKE ? ESCAPE '\\' "
@@ -1154,24 +1177,66 @@ class WorkbenchStore:
                 "OR LOWER(pi.account_name) LIKE ? ESCAPE '\\' "
                 "OR LOWER(pi.account_id) LIKE ? ESCAPE '\\' "
                 "OR LOWER(pi.platform_name) LIKE ? ESCAPE '\\' "
-                "OR LOWER(pi.task_set_id) LIKE ? ESCAPE '\\')"
+                "OR LOWER(pi.task_set_id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pb.id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(pb.created_by_name) LIKE ? ESCAPE '\\')"
             )
-            item_params.extend([like, like, like, like, like, like, like])
+            item_params.extend([like, like, like, like, like, like, like, like_id, like])
 
-        filtered = bool(item_clauses)
+        item_filtered = bool(item_clauses)
+        filtered = bool(item_clauses or batch_clauses)
         item_filter_sql = " AND ".join(item_clauses)
-        if filtered:
-            batch_where = f"WHERE EXISTS (SELECT 1 FROM publish_items pi WHERE pi.batch_id = pb.id AND {item_filter_sql})"
-            batch_params = list(item_params)
+        if item_filtered:
+            batch_clauses.append(
+                f"EXISTS (SELECT 1 FROM publish_items pi WHERE pi.batch_id = pb.id AND {item_filter_sql})"
+            )
+            batch_params.extend(item_params)
+
+        batch_where = ("WHERE " + " AND ".join(batch_clauses)) if batch_clauses else ""
+
+        dir_sql = "ASC" if sort_order == "asc" else "DESC"
+        if sort_by == "updated":
+            order_sql = f"pb.updated_at {dir_sql}, pb.created_at DESC"
+        elif sort_by == "progress":
+            order_sql = (
+                f"(CASE WHEN pb.total_count > 0 THEN CAST(pb.published_count AS REAL) / pb.total_count ELSE 0.0 END) {dir_sql}, "
+                f"pb.published_count {dir_sql}, pb.created_at DESC"
+            )
+        elif sort_by == "works":
+            order_sql = f"COALESCE(ba.work_count, 0) {dir_sql}, pb.total_count {dir_sql}, pb.created_at DESC"
+        elif sort_by == "total":
+            order_sql = f"pb.total_count {dir_sql}, pb.created_at DESC"
+        elif sort_by in ("issues", "failed"):
+            order_sql = f"(pb.failed_count + pb.needs_verification_count) {dir_sql}, pb.failed_count {dir_sql}, pb.created_at DESC"
         else:
-            batch_where = ""
-            batch_params = []
+            order_sql = f"pb.created_at {dir_sql}, pb.id DESC"
 
         conn = self._conn()
         total = int(conn.execute(f"SELECT COUNT(*) FROM publish_batches pb {batch_where}", batch_params).fetchone()[0])
-        if filtered:
+
+        # Compute matched item count across all matching batches
+        match_join_clauses: list[str] = []
+        match_join_params: list[Any] = []
+        if channel in ("cloud", "local"):
+            match_join_clauses.append("pb.channel = ?")
+            match_join_params.append(channel)
+        if visibility in ("public", "private"):
+            match_join_clauses.append("pb.visibility = ?")
+            match_join_params.append(visibility)
+        if status == "published":
+            match_join_clauses.append("pb.status = 'published'")
+        elif status == "partial":
+            match_join_clauses.append("pb.status = 'partial'")
+        if item_filtered:
+            match_join_clauses.extend(item_clauses)
+            match_join_params.extend(item_params)
+        if match_join_clauses:
             matched_items_total = int(
-                conn.execute(f"SELECT COUNT(*) FROM publish_items pi WHERE {item_filter_sql}", item_params).fetchone()[0]
+                conn.execute(
+                    f"SELECT COUNT(*) FROM publish_items pi JOIN publish_batches pb ON pb.id = pi.batch_id "
+                    f"WHERE {' AND '.join(match_join_clauses)}",
+                    match_join_params,
+                ).fetchone()[0]
             )
         else:
             matched_items_total = int(conn.execute("SELECT COUNT(*) FROM publish_items").fetchone()[0])
@@ -1185,10 +1250,16 @@ class WorkbenchStore:
             SELECT pb.id, pb.channel, pb.visibility, pb.ai_declaration, pb.status,
                    pb.total_count, pb.published_count, pb.failed_count,
                    pb.needs_verification_count, pb.active_count,
-                   pb.created_by, pb.created_by_name, pb.created_at, pb.updated_at
+                   pb.created_by, pb.created_by_name, pb.created_at, pb.updated_at,
+                   COALESCE(ba.work_count, 0) AS work_count
             FROM publish_batches pb
+            LEFT JOIN (
+                SELECT batch_id, COUNT(DISTINCT product_key) AS work_count
+                FROM publish_items
+                GROUP BY batch_id
+            ) ba ON ba.batch_id = pb.id
             {batch_where}
-            ORDER BY pb.created_at DESC
+            ORDER BY {order_sql}
             LIMIT ? OFFSET ?
             """,
             [*batch_params, page_size, offset],
@@ -1196,36 +1267,147 @@ class WorkbenchStore:
 
         batch_ids = [r["id"] for r in batch_rows]
         items_by_batch: dict[str, list[dict[str, Any]]] = {bid: [] for bid in batch_ids}
+        matched_count_by_batch: dict[str, int] = {bid: 0 for bid in batch_ids}
+        matched_works_by_batch: dict[str, set[str]] = {bid: set() for bid in batch_ids}
+        meta_by_batch: dict[str, dict[str, Any]] = {}
+
+        platform_order = {"xiaohongshu": 0, "douyin": 1, "channels": 2, "kuaishou": 3}
+
         if batch_ids:
             placeholders = ",".join("?" for _ in batch_ids)
-            if filtered:
-                item_rows = conn.execute(
-                    f"""
-                    SELECT pi.batch_id, pi.item_json
-                    FROM publish_items pi
-                    WHERE pi.batch_id IN ({placeholders}) AND {item_filter_sql}
-                    ORDER BY pi.created_at ASC, pi.rowid ASC
-                    """,
-                    [*batch_ids, *item_params],
-                ).fetchall()
+            # Load lightweight metadata for all items in the current page's batches
+            meta_rows = conn.execute(
+                f"""
+                SELECT batch_id, product_key, title, institution_name, person_name,
+                       platform, platform_name, status, task_set_id
+                FROM publish_items
+                WHERE batch_id IN ({placeholders})
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                batch_ids,
+            ).fetchall()
+            for mr in meta_rows:
+                bid = mr["batch_id"]
+                bm = meta_by_batch.setdefault(
+                    bid,
+                    {
+                        "institutions": [],
+                        "people": [],
+                        "firstTitle": "",
+                        "refreshableCount": 0,
+                        "platforms": {},
+                        "workKeys": set(),
+                    },
+                )
+                if mr["product_key"]:
+                    bm["workKeys"].add(mr["product_key"])
+                if not bm["firstTitle"] and mr["title"]:
+                    bm["firstTitle"] = mr["title"]
+                inst = (mr["institution_name"] or "").strip()
+                if inst and inst not in bm["institutions"]:
+                    bm["institutions"].append(inst)
+                pname = (mr["person_name"] or "").strip()
+                if pname and pname not in bm["people"]:
+                    bm["people"].append(pname)
+                if (mr["task_set_id"] or "").strip() and mr["status"] != "published":
+                    bm["refreshableCount"] += 1
+                pkey = mr["platform"] or ""
+                if pkey:
+                    ps = bm["platforms"].setdefault(
+                        pkey,
+                        {
+                            "platform": pkey,
+                            "platformName": mr["platform_name"] or pkey,
+                            "total": 0,
+                            "published": 0,
+                            "failed": 0,
+                            "needsVerification": 0,
+                            "active": 0,
+                        },
+                    )
+                    ps["total"] += 1
+                    st_val = mr["status"] or ""
+                    if st_val == "published":
+                        ps["published"] += 1
+                    elif st_val == "failed":
+                        ps["failed"] += 1
+                    elif st_val == "needs_verification":
+                        ps["needsVerification"] += 1
+                    elif st_val in ACTIVE_PUBLISH_STATUSES:
+                        ps["active"] += 1
+
+            # Load matched items (or matched counts when include_items is False)
+            if item_filtered:
+                if include_items:
+                    item_rows = conn.execute(
+                        f"""
+                        SELECT pi.batch_id, pi.product_key, pi.item_json
+                        FROM publish_items pi
+                        JOIN publish_batches pb ON pb.id = pi.batch_id
+                        WHERE pi.batch_id IN ({placeholders}) AND {item_filter_sql}
+                        ORDER BY pi.created_at ASC, pi.rowid ASC
+                        """,
+                        [*batch_ids, *item_params],
+                    ).fetchall()
+                    for ir in item_rows:
+                        bid = ir["batch_id"]
+                        items_by_batch[bid].append(json.loads(ir["item_json"]))
+                        matched_count_by_batch[bid] += 1
+                        if ir["product_key"]:
+                            matched_works_by_batch[bid].add(ir["product_key"])
+                else:
+                    cnt_rows = conn.execute(
+                        f"""
+                        SELECT pi.batch_id, COUNT(*) AS cnt, COUNT(DISTINCT pi.product_key) AS wcnt
+                        FROM publish_items pi
+                        JOIN publish_batches pb ON pb.id = pi.batch_id
+                        WHERE pi.batch_id IN ({placeholders}) AND {item_filter_sql}
+                        GROUP BY pi.batch_id
+                        """,
+                        [*batch_ids, *item_params],
+                    ).fetchall()
+                    for cr in cnt_rows:
+                        matched_count_by_batch[cr["batch_id"]] = int(cr["cnt"] or 0)
+                        matched_works_by_batch[cr["batch_id"]] = set(range(int(cr["wcnt"] or 0)))
             else:
-                item_rows = conn.execute(
-                    f"""
-                    SELECT pi.batch_id, pi.item_json
-                    FROM publish_items pi
-                    WHERE pi.batch_id IN ({placeholders})
-                    ORDER BY pi.created_at ASC, pi.rowid ASC
-                    """,
-                    batch_ids,
-                ).fetchall()
-            for ir in item_rows:
-                items_by_batch[ir["batch_id"]].append(json.loads(ir["item_json"]))
+                if include_items:
+                    item_rows = conn.execute(
+                        f"""
+                        SELECT pi.batch_id, pi.product_key, pi.item_json
+                        FROM publish_items pi
+                        WHERE pi.batch_id IN ({placeholders})
+                        ORDER BY pi.created_at ASC, pi.rowid ASC
+                        """,
+                        batch_ids,
+                    ).fetchall()
+                    for ir in item_rows:
+                        bid = ir["batch_id"]
+                        items_by_batch[bid].append(json.loads(ir["item_json"]))
+                        matched_count_by_batch[bid] += 1
+                        if ir["product_key"]:
+                            matched_works_by_batch[bid].add(ir["product_key"])
+                else:
+                    for r in batch_rows:
+                        bid = r["id"]
+                        matched_count_by_batch[bid] = int(r["total_count"] or 0)
+                        matched_works_by_batch[bid] = set(range(int(r["work_count"] or 0)))
 
         batches_out = []
         for r in batch_rows:
-            matched_list = items_by_batch.get(r["id"], [])
+            bid = r["id"]
+            bm = meta_by_batch.get(bid) or {}
+            total_c = int(r["total_count"] or 0)
+            pub_c = int(r["published_count"] or 0)
+            fail_c = int(r["failed_count"] or 0)
+            verify_c = int(r["needs_verification_count"] or 0)
+            active_c = int(r["active_count"] or 0)
+            work_c = int(r["work_count"] or len(bm.get("workKeys") or ()))
+            plats_sorted = sorted(
+                (bm.get("platforms") or {}).values(),
+                key=lambda x: (platform_order.get(x["platform"], 99), x["platformName"]),
+            )
             batches_out.append({
-                "id": r["id"],
+                "id": bid,
                 "created": r["created_at"],
                 "updated": r["updated_at"],
                 "channel": r["channel"],
@@ -1233,25 +1415,38 @@ class WorkbenchStore:
                 "aiDeclaration": bool(r["ai_declaration"]),
                 "createdBy": r["created_by"] or "",
                 "createdByName": r["created_by_name"] or "",
+                "workCount": work_c,
+                "matchedWorkCount": len(matched_works_by_batch.get(bid) or ()),
+                "progressPercent": round(pub_c * 100 / total_c) if total_c > 0 else 0,
+                "refreshableCount": int(bm.get("refreshableCount") or 0),
+                "institutions": bm.get("institutions") or [],
+                "people": bm.get("people") or [],
+                "firstTitle": bm.get("firstTitle") or "",
+                "platforms": plats_sorted,
                 "summary": {
-                    "total": int(r["total_count"]),
-                    "published": int(r["published_count"]),
-                    "failed": int(r["failed_count"]),
-                    "needsVerification": int(r["needs_verification_count"] or 0),
-                    "active": int(r["active_count"]),
+                    "total": total_c,
+                    "published": pub_c,
+                    "failed": fail_c,
+                    "needsVerification": verify_c,
+                    "active": active_c,
                     "status": r["status"],
                 },
-                "matchedCount": len(matched_list),
-                "items": matched_list,
+                "matchedCount": matched_count_by_batch.get(bid, 0),
+                "items": items_by_batch.get(bid, []) if include_items else [],
             })
 
         agg = conn.execute(
             """
-            SELECT COALESCE(SUM(active_count), 0) AS active_items,
+            SELECT COALESCE(SUM(total_count), 0) AS total_items,
+                   COALESCE(SUM(active_count), 0) AS active_items,
                    COALESCE(SUM(published_count), 0) AS published_items,
                    COALESCE(SUM(failed_count), 0) AS failed_items,
                    COALESCE(SUM(needs_verification_count), 0) AS needs_verification_items,
-                   COUNT(*) AS total_batches
+                   COUNT(*) AS total_batches,
+                   COALESCE(SUM(CASE WHEN active_count > 0 THEN 1 ELSE 0 END), 0) AS active_batches,
+                   COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS published_batches,
+                   COALESCE(SUM(CASE WHEN status = 'partial' THEN 1 ELSE 0 END), 0) AS partial_batches,
+                   COALESCE(SUM(CASE WHEN failed_count > 0 OR needs_verification_count > 0 THEN 1 ELSE 0 END), 0) AS failed_batches
             FROM publish_batches
             """
         ).fetchone()
@@ -1263,13 +1458,433 @@ class WorkbenchStore:
             "page": page,
             "pageSize": page_size,
             "totalPages": total_pages,
+            "sortBy": sort_by,
+            "sortOrder": sort_order,
+            "tabCounts": {
+                "all": int(agg["total_batches"] or 0),
+                "active": int(agg["active_batches"] or 0),
+                "published": int(agg["published_batches"] or 0),
+                "partial": int(agg["partial_batches"] or 0),
+                "failed": int(agg["failed_batches"] or 0),
+            },
             "summary": {
+                "totalItems": int(agg["total_items"] or 0),
                 "activeItems": int(agg["active_items"] or 0),
                 "publishedItems": int(agg["published_items"] or 0),
                 "failedItems": int(agg["failed_items"] or 0),
                 "needsVerificationItems": int(agg["needs_verification_items"] or 0),
                 "totalBatches": int(agg["total_batches"] or 0),
+                "activeBatches": int(agg["active_batches"] or 0),
             },
+        }
+
+    def query_publish_batch_detail(
+        self,
+        batch_id: str,
+        *,
+        mode: str = "works",
+        page: int = 1,
+        page_size: int = 10,
+        status: str = "all",
+        platform: str = "",
+        person_id: str = "",
+        q: str = "",
+        sort_by: str = "order",
+        sort_order: str = "asc",
+    ) -> dict[str, Any]:
+        """Paginated, sortable, filterable query for a single publish batch (works-grouped or flat platform items)."""
+        self.ensure_synced()
+        mode = "items" if (mode or "works").strip().lower() == "items" else "works"
+        page, page_size = _clamp_pagination(page, page_size, default_size=10, max_size=100)
+        status = (status or "all").strip()
+        platform = (platform or "").strip()
+        person_id = (person_id or "").strip()
+        sort_by = (sort_by or "order").strip().lower()
+        sort_order = "desc" if (sort_order or "asc").strip().lower() == "desc" else "asc"
+        tokens = _search_tokens(q)
+
+        conn = self._conn()
+        brow = conn.execute(
+            """
+            SELECT id, channel, visibility, ai_declaration, status,
+                   total_count, published_count, failed_count,
+                   needs_verification_count, active_count,
+                   created_by, created_by_name, created_at, updated_at
+            FROM publish_batches
+            WHERE id = ?
+            """,
+            (batch_id,),
+        ).fetchone()
+        if not brow:
+            raise ValueError("发布批次不存在。")
+
+        raw_item_rows = conn.execute(
+            """
+            SELECT id, product_key, person_id, item_json
+            FROM publish_items
+            WHERE batch_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+
+        all_items: list[dict[str, Any]] = []
+        work_order_map: dict[str, int] = {}
+        for r in raw_item_rows:
+            obj = json.loads(r["item_json"])
+            pk = str(obj.get("productKey") or r["product_key"] or "")
+            if pk and pk not in work_order_map:
+                work_order_map[pk] = len(work_order_map) + 1
+            obj["productKey"] = pk
+            obj["order"] = work_order_map.get(pk, len(all_items) + 1)
+            if not obj.get("personId") and r["person_id"]:
+                obj["personId"] = r["person_id"]
+            all_items.append(obj)
+
+        # Enrich with live product media URLs & duration from products table when available
+        pkeys = list(work_order_map.keys())
+        product_media: dict[str, dict[str, Any]] = {}
+        if pkeys:
+            from media_variants import derive_cover_thumb_url, derive_video_preview_url
+            placeholders = ",".join("?" for _ in pkeys)
+            prows = conn.execute(
+                f"""
+                SELECT product_key, cover_url, video_url, package_url, duration_seconds, video_size_bytes
+                FROM products
+                WHERE product_key IN ({placeholders})
+                """,
+                pkeys,
+            ).fetchall()
+            for pr in prows:
+                cov = pr["cover_url"] or ""
+                vid = pr["video_url"] or ""
+                product_media[pr["product_key"]] = {
+                    "cover": cov,
+                    "coverThumb": derive_cover_thumb_url(cov),
+                    "video": vid,
+                    "videoPreview": derive_video_preview_url(vid),
+                    "package": pr["package_url"] or "",
+                    "duration": pr["duration_seconds"],
+                    "videoSizeBytes": pr["video_size_bytes"],
+                }
+
+        platform_order = {"xiaohongshu": 0, "douyin": 1, "channels": 2, "kuaishou": 3}
+        institutions: list[str] = []
+        people_list: list[dict[str, str]] = []
+        seen_people: set[str] = set()
+        platforms_map: dict[str, dict[str, Any]] = {}
+        refreshable_count = 0
+
+        for it in all_items:
+            pm = product_media.get(it["productKey"])
+            if pm:
+                it["video"] = pm["video"]
+                it["videoPreview"] = pm["videoPreview"]
+                it["package"] = pm["package"]
+                it["duration"] = pm["duration"]
+                it["videoSizeBytes"] = pm["videoSizeBytes"]
+                if pm["cover"]:
+                    it["cover"] = pm["cover"]
+                if pm["coverThumb"]:
+                    it["coverThumb"] = pm["coverThumb"]
+            inst = (it.get("institutionName") or "").strip()
+            if inst and inst not in institutions:
+                institutions.append(inst)
+            pid = str(it.get("personId") or "")
+            pname = (it.get("personName") or "").strip()
+            pkey_person = pid or pname
+            if pkey_person and pkey_person not in seen_people:
+                seen_people.add(pkey_person)
+                people_list.append({"id": pid, "name": pname or pid})
+            if (it.get("taskSetId") or "").strip() and it.get("status") != "published":
+                refreshable_count += 1
+            pl = it.get("platform") or ""
+            if pl:
+                ps = platforms_map.setdefault(
+                    pl,
+                    {
+                        "platform": pl,
+                        "platformName": it.get("platformName") or pl,
+                        "total": 0,
+                        "published": 0,
+                        "failed": 0,
+                        "needsVerification": 0,
+                        "active": 0,
+                    },
+                )
+                ps["total"] += 1
+                st_val = it.get("status") or ""
+                if st_val == "published":
+                    ps["published"] += 1
+                elif st_val == "failed":
+                    ps["failed"] += 1
+                elif st_val == "needs_verification":
+                    ps["needsVerification"] += 1
+                elif st_val in ACTIVE_PUBLISH_STATUSES:
+                    ps["active"] += 1
+
+        total_c = int(brow["total_count"] or len(all_items))
+        pub_c = int(brow["published_count"] or 0)
+        fail_c = int(brow["failed_count"] or 0)
+        verify_c = int(brow["needs_verification_count"] or 0)
+        active_c = int(brow["active_count"] or 0)
+        plats_sorted = sorted(
+            platforms_map.values(),
+            key=lambda x: (platform_order.get(x["platform"], 99), x["platformName"]),
+        )
+        batch_header = {
+            "id": brow["id"],
+            "created": brow["created_at"],
+            "updated": brow["updated_at"],
+            "channel": brow["channel"],
+            "visibility": brow["visibility"],
+            "aiDeclaration": bool(brow["ai_declaration"]),
+            "createdBy": brow["created_by"] or "",
+            "createdByName": brow["created_by_name"] or "",
+            "institutions": institutions,
+            "people": people_list,
+            "platforms": plats_sorted,
+            "summary": {
+                "total": total_c,
+                "published": pub_c,
+                "failed": fail_c,
+                "needsVerification": verify_c,
+                "active": active_c,
+                "status": brow["status"],
+                "workCount": len(work_order_map),
+                "refreshableCount": refreshable_count,
+                "progressPercent": round(pub_c * 100 / total_c) if total_c > 0 else 0,
+            },
+        }
+
+        status_rank = {
+            "needs_verification": 1,
+            "failed": 2,
+            "uploading": 3,
+            "validating": 4,
+            "submitting": 5,
+            "polling": 6,
+            "checking": 7,
+            "queued": 8,
+            "running": 5,
+            "partial": 4,
+            "published": 9,
+        }
+        reverse = sort_order == "desc"
+
+        if mode == "works":
+            works_map: dict[str, dict[str, Any]] = {}
+            for it in all_items:
+                pk = it["productKey"]
+                g = works_map.get(pk)
+                if g is None:
+                    g = {
+                        "productKey": pk,
+                        "order": it["order"],
+                        "taskId": it.get("taskId") or "",
+                        "index": int(it.get("index", 0)),
+                        "version": it.get("version") or "original",
+                        "title": it.get("title") or "",
+                        "description": it.get("description") or "",
+                        "institutionName": it.get("institutionName") or "",
+                        "personId": it.get("personId") or "",
+                        "personName": it.get("personName") or "",
+                        "coverUrl": it.get("coverUrl") or "",
+                        "cover": it.get("cover") or it.get("coverUrl") or "",
+                        "coverThumb": it.get("coverThumb") or it.get("coverUrl") or "",
+                        "video": it.get("video") or "",
+                        "videoPreview": it.get("videoPreview") or "",
+                        "package": it.get("package") or "",
+                        "duration": it.get("duration"),
+                        "videoSizeBytes": it.get("videoSizeBytes"),
+                        "items": [],
+                    }
+                    works_map[pk] = g
+                g["items"].append(it)
+
+            all_works: list[dict[str, Any]] = []
+            for g in works_map.values():
+                sub = sorted(g["items"], key=lambda x: (platform_order.get(x.get("platform") or "", 99), x.get("platformName") or ""))
+                g["items"] = sub
+                tot = len(sub)
+                pub = sum(1 for x in sub if x.get("status") == "published")
+                fail = sum(1 for x in sub if x.get("status") == "failed")
+                ver = sum(1 for x in sub if x.get("status") == "needs_verification")
+                act = sum(1 for x in sub if x.get("status") in ACTIVE_PUBLISH_STATUSES)
+                ref = sum(1 for x in sub if (x.get("taskSetId") or "").strip() and x.get("status") != "published")
+                if act:
+                    overall = "running"
+                elif tot and pub == tot:
+                    overall = "published"
+                elif ver:
+                    overall = "needs_verification"
+                elif pub and fail:
+                    overall = "partial"
+                elif fail:
+                    overall = "failed"
+                else:
+                    overall = "published"
+                latest = max(sub, key=lambda x: float(x.get("updated") or 0))
+                pub_times = [float(x["publishedAt"]) for x in sub if x.get("publishedAt")]
+                focus_item = (
+                    next((x for x in sub if x.get("status") == "needs_verification"), None)
+                    or next((x for x in sub if x.get("status") == "failed"), None)
+                    or next((x for x in sub if x.get("status") in ACTIVE_PUBLISH_STATUSES), None)
+                    or latest
+                )
+                g.update({
+                    "total": tot,
+                    "published": pub,
+                    "failed": fail,
+                    "needsVerification": ver,
+                    "active": act,
+                    "refreshableCount": ref,
+                    "overall": overall,
+                    "updated": float(latest.get("updated") or brow["created_at"] or 0),
+                    "publishedAt": max(pub_times) if pub_times else None,
+                    "highlightMessage": str(focus_item.get("message") or ""),
+                    "highlightStatus": str(focus_item.get("status") or overall),
+                })
+                all_works.append(g)
+
+            tab_counts = {
+                "all": len(all_works),
+                "active": sum(1 for w in all_works if w["active"] > 0),
+                "published": sum(1 for w in all_works if w["overall"] == "published"),
+                "failed": sum(1 for w in all_works if w["failed"] > 0),
+                "needs_verification": sum(1 for w in all_works if w["needsVerification"] > 0),
+            }
+
+            filtered_works = []
+            for w in all_works:
+                if status == "active" and w["active"] == 0:
+                    continue
+                if status == "published" and w["overall"] != "published":
+                    continue
+                if status == "failed" and w["failed"] == 0:
+                    continue
+                if status == "needs_verification" and w["needsVerification"] == 0:
+                    continue
+                if status == "attention" and (w["failed"] + w["needsVerification"]) == 0:
+                    continue
+                if platform and not any(x.get("platform") == platform for x in w["items"]):
+                    continue
+                if person_id and w["personId"] != person_id:
+                    continue
+                if tokens:
+                    hay = " ".join([
+                        w["title"],
+                        w["institutionName"],
+                        w["personName"],
+                        *(
+                            f"{x.get('platformName', '')} {x.get('accountName', '')} {x.get('accountId', '')} "
+                            f"{x.get('taskSetId', '')} {x.get('message', '')}"
+                            for x in w["items"]
+                        ),
+                    ]).lower()
+                    if not all(tok in hay for tok in tokens):
+                        continue
+                filtered_works.append(w)
+
+            if sort_by == "updated":
+                filtered_works.sort(key=lambda w: (w["updated"], -w["order"]), reverse=reverse)
+            elif sort_by == "published":
+                filtered_works.sort(key=lambda w: (float(w["publishedAt"] or 0), w["updated"]), reverse=reverse)
+            elif sort_by == "status":
+                filtered_works.sort(key=lambda w: (status_rank.get(w["overall"], 9), w["order"]), reverse=reverse)
+            elif sort_by == "title":
+                filtered_works.sort(key=lambda w: (w["title"].lower(), w["order"]), reverse=reverse)
+            else:
+                filtered_works.sort(key=lambda w: w["order"], reverse=reverse)
+
+            total = len(filtered_works)
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            if page > total_pages:
+                page = total_pages
+            offset = (page - 1) * page_size
+            return {
+                "batch": batch_header,
+                "mode": "works",
+                "items": filtered_works[offset : offset + page_size],
+                "total": total,
+                "page": page,
+                "pageSize": page_size,
+                "totalPages": total_pages,
+                "sortBy": sort_by,
+                "sortOrder": sort_order,
+                "tabCounts": tab_counts,
+            }
+
+        # mode == "items" (flat platform items)
+        tab_counts = {
+            "all": len(all_items),
+            "active": sum(1 for x in all_items if x.get("status") in ACTIVE_PUBLISH_STATUSES),
+            "published": sum(1 for x in all_items if x.get("status") == "published"),
+            "failed": sum(1 for x in all_items if x.get("status") == "failed"),
+            "needs_verification": sum(1 for x in all_items if x.get("status") == "needs_verification"),
+        }
+
+        filtered_items = []
+        for it in all_items:
+            st_val = it.get("status") or ""
+            if status == "active" and st_val not in ACTIVE_PUBLISH_STATUSES:
+                continue
+            if status == "published" and st_val != "published":
+                continue
+            if status == "failed" and st_val != "failed":
+                continue
+            if status == "needs_verification" and st_val != "needs_verification":
+                continue
+            if status == "attention" and st_val not in ("failed", "needs_verification"):
+                continue
+            if platform and it.get("platform") != platform:
+                continue
+            if person_id and (it.get("personId") or "") != person_id:
+                continue
+            if tokens:
+                hay = " ".join([
+                    str(it.get("title") or ""),
+                    str(it.get("institutionName") or ""),
+                    str(it.get("personName") or ""),
+                    str(it.get("platformName") or ""),
+                    str(it.get("accountName") or ""),
+                    str(it.get("accountId") or ""),
+                    str(it.get("taskSetId") or ""),
+                    str(it.get("message") or ""),
+                ]).lower()
+                if not all(tok in hay for tok in tokens):
+                    continue
+            filtered_items.append(it)
+
+        if sort_by == "updated":
+            filtered_items.sort(key=lambda x: (float(x.get("updated") or 0), -x["order"]), reverse=reverse)
+        elif sort_by == "published":
+            filtered_items.sort(key=lambda x: (float(x.get("publishedAt") or 0), float(x.get("updated") or 0)), reverse=reverse)
+        elif sort_by == "status":
+            filtered_items.sort(key=lambda x: (status_rank.get(x.get("status") or "", 9), x["order"]), reverse=reverse)
+        elif sort_by == "title":
+            filtered_items.sort(key=lambda x: (str(x.get("title") or "").lower(), x["order"]), reverse=reverse)
+        elif sort_by == "platform":
+            filtered_items.sort(key=lambda x: (platform_order.get(x.get("platform") or "", 99), x["order"]), reverse=reverse)
+        else:
+            filtered_items.sort(key=lambda x: (x["order"], platform_order.get(x.get("platform") or "", 99)), reverse=reverse)
+
+        total = len(filtered_items)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        if page > total_pages:
+            page = total_pages
+        offset = (page - 1) * page_size
+        return {
+            "batch": batch_header,
+            "mode": "items",
+            "items": filtered_items[offset : offset + page_size],
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+            "totalPages": total_pages,
+            "sortBy": sort_by,
+            "sortOrder": sort_order,
+            "tabCounts": tab_counts,
         }
 
     def list_institutions_fast(self) -> list[dict[str, Any]]:
