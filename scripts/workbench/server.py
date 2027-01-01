@@ -2900,7 +2900,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_perm(actor, "publish.update")
                 bid, iid, act = match.groups()
                 if act == "retry":
-                    batch = self.app.publish.retry_item(bid, iid)
+                    res = self.app.publish.retry_item_with_meta(bid, iid)
+                    return self.reply(
+                        200,
+                        {
+                            "batch": res["batch"],
+                            "retried": res["retried"],
+                            "reconciled": res["reconciled"],
+                            "message": res["message"],
+                            "publish": self.app.publish.public_state(),
+                        },
+                    )
                 elif act == "refresh":
                     batch = self.app.publish.refresh_item(bid, iid)
                 elif act == "confirm-submitted":
@@ -2932,13 +2942,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"batch": batch, "publish": self.app.publish.public_state()})
             if url.path == "/api/publish/batches/batch-retry-failed":
                 self.require_perm(actor, "publish.update")
-                res = self.app.publish.batch_retry_batches_failed(v.get("batchIds"))
+                res = self.app.publish.batch_retry_batches_failed(
+                    v.get("batchIds"),
+                    skip_risk_control=bool(v.get("skipRiskControl")),
+                )
                 self.app.auth.log_audit(
                     actor,
                     action="publish.batch_retry",
                     resource_type="publish_batch",
                     summary=f"批量重试 {res['batchesAffected']} 个批次中 {res['retried']} 条失败发布项",
-                    detail={"retried": res["retried"], "skippedNeedsVerification": res["skippedNeedsVerification"]},
+                    detail={
+                        "retried": res["retried"],
+                        "reconciledPublished": res.get("reconciledPublished", 0),
+                        "skippedRiskControl": res.get("skippedRiskControl", 0),
+                        "skippedNeedsVerification": res["skippedNeedsVerification"],
+                    },
                     ip=ip,
                 )
                 return self.reply(200, {**res, "publish": self.app.publish.public_state()})
@@ -2959,21 +2977,42 @@ class Handler(BaseHTTPRequestHandler):
                         ip=ip,
                     )
                 return self.reply(200, {**res, "publish": self.app.publish.public_state()})
-            match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/(retry-failed|refresh)", url.path)
+            match = re.fullmatch(r"/api/publish/batches/([a-f0-9]{12})/(retry-failed|refresh|resume-platform)", url.path)
             if match:
                 self.require_perm(actor, "publish.update")
                 bid, act = match.groups()
                 item_ids = v.get("itemIds") if isinstance(v.get("itemIds"), list) else None
                 product_keys = v.get("productKeys") if isinstance(v.get("productKeys"), list) else None
                 if act == "retry-failed":
-                    res = self.app.publish.retry_batch_failed(bid, item_ids=item_ids, product_keys=product_keys)
+                    res = self.app.publish.retry_batch_failed(
+                        bid,
+                        item_ids=item_ids,
+                        product_keys=product_keys,
+                        skip_risk_control=bool(v.get("skipRiskControl")),
+                    )
                     self.app.auth.log_audit(
                         actor,
                         action="publish.batch_retry",
                         resource_type="publish_batch",
                         resource_id=bid,
                         summary=f"批次 #{bid[:6]} 批量重试 {res['retried']} 条失败发布项",
-                        detail={"retried": res["retried"], "skippedNeedsVerification": res["skippedNeedsVerification"]},
+                        detail={
+                            "retried": res["retried"],
+                            "reconciledPublished": res.get("reconciledPublished", 0),
+                            "skippedRiskControl": res.get("skippedRiskControl", 0),
+                            "skippedNeedsVerification": res["skippedNeedsVerification"],
+                        },
+                        ip=ip,
+                    )
+                elif act == "resume-platform":
+                    res = self.app.publish.resume_platform_circuit(bid, str(v.get("platform") or ""))
+                    self.app.auth.log_audit(
+                        actor,
+                        action="publish.resume_circuit",
+                        resource_type="publish_batch",
+                        resource_id=bid,
+                        summary=f"批次 #{bid[:6]} 解除 {res['platformName']} 风控熔断并恢复 {res['resumed']} 条排队项",
+                        detail={"platform": res["platform"], "resumed": res["resumed"]},
                         ip=ip,
                     )
                 else:

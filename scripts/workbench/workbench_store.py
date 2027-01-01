@@ -169,8 +169,10 @@ CREATE TABLE IF NOT EXISTS publish_batches (
     total_count INTEGER NOT NULL DEFAULT 0,
     published_count INTEGER NOT NULL DEFAULT 0,
     failed_count INTEGER NOT NULL DEFAULT 0,
+    paused_count INTEGER NOT NULL DEFAULT 0,
     needs_verification_count INTEGER NOT NULL DEFAULT 0,
     active_count INTEGER NOT NULL DEFAULT 0,
+    circuit_breakers_json TEXT NOT NULL DEFAULT '{}',
     platforms_csv TEXT NOT NULL DEFAULT '',
     person_ids_json TEXT NOT NULL DEFAULT '[]',
     search_text TEXT NOT NULL DEFAULT '',
@@ -370,6 +372,8 @@ class WorkbenchStore:
             for col in ("created_by", "created_by_name"):
                 self._ensure_column(conn, "publish_batches", col, "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "publish_batches", "needs_verification_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "publish_batches", "paused_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "publish_batches", "circuit_breakers_json", "TEXT NOT NULL DEFAULT '{}'")
             for col in ("created_by_name", "updated_by_name"):
                 self._ensure_column(conn, "institutions_index", col, "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "products", "duration_seconds", "REAL")
@@ -729,10 +733,10 @@ class WorkbenchStore:
             """
             INSERT OR REPLACE INTO publish_batches (
                 id, channel, visibility, ai_declaration, status,
-                total_count, published_count, failed_count, needs_verification_count, active_count,
-                platforms_csv, person_ids_json, search_text,
+                total_count, published_count, failed_count, paused_count, needs_verification_count, active_count,
+                circuit_breakers_json, platforms_csv, person_ids_json, search_text,
                 created_by, created_by_name, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pub["id"],
@@ -743,8 +747,10 @@ class WorkbenchStore:
                 int(summary.get("total") or 0),
                 int(summary.get("published") or 0),
                 int(summary.get("failed") or 0),
+                int(summary.get("paused") or 0),
                 int(summary.get("needsVerification") or 0),
                 int(summary.get("active") or 0),
+                json.dumps(pub.get("platformCircuitBreakers") or batch.get("platformCircuitBreakers") or {}, ensure_ascii=False),
                 "," + ",".join(plats) + "," if plats else "",
                 json.dumps(pids, ensure_ascii=False),
                 " ".join(search_parts).lower(),
@@ -863,6 +869,7 @@ class WorkbenchStore:
             published_n = sum(1 for v in vals if v["status"] == "published")
             active_n = sum(1 for v in vals if v["status"] in ACTIVE_PUBLISH_STATUSES)
             failed_n = sum(1 for v in vals if v["status"] == "failed")
+            paused_n = sum(1 for v in vals if v["status"] == "paused")
             verify_n = sum(1 for v in vals if v["status"] == "needs_verification")
             if active_n:
                 overall = "publishing"
@@ -872,7 +879,7 @@ class WorkbenchStore:
                 overall = "needs_verification"
             elif published_n:
                 overall = "partial"
-            elif failed_n:
+            elif failed_n or paused_n:
                 overall = "failed"
             else:
                 overall = "unpublished"
@@ -881,6 +888,7 @@ class WorkbenchStore:
                 "publishedCount": published_n,
                 "activeCount": active_n,
                 "failedCount": failed_n,
+                "pausedCount": paused_n,
                 "needsVerificationCount": verify_n,
                 "totalPlatforms": len(vals),
                 "platforms": plat_map,
@@ -1155,7 +1163,7 @@ class WorkbenchStore:
         elif status == "partial":
             batch_clauses.append("pb.status = 'partial'")
         elif status in ("failed", "attention"):
-            item_clauses.append("pi.status IN ('failed', 'needs_verification')")
+            item_clauses.append("pi.status IN ('failed', 'needs_verification', 'paused')")
         elif status and status != "all":
             item_clauses.append("pi.status = ?")
             item_params.append(status)
@@ -1207,7 +1215,7 @@ class WorkbenchStore:
         elif sort_by == "total":
             order_sql = f"pb.total_count {dir_sql}, pb.created_at DESC"
         elif sort_by in ("issues", "failed"):
-            order_sql = f"(pb.failed_count + pb.needs_verification_count) {dir_sql}, pb.failed_count {dir_sql}, pb.created_at DESC"
+            order_sql = f"(pb.failed_count + pb.needs_verification_count + pb.paused_count) {dir_sql}, pb.failed_count {dir_sql}, pb.created_at DESC"
         else:
             order_sql = f"pb.created_at {dir_sql}, pb.id DESC"
 
@@ -1248,8 +1256,8 @@ class WorkbenchStore:
         batch_rows = conn.execute(
             f"""
             SELECT pb.id, pb.channel, pb.visibility, pb.ai_declaration, pb.status,
-                   pb.total_count, pb.published_count, pb.failed_count,
-                   pb.needs_verification_count, pb.active_count,
+                   pb.total_count, pb.published_count, pb.failed_count, pb.paused_count,
+                   pb.needs_verification_count, pb.active_count, pb.circuit_breakers_json,
                    pb.created_by, pb.created_by_name, pb.created_at, pb.updated_at,
                    COALESCE(ba.work_count, 0) AS work_count
             FROM publish_batches pb
@@ -1274,12 +1282,13 @@ class WorkbenchStore:
         platform_order = {"xiaohongshu": 0, "douyin": 1, "channels": 2, "kuaishou": 3}
 
         if batch_ids:
+            from publish_service import collect_item_task_set_ids
             placeholders = ",".join("?" for _ in batch_ids)
             # Load lightweight metadata for all items in the current page's batches
             meta_rows = conn.execute(
                 f"""
                 SELECT batch_id, product_key, title, institution_name, person_name,
-                       platform, platform_name, status, task_set_id
+                       platform, platform_name, status, task_set_id, item_json
                 FROM publish_items
                 WHERE batch_id IN ({placeholders})
                 ORDER BY created_at ASC, rowid ASC
@@ -1309,7 +1318,13 @@ class WorkbenchStore:
                 pname = (mr["person_name"] or "").strip()
                 if pname and pname not in bm["people"]:
                     bm["people"].append(pname)
-                if (mr["task_set_id"] or "").strip() and mr["status"] != "published":
+                has_tid = bool((mr["task_set_id"] or "").strip())
+                if not has_tid and mr["status"] != "published" and mr["item_json"]:
+                    try:
+                        has_tid = bool(collect_item_task_set_ids(json.loads(mr["item_json"])))
+                    except Exception:
+                        has_tid = False
+                if has_tid and mr["status"] != "published":
                     bm["refreshableCount"] += 1
                 pkey = mr["platform"] or ""
                 if pkey:
@@ -1321,6 +1336,7 @@ class WorkbenchStore:
                             "total": 0,
                             "published": 0,
                             "failed": 0,
+                            "paused": 0,
                             "needsVerification": 0,
                             "active": 0,
                         },
@@ -1331,6 +1347,8 @@ class WorkbenchStore:
                         ps["published"] += 1
                     elif st_val == "failed":
                         ps["failed"] += 1
+                    elif st_val == "paused":
+                        ps["paused"] += 1
                     elif st_val == "needs_verification":
                         ps["needsVerification"] += 1
                     elif st_val in ACTIVE_PUBLISH_STATUSES:
@@ -1399,9 +1417,17 @@ class WorkbenchStore:
             total_c = int(r["total_count"] or 0)
             pub_c = int(r["published_count"] or 0)
             fail_c = int(r["failed_count"] or 0)
+            paused_c = int(r["paused_count"] or 0)
             verify_c = int(r["needs_verification_count"] or 0)
             active_c = int(r["active_count"] or 0)
             work_c = int(r["work_count"] or len(bm.get("workKeys") or ()))
+            try:
+                breakers = json.loads(r["circuit_breakers_json"] or "{}")
+                if not isinstance(breakers, dict):
+                    breakers = {}
+            except Exception:
+                breakers = {}
+            tripped_plats = sorted(k for k, v in breakers.items() if isinstance(v, dict) and v.get("tripped"))
             plats_sorted = sorted(
                 (bm.get("platforms") or {}).values(),
                 key=lambda x: (platform_order.get(x["platform"], 99), x["platformName"]),
@@ -1423,12 +1449,15 @@ class WorkbenchStore:
                 "people": bm.get("people") or [],
                 "firstTitle": bm.get("firstTitle") or "",
                 "platforms": plats_sorted,
+                "platformCircuitBreakers": breakers,
                 "summary": {
                     "total": total_c,
                     "published": pub_c,
                     "failed": fail_c,
+                    "paused": paused_c,
                     "needsVerification": verify_c,
                     "active": active_c,
+                    "trippedPlatforms": tripped_plats,
                     "status": r["status"],
                 },
                 "matchedCount": matched_count_by_batch.get(bid, 0),
@@ -1441,12 +1470,13 @@ class WorkbenchStore:
                    COALESCE(SUM(active_count), 0) AS active_items,
                    COALESCE(SUM(published_count), 0) AS published_items,
                    COALESCE(SUM(failed_count), 0) AS failed_items,
+                   COALESCE(SUM(paused_count), 0) AS paused_items,
                    COALESCE(SUM(needs_verification_count), 0) AS needs_verification_items,
                    COUNT(*) AS total_batches,
                    COALESCE(SUM(CASE WHEN active_count > 0 THEN 1 ELSE 0 END), 0) AS active_batches,
                    COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS published_batches,
                    COALESCE(SUM(CASE WHEN status = 'partial' THEN 1 ELSE 0 END), 0) AS partial_batches,
-                   COALESCE(SUM(CASE WHEN failed_count > 0 OR needs_verification_count > 0 THEN 1 ELSE 0 END), 0) AS failed_batches
+                   COALESCE(SUM(CASE WHEN failed_count > 0 OR needs_verification_count > 0 OR paused_count > 0 THEN 1 ELSE 0 END), 0) AS failed_batches
             FROM publish_batches
             """
         ).fetchone()
@@ -1472,6 +1502,7 @@ class WorkbenchStore:
                 "activeItems": int(agg["active_items"] or 0),
                 "publishedItems": int(agg["published_items"] or 0),
                 "failedItems": int(agg["failed_items"] or 0),
+                "pausedItems": int(agg["paused_items"] or 0),
                 "needsVerificationItems": int(agg["needs_verification_items"] or 0),
                 "totalBatches": int(agg["total_batches"] or 0),
                 "activeBatches": int(agg["active_batches"] or 0),
@@ -1507,8 +1538,8 @@ class WorkbenchStore:
         brow = conn.execute(
             """
             SELECT id, channel, visibility, ai_declaration, status,
-                   total_count, published_count, failed_count,
-                   needs_verification_count, active_count,
+                   total_count, published_count, failed_count, paused_count,
+                   needs_verification_count, active_count, circuit_breakers_json,
                    created_by, created_by_name, created_at, updated_at
             FROM publish_batches
             WHERE id = ?
@@ -1518,6 +1549,7 @@ class WorkbenchStore:
         if not brow:
             raise ValueError("发布批次不存在。")
 
+        from publish_service import collect_item_task_set_ids, enrich_item_error_meta
         raw_item_rows = conn.execute(
             """
             SELECT id, product_key, person_id, item_json
@@ -1531,7 +1563,7 @@ class WorkbenchStore:
         all_items: list[dict[str, Any]] = []
         work_order_map: dict[str, int] = {}
         for r in raw_item_rows:
-            obj = json.loads(r["item_json"])
+            obj = enrich_item_error_meta(json.loads(r["item_json"]))
             pk = str(obj.get("productKey") or r["product_key"] or "")
             if pk and pk not in work_order_map:
                 work_order_map[pk] = len(work_order_map) + 1
@@ -1596,7 +1628,7 @@ class WorkbenchStore:
             if pkey_person and pkey_person not in seen_people:
                 seen_people.add(pkey_person)
                 people_list.append({"id": pid, "name": pname or pid})
-            if (it.get("taskSetId") or "").strip() and it.get("status") != "published":
+            if collect_item_task_set_ids(it) and it.get("status") != "published":
                 refreshable_count += 1
             pl = it.get("platform") or ""
             if pl:
@@ -1608,6 +1640,7 @@ class WorkbenchStore:
                         "total": 0,
                         "published": 0,
                         "failed": 0,
+                        "paused": 0,
                         "needsVerification": 0,
                         "active": 0,
                     },
@@ -1618,6 +1651,8 @@ class WorkbenchStore:
                     ps["published"] += 1
                 elif st_val == "failed":
                     ps["failed"] += 1
+                elif st_val == "paused":
+                    ps["paused"] += 1
                 elif st_val == "needs_verification":
                     ps["needsVerification"] += 1
                 elif st_val in ACTIVE_PUBLISH_STATUSES:
@@ -1626,8 +1661,16 @@ class WorkbenchStore:
         total_c = int(brow["total_count"] or len(all_items))
         pub_c = int(brow["published_count"] or 0)
         fail_c = int(brow["failed_count"] or 0)
+        paused_c = int(brow["paused_count"] or 0)
         verify_c = int(brow["needs_verification_count"] or 0)
         active_c = int(brow["active_count"] or 0)
+        try:
+            breakers = json.loads(brow["circuit_breakers_json"] or "{}")
+            if not isinstance(breakers, dict):
+                breakers = {}
+        except Exception:
+            breakers = {}
+        tripped_plats = sorted(k for k, v in breakers.items() if isinstance(v, dict) and v.get("tripped"))
         plats_sorted = sorted(
             platforms_map.values(),
             key=lambda x: (platform_order.get(x["platform"], 99), x["platformName"]),
@@ -1644,12 +1687,15 @@ class WorkbenchStore:
             "institutions": institutions,
             "people": people_list,
             "platforms": plats_sorted,
+            "platformCircuitBreakers": breakers,
             "summary": {
                 "total": total_c,
                 "published": pub_c,
                 "failed": fail_c,
+                "paused": paused_c,
                 "needsVerification": verify_c,
                 "active": active_c,
+                "trippedPlatforms": tripped_plats,
                 "status": brow["status"],
                 "workCount": len(work_order_map),
                 "refreshableCount": refreshable_count,
@@ -1660,6 +1706,7 @@ class WorkbenchStore:
         status_rank = {
             "needs_verification": 1,
             "failed": 2,
+            "paused": 2.5,
             "uploading": 3,
             "validating": 4,
             "submitting": 5,
@@ -1709,15 +1756,18 @@ class WorkbenchStore:
                 tot = len(sub)
                 pub = sum(1 for x in sub if x.get("status") == "published")
                 fail = sum(1 for x in sub if x.get("status") == "failed")
+                paused_n = sum(1 for x in sub if x.get("status") == "paused")
                 ver = sum(1 for x in sub if x.get("status") == "needs_verification")
                 act = sum(1 for x in sub if x.get("status") in ACTIVE_PUBLISH_STATUSES)
-                ref = sum(1 for x in sub if (x.get("taskSetId") or "").strip() and x.get("status") != "published")
+                ref = sum(1 for x in sub if collect_item_task_set_ids(x) and x.get("status") != "published")
                 if act:
                     overall = "running"
                 elif tot and pub == tot:
                     overall = "published"
                 elif ver:
                     overall = "needs_verification"
+                elif paused_n:
+                    overall = "paused"
                 elif pub and fail:
                     overall = "partial"
                 elif fail:
@@ -1729,6 +1779,7 @@ class WorkbenchStore:
                 focus_item = (
                     next((x for x in sub if x.get("status") == "needs_verification"), None)
                     or next((x for x in sub if x.get("status") == "failed"), None)
+                    or next((x for x in sub if x.get("status") == "paused"), None)
                     or next((x for x in sub if x.get("status") in ACTIVE_PUBLISH_STATUSES), None)
                     or latest
                 )
@@ -1736,6 +1787,7 @@ class WorkbenchStore:
                     "total": tot,
                     "published": pub,
                     "failed": fail,
+                    "paused": paused_n,
                     "needsVerification": ver,
                     "active": act,
                     "refreshableCount": ref,
@@ -1744,6 +1796,8 @@ class WorkbenchStore:
                     "publishedAt": max(pub_times) if pub_times else None,
                     "highlightMessage": str(focus_item.get("message") or ""),
                     "highlightStatus": str(focus_item.get("status") or overall),
+                    "highlightErrorCategory": str(focus_item.get("errorCategory") or ""),
+                    "highlightErrorLabel": str(focus_item.get("errorLabel") or ""),
                 })
                 all_works.append(g)
 
@@ -1751,7 +1805,8 @@ class WorkbenchStore:
                 "all": len(all_works),
                 "active": sum(1 for w in all_works if w["active"] > 0),
                 "published": sum(1 for w in all_works if w["overall"] == "published"),
-                "failed": sum(1 for w in all_works if w["failed"] > 0),
+                "failed": sum(1 for w in all_works if w["failed"] > 0 or w["paused"] > 0),
+                "paused": sum(1 for w in all_works if w["paused"] > 0),
                 "needs_verification": sum(1 for w in all_works if w["needsVerification"] > 0),
             }
 
@@ -1761,11 +1816,13 @@ class WorkbenchStore:
                     continue
                 if status == "published" and w["overall"] != "published":
                     continue
-                if status == "failed" and w["failed"] == 0:
+                if status == "failed" and (w["failed"] + w["paused"]) == 0:
+                    continue
+                if status == "paused" and w["paused"] == 0:
                     continue
                 if status == "needs_verification" and w["needsVerification"] == 0:
                     continue
-                if status == "attention" and (w["failed"] + w["needsVerification"]) == 0:
+                if status == "attention" and (w["failed"] + w["needsVerification"] + w["paused"]) == 0:
                     continue
                 if platform and not any(x.get("platform") == platform for x in w["items"]):
                     continue
@@ -1820,7 +1877,8 @@ class WorkbenchStore:
             "all": len(all_items),
             "active": sum(1 for x in all_items if x.get("status") in ACTIVE_PUBLISH_STATUSES),
             "published": sum(1 for x in all_items if x.get("status") == "published"),
-            "failed": sum(1 for x in all_items if x.get("status") == "failed"),
+            "failed": sum(1 for x in all_items if x.get("status") in ("failed", "paused")),
+            "paused": sum(1 for x in all_items if x.get("status") == "paused"),
             "needs_verification": sum(1 for x in all_items if x.get("status") == "needs_verification"),
         }
 
@@ -1831,11 +1889,13 @@ class WorkbenchStore:
                 continue
             if status == "published" and st_val != "published":
                 continue
-            if status == "failed" and st_val != "failed":
+            if status == "failed" and st_val not in ("failed", "paused"):
+                continue
+            if status == "paused" and st_val != "paused":
                 continue
             if status == "needs_verification" and st_val != "needs_verification":
                 continue
-            if status == "attention" and st_val not in ("failed", "needs_verification"):
+            if status == "attention" and st_val not in ("failed", "needs_verification", "paused"):
                 continue
             if platform and it.get("platform") != platform:
                 continue
@@ -1959,13 +2019,17 @@ class WorkbenchStore:
 
     def pending_publish_work(self, now: float) -> list[tuple[str, str, str]]:
         """Fast SQL lookup for publish_service.tick() instead of scanning batches directory."""
+        return [(bid, iid, mode) for bid, iid, mode, _ in self.pending_publish_work_detailed(now)]
+
+    def pending_publish_work_detailed(self, now: float) -> list[tuple[str, str, str, str]]:
+        """Fast SQL lookup including platform for per-platform pacing in publish_service.tick()."""
         self.ensure_synced()
         rows = self._conn().execute(
             """
-            SELECT batch_id, id, status FROM publish_items
+            SELECT batch_id, id, status, platform FROM publish_items
             WHERE status = 'queued' OR (status = 'polling' AND next_poll_at <= ?)
-            ORDER BY created_at ASC
+            ORDER BY CASE WHEN status = 'polling' THEN 0 ELSE 1 END, created_at ASC
             """,
             (now,),
         ).fetchall()
-        return [(r["batch_id"], r["id"], "execute" if r["status"] == "queued" else "poll") for r in rows]
+        return [(r["batch_id"], r["id"], "execute" if r["status"] == "queued" else "poll", str(r["platform"] or "")) for r in rows]

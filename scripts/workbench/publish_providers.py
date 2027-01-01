@@ -25,6 +25,71 @@ _TOPIC_TAG_RE = re.compile(r"<topic\b[^>]*>.*?</topic>", re.IGNORECASE | re.DOTA
 _PLAIN_HASHTAG_RE = re.compile(r"#([^\s#<]+)")
 
 
+def classify_publish_error(message: str, *, code: str = "", status: str = "") -> dict[str, str]:
+    """Classify a publish failure message into an actionable category & operator hint."""
+    raw = str(message or "").strip()
+    code_u = str(code or "").strip().upper()
+    low = raw.lower()
+    if not raw and not code_u:
+        if status == "paused":
+            return {
+                "category": "risk_control",
+                "label": "风控熔断已暂停",
+                "actionHint": "同平台连续触发风控验证，已自动暂停排队。请先检查代理或完成创作者中心验证后点击「解除熔断并继续」。",
+            }
+        return {"category": "", "label": "", "actionHint": ""}
+
+    if any(tok in raw for tok in ("存在风险", "创作者中心", "跳出验证", "安全验证", "滑块验证", "风控", "账号异常")):
+        return {
+            "category": "risk_control",
+            "label": "需过平台风控验证",
+            "actionHint": "请先在蚁小二点「打开创作中心」手动发 1 条（私密即可）过完验证；若已在蚁小二后台点过重发，请点「刷新状态」同步，切勿连点重试。",
+        }
+    if (
+        code_u == "YIXIAOER_AUTH_ERR"
+        or any(tok in raw for tok in ("账号已失效", "重新授权", "登录已过期", "登录失效", "请先到蚁小二扫码", "未登录"))
+        or any(tok in low for tok in ("unauthorized", "apikey", "api_key"))
+    ):
+        return {
+            "category": "auth_expired",
+            "label": "账号授权已过期",
+            "actionHint": "请先在蚁小二客户端重新扫码授权该账号，再点「同步账号」确认在线后重试。",
+        }
+    if any(tok in raw for tok in ("绑定手机号", "实名", "未开通", "权限不足", "资质", "封禁", "冻结")):
+        return {
+            "category": "account_setup",
+            "label": "账号资料未完善",
+            "actionHint": "请先在对应平台 App 补齐账号前置条件（如绑定手机号、实名认证等），完成后再重试。",
+        }
+    if any(tok in raw for tok in ("今日发布次数", "已达上限", "操作频繁", "发布频繁", "频率限制", "限流")):
+        return {
+            "category": "rate_limit",
+            "label": "触发平台频率上限",
+            "actionHint": "该账号发布频率或今日发帖数已达平台限制，请等待冷却或次日后再试。",
+        }
+    if any(tok in raw for tok in ("代理", "出口")) or "proxy" in low:
+        return {
+            "category": "proxy_error",
+            "label": "代理网络异常",
+            "actionHint": "请检查蚁小二「环境配置」中的代理连通性，或切换独享团队代理 / 本机客户端发布。",
+        }
+    if (
+        code_u in ("YIXIAOER_TIMEOUT", "YIXIAOER_NETWORK_ERR")
+        or any(tok in raw for tok in ("超时", "连接中断", "状态不明"))
+        or "timeout" in low
+    ):
+        return {
+            "category": "timeout_network",
+            "label": "网络或回执超时",
+            "actionHint": "请先点「刷新状态」或在蚁小二后台核实是否已发出，避免重复发帖。",
+        }
+    return {
+        "category": "other",
+        "label": "发布异常",
+        "actionHint": "请查看日志中的平台原始报错，处理后再重试。",
+    }
+
+
 def strip_plain_hashtags(text: str) -> str:
     """Remove leading '#' from plain hashtags outside structured <topic> tags."""
     raw = str(text or "")
@@ -547,6 +612,18 @@ class YixiaoerProvider(PublishProvider):
                     status_int = int(status)
                 except (TypeError, ValueError):
                     status_int = 0
+                proxy_info = row.get("proxyInfo") if isinstance(row.get("proxyInfo"), dict) else {}
+                proxy_id = str(row.get("proxyId") or proxy_info.get("id") or proxy_info.get("proxyId") or "").strip()
+                proxy_ip = str(proxy_info.get("proxyIp") or "").strip()
+                proxy_port = proxy_info.get("proxyPort")
+                proxy_name = str(proxy_info.get("name") or "").strip()
+                kuaidaili_area = str(row.get("kuaidailiArea") or proxy_info.get("areaCode") or "").strip()
+                if proxy_ip or proxy_id:
+                    proxy_mode = "dedicated"
+                elif proxy_name or kuaidaili_area:
+                    proxy_mode = "default"
+                else:
+                    proxy_mode = "none"
                 accounts.append({
                     "id": aid,
                     "platform": platform_key,
@@ -558,8 +635,12 @@ class YixiaoerProvider(PublishProvider):
                     "online": status_int == 1,
                     "statusLabel": "在线" if status_int == 1 else "未登录" if status_int == 0 else "登录已过期",
                     "parentId": str(row.get("parentId") or "").strip(),
-                    "proxyId": str(row.get("proxyId") or "").strip(),
-                    "kuaidailiArea": str(row.get("kuaidailiArea") or "").strip(),
+                    "proxyId": proxy_id,
+                    "kuaidailiArea": kuaidaili_area,
+                    "proxyName": proxy_name,
+                    "proxyIp": proxy_ip,
+                    "proxyPort": proxy_port,
+                    "proxyMode": proxy_mode,
                     "isFreeze": bool(row.get("isFreeze")),
                 })
         return accounts

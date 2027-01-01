@@ -16,6 +16,7 @@ from publish_providers import (
     PublishError,
     YixiaoerProvider,
     build_video_payload,
+    classify_publish_error,
     find_yxer_binary,
     is_kuaishou_topic_error,
     strip_plain_hashtags,
@@ -31,10 +32,74 @@ DEFAULT_PUBLISH_SETTINGS = {
     "visibility": "private",
     "ai_declaration": True,
     "concurrency": 2,
+    "platform_interval_seconds": 20,
+    "risk_circuit_breaker": True,
 }
 ACTIVE_ITEM_STATUSES = ("queued", "checking", "uploading", "validating", "submitting", "polling")
 POLL_INTERVAL_SECONDS = 8.0
 POLL_TIMEOUT_SECONDS = 900.0
+RISK_CIRCUIT_THRESHOLD = 3
+_EVENT_TASK_SET_ID_RE = re.compile(r"taskSetId\s*[:=]\s*([A-Za-z0-9._-]+)")
+
+
+def collect_item_task_set_ids(item: dict[str, Any]) -> list[str]:
+    """Return all known remote taskSetIds for an item, newest-first and deduplicated."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        tid = str(val or "").strip()
+        if tid and tid not in seen:
+            seen.add(tid)
+            out.append(tid)
+
+    _add(item.get("taskSetId"))
+    hist = item.get("historyTaskSetIds")
+    if isinstance(hist, list):
+        for tid in reversed(hist):
+            _add(tid)
+    events = item.get("events")
+    if isinstance(events, list):
+        for ev in reversed(events):
+            if not isinstance(ev, dict):
+                continue
+            msg = str(ev.get("message") or "")
+            for match in reversed(_EVENT_TASK_SET_ID_RE.findall(msg)):
+                _add(match)
+    return out
+
+
+def record_item_task_set_id(item: dict[str, Any], task_set_id: str) -> None:
+    tid = str(task_set_id or "").strip()
+    if not tid:
+        return
+    hist = item.get("historyTaskSetIds")
+    if not isinstance(hist, list):
+        hist = []
+    if tid not in hist:
+        hist.append(tid)
+    item["historyTaskSetIds"] = hist[-20:]
+
+
+def enrich_item_error_meta(item: dict[str, Any]) -> dict[str, Any]:
+    """Attach errorCategory / errorLabel / errorActionHint & historyTaskSetIds for API display."""
+    row = dict(item)
+    st = str(row.get("status") or "")
+    if st in ("failed", "needs_verification", "paused"):
+        if not row.get("errorCategory"):
+            info = classify_publish_error(str(row.get("message") or ""), status=st)
+            if info["category"]:
+                row["errorCategory"] = info["category"]
+                row["errorLabel"] = info["label"]
+                row["errorActionHint"] = info["actionHint"]
+    else:
+        row.pop("errorCategory", None)
+        row.pop("errorLabel", None)
+        row.pop("errorActionHint", None)
+    hist = collect_item_task_set_ids(row)
+    if hist:
+        row["historyTaskSetIds"] = list(reversed(hist))
+    return row
 
 
 def product_key(task_id: str, index: int, version: str = "original") -> str:
@@ -89,21 +154,35 @@ def normalize_bindings(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 class PublishService:
-    def __init__(self, app, read_fn, write_fn, *, provider_factory=None, recover: bool = True, jitter: bool = True):
+    def __init__(
+        self,
+        app,
+        read_fn,
+        write_fn,
+        *,
+        provider_factory=None,
+        recover: bool = True,
+        jitter: bool = True,
+        pacing: bool | None = None,
+    ):
         self.app = app
         self.read = read_fn
         self.write = write_fn
         self.provider_factory = provider_factory
         self.jitter = jitter
+        self.pacing = bool(jitter) if pacing is None else bool(pacing)
         self.root = app.data / "publish"
         self.batches_dir = self.root / "batches"
         self.accounts_path = self.root / "accounts.json"
         self.app.ensure_dir(self.batches_dir)
         self._dispatch_lock = threading.Lock()
+        self._accounts_lock = threading.Lock()
         self._account_locks: dict[str, threading.Lock] = {}
         self._account_locks_guard = threading.Lock()
         self._upload_locks: dict[str, threading.Lock] = {}
         self._running_items: set[str] = set()
+        self._platform_next_allowed_at: dict[str, float] = {}
+        self._dry_run_expired_accounts: dict[str, float] = {}
         if recover:
             self._recover_batches()
 
@@ -148,6 +227,11 @@ class PublishService:
             merged["concurrency"] = max(1, min(4, int(merged.get("concurrency", 2))))
         except (TypeError, ValueError):
             merged["concurrency"] = 2
+        try:
+            merged["platform_interval_seconds"] = max(0, min(300, int(merged.get("platform_interval_seconds", 20))))
+        except (TypeError, ValueError):
+            merged["platform_interval_seconds"] = 20
+        merged["risk_circuit_breaker"] = bool(merged.get("risk_circuit_breaker", True))
         return merged
 
     def public_settings(self) -> dict[str, Any]:
@@ -161,6 +245,9 @@ class PublishService:
             "visibility": s["visibility"],
             "aiDeclaration": s["ai_declaration"],
             "concurrency": s["concurrency"],
+            "platformIntervalSeconds": s["platform_interval_seconds"],
+            "riskCircuitBreaker": s["risk_circuit_breaker"],
+            "riskCircuitThreshold": RISK_CIRCUIT_THRESHOLD,
             "apiKeyConfigured": bool(self.api_key()),
             "cliInstalled": bool(cli_bin),
             "cliPath": cli_bin,
@@ -210,6 +297,18 @@ class PublishService:
                 if not 1 <= conc <= 4:
                     raise ValueError("并发路数必须在 1–4 之间。")
                 current["concurrency"] = conc
+            if "platformIntervalSeconds" in values or "platform_interval_seconds" in values:
+                raw_intv = values["platformIntervalSeconds"] if "platformIntervalSeconds" in values else values["platform_interval_seconds"]
+                try:
+                    intv = int(raw_intv)
+                except (TypeError, ValueError):
+                    raise ValueError("同平台发帖间隔必须为 0–300 之间的整数秒。") from None
+                if not 0 <= intv <= 300:
+                    raise ValueError("同平台发帖间隔必须在 0–300 秒之间。")
+                current["platform_interval_seconds"] = intv
+            if "riskCircuitBreaker" in values or "risk_circuit_breaker" in values:
+                raw_cb = values["riskCircuitBreaker"] if "riskCircuitBreaker" in values else values["risk_circuit_breaker"]
+                current["risk_circuit_breaker"] = bool(raw_cb)
 
             if getattr(self.app, "deploy_mode", "local") == "server" and current["channel"] == "local" and not current["client_id"]:
                 raise ValueError("Linux 服务器部署模式下使用 local 通道必须配置 ClientID；推荐直接切换为 cloud（云发布）通道。")
@@ -253,13 +352,102 @@ class PublishService:
 
     def _summarize_accounts(self, items: list[dict[str, Any]]) -> dict[str, Any]:
         by_platform: dict[str, dict[str, int]] = {}
+        dedicated_total = 0
+        default_total = 0
+        none_total = 0
         for key, _ in PLATFORMS:
             rows = [a for a in items if a.get("platform") == key]
             online = sum(1 for a in rows if a.get("online"))
-            by_platform[key] = {"total": len(rows), "online": online, "expired": len(rows) - online}
+            ded = sum(1 for a in rows if a.get("proxyMode") == "dedicated")
+            dft = sum(1 for a in rows if a.get("proxyMode") == "default")
+            non = len(rows) - ded - dft
+            dedicated_total += ded
+            default_total += dft
+            none_total += non
+            by_platform[key] = {
+                "total": len(rows),
+                "online": online,
+                "expired": len(rows) - online,
+                "dedicatedProxy": ded,
+                "defaultProxy": dft,
+                "noProxy": non,
+            }
         total = len(items)
         online_total = sum(v["online"] for v in by_platform.values())
-        return {"total": total, "online": online_total, "expired": total - online_total, "byPlatform": by_platform}
+        return {
+            "total": total,
+            "online": online_total,
+            "expired": total - online_total,
+            "proxySummary": {"dedicated": dedicated_total, "default": default_total, "none": none_total},
+            "byPlatform": by_platform,
+        }
+
+    def _write_accounts_cache(
+        self,
+        accounts: list[dict[str, Any]],
+        *,
+        version: str | None = None,
+        preserve_recent_offline: bool = False,
+    ) -> None:
+        now = time.time()
+        with self._accounts_lock:
+            existing = self.read(self.accounts_path, {}) or {}
+            merged_items = [dict(a) if isinstance(a, dict) else a for a in accounts]
+            if preserve_recent_offline and self._dry_run_expired_accounts:
+                expired_cutoff = now - 120.0
+                self._dry_run_expired_accounts = {
+                    aid: ts for aid, ts in self._dry_run_expired_accounts.items() if ts >= expired_cutoff
+                }
+                for row in merged_items:
+                    if not isinstance(row, dict):
+                        continue
+                    aid = str(row.get("id") or "")
+                    if aid not in self._dry_run_expired_accounts:
+                        continue
+                    if not row.get("online"):
+                        # Yixiaoer server-side cache caught up; no longer need local override.
+                        self._dry_run_expired_accounts.pop(aid, None)
+                    else:
+                        row["online"] = False
+                        row["status"] = 2
+                        row["statusLabel"] = "登录已过期"
+            elif not preserve_recent_offline:
+                self._dry_run_expired_accounts.clear()
+            self.write(
+                self.accounts_path,
+                {
+                    "syncedAt": now,
+                    "version": existing.get("version", "") if version is None else version,
+                    "items": merged_items,
+                },
+            )
+
+    def _clear_account_recent_offline(self, account_id: str) -> None:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return
+        with self._accounts_lock:
+            self._dry_run_expired_accounts.pop(aid, None)
+
+    def _mark_account_offline(self, account_id: str) -> None:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return
+        with self._accounts_lock:
+            self._dry_run_expired_accounts[aid] = time.time()
+            raw = self.read(self.accounts_path, {}) or {}
+            items = raw.get("items") if isinstance(raw.get("items"), list) else []
+            changed = False
+            for row in items:
+                if isinstance(row, dict) and str(row.get("id") or "") == aid:
+                    if row.get("online") or row.get("status") == 1:
+                        row["online"] = False
+                        row["status"] = 2
+                        row["statusLabel"] = "登录已过期"
+                        changed = True
+            if changed:
+                raw["items"] = items
+                self.write(self.accounts_path, raw)
 
     def test_and_sync(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
         provider = self.make_provider(override)
@@ -267,12 +455,7 @@ class PublishService:
         if not doc.get("authenticated"):
             return {"ok": False, "doctor": doc, "accounts": self.cached_accounts(), "suggestions": []}
         accounts = provider.list_accounts()
-        payload = {
-            "syncedAt": time.time(),
-            "version": doc.get("version") or "",
-            "items": accounts,
-        }
-        self.write(self.accounts_path, payload)
+        self._write_accounts_cache(accounts, version=doc.get("version") or "")
         suggestions = self.match_suggestions(accounts)
         return {
             "ok": True,
@@ -521,6 +704,7 @@ class PublishService:
                 already_published = bool(existing and existing.get("status") == "published")
                 in_progress = bool(existing and existing.get("status") in ACTIVE_ITEM_STATUSES)
                 needs_verify = bool(existing and existing.get("status") == "needs_verification")
+                paused_circuit = bool(existing and existing.get("status") == "paused")
 
                 reason = ""
                 if not person:
@@ -535,6 +719,17 @@ class PublishService:
                     reason = "该平台已有发布任务进行中"
                 elif needs_verify:
                     reason = "该平台有待核实的历史发布，请先在「发布任务」核实结果，避免重复发帖"
+                elif paused_circuit:
+                    reason = "该平台有因风控熔断暂停的发布项，请先在「发布任务」核实后恢复"
+
+                proxy_mode = str((live or {}).get("proxyMode") or "")
+                if not proxy_mode and live:
+                    if live.get("proxyIp") or live.get("proxyId"):
+                        proxy_mode = "dedicated"
+                    elif live.get("proxyName") or live.get("kuaidailiArea"):
+                        proxy_mode = "default"
+                    else:
+                        proxy_mode = "none"
 
                 platform_rows.append({
                     "platform": pkey,
@@ -542,6 +737,8 @@ class PublishService:
                     "accountId": account_id,
                     "accountName": account_name,
                     "online": online,
+                    "proxyMode": proxy_mode,
+                    "proxyName": str((live or {}).get("proxyName") or ""),
                     "existingStatus": existing.get("status") if existing else None,
                     "alreadyPublished": already_published,
                     "canSelect": not reason,
@@ -598,14 +795,22 @@ class PublishService:
         total = len(items)
         published = sum(1 for i in items if i.get("status") == "published")
         failed = sum(1 for i in items if i.get("status") == "failed")
+        paused = sum(1 for i in items if i.get("status") == "paused")
         needs_verification = sum(1 for i in items if i.get("status") == "needs_verification")
         active = sum(1 for i in items if i.get("status") in ACTIVE_ITEM_STATUSES)
+        breakers = batch.get("platformCircuitBreakers") or {}
+        tripped_platforms = sorted(
+            pkey for pkey, info in breakers.items()
+            if isinstance(info, dict) and info.get("tripped")
+        )
         if active:
             status = "running" if any(i.get("status") != "queued" for i in items) else "queued"
         elif total and published == total:
             status = "published"
         elif needs_verification:
             status = "needs_verification"
+        elif paused:
+            status = "paused"
         elif published and failed:
             status = "partial"
         elif failed:
@@ -616,8 +821,10 @@ class PublishService:
             "total": total,
             "published": published,
             "failed": failed,
+            "paused": paused,
             "needsVerification": needs_verification,
             "active": active,
+            "trippedPlatforms": tripped_platforms,
             "status": status,
         }
 
@@ -757,6 +964,7 @@ class PublishService:
                     "step": "排队中",
                     "message": "已加入发布队列，等待执行",
                     "taskSetId": "",
+                    "historyTaskSetIds": [],
                     "publishUrl": "",
                     "remoteStatus": None,
                     "attempts": 0,
@@ -781,6 +989,7 @@ class PublishService:
             "createdBy": str(values.get("_actorId") or ""),
             "createdByName": str(values.get("_actorName") or ""),
             "uploadedVideos": {},
+            "platformCircuitBreakers": {},
             "items": atomic_items,
         }
         with self.app.transaction():
@@ -794,6 +1003,8 @@ class PublishService:
                     raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}已有发布任务进行中，请勿重复提交。")
                 if existing and existing.get("status") == "needs_verification":
                     raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}存在状态不明待核实的发布记录，请先在发布任务中核实，避免重复发帖。")
+                if existing and existing.get("status") == "paused":
+                    raise ValueError(f"「{prod_title}」在{PLATFORM_KEY_TO_CN[pkey]}有因风控熔断暂停的发布项，请先在发布任务中处理后恢复。")
             self._save_batch(batch)
         self.tick()
         return self.public_batch(batch)
@@ -811,8 +1022,119 @@ class PublishService:
                     raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}已有发布任务进行中，请勿重复提交。")
                 if st == "needs_verification":
                     raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}存在待核实的发布记录，请先核实结果，避免重复发帖。")
+                if st == "paused":
+                    raise ValueError(f"该成品在{PLATFORM_KEY_TO_CN.get(platform_key, platform_key)}有因风控熔断暂停的发布项，请先处理后恢复。")
 
-    def retry_item(self, batch_id: str, item_id: str) -> dict[str, Any]:
+    def _reconcile_item_remote_status(
+        self,
+        batch_id: str,
+        item: dict[str, Any],
+        *,
+        apply_failed: bool = False,
+    ) -> dict[str, Any]:
+        """Query Yixiaoer across all known taskSetIds for an item before retrying or on refresh."""
+        tids = collect_item_task_set_ids(item)
+        if not tids:
+            return {"checked": False, "outcome": "none", "taskSetId": "", "result": None}
+        provider = self.make_provider({"channel": item.get("channel")})
+        account_id = str(item.get("accountId") or "")
+        latest_failed: tuple[str, dict[str, Any]] | None = None
+        first_error: tuple[str, str] | None = None
+        for tid in tids:
+            try:
+                res = provider.query_details(tid, account_id=account_id)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = (tid, str(exc))
+                continue
+            state = res.get("state")
+            if state == "published":
+                self._apply_poll_result(
+                    batch_id,
+                    item["id"],
+                    res,
+                    resolved_task_set_id=tid,
+                    reconciled_event=f"防重发反查：蚁小二原单（{tid}）已发布成功，已自动同步为「已发布」并拦截重发",
+                )
+                return {"checked": True, "outcome": "published", "taskSetId": tid, "result": res}
+            if state == "polling":
+                if item.get("status") in ("polling", "needs_verification"):
+                    self._apply_poll_result(batch_id, item["id"], res, resolved_task_set_id=tid)
+                else:
+                    now = time.time()
+                    self._update_item(
+                        batch_id,
+                        item["id"],
+                        status="polling",
+                        step="等待平台确认",
+                        message=self.app.redact(str(res.get("message") or "蚁小二原单仍在处理中，已恢复跟踪…"))[:600],
+                        taskSetId=tid,
+                        remoteStatus=res.get("rawStatus"),
+                        pollStartedAt=now,
+                        nextPollAt=now + POLL_INTERVAL_SECONDS,
+                        errorCategory="",
+                        errorLabel="",
+                        errorActionHint="",
+                        record_task_set_id=tid,
+                        event=f"防重发反查：蚁小二原单（{tid}）仍在处理中，已恢复跟踪并拦截重发",
+                        event_kind="warning",
+                    )
+                return {"checked": True, "outcome": "polling", "taskSetId": tid, "result": res}
+            if latest_failed is None:
+                latest_failed = (tid, res)
+
+        if first_error is not None:
+            return {
+                "checked": True,
+                "outcome": "error",
+                "taskSetId": first_error[0],
+                "error": first_error[1],
+                "result": None,
+            }
+        if apply_failed and latest_failed is not None:
+            self._apply_poll_result(batch_id, item["id"], latest_failed[1], resolved_task_set_id=latest_failed[0])
+        return {
+            "checked": True,
+            "outcome": "failed",
+            "taskSetId": latest_failed[0] if latest_failed else tids[0],
+            "result": latest_failed[1] if latest_failed else None,
+        }
+
+    def retry_item_with_meta(self, batch_id: str, item_id: str) -> dict[str, Any]:
+        batch = self.read(self._batch_path(batch_id), None)
+        if not batch:
+            raise ValueError("发布批次不存在。")
+        item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
+        if not item:
+            raise ValueError("发布子项不存在。")
+        if item.get("status") in ACTIVE_ITEM_STATUSES:
+            raise ValueError("该条正在发布中，无需重复重试。")
+        if item.get("status") == "published":
+            raise ValueError("该条已发布成功，无需重试。")
+        if item.get("status") == "needs_verification" or (item.get("taskSetId") and item.get("step") == "查询超时"):
+            raise ValueError("该条发布状态不明，禁止一键盲目重试。请先点击「刷新状态」或核实蚁小二后台，再选择「标记已提交/填单号」或「确认未发出·强制重发」。")
+
+        reconciled = self._reconcile_item_remote_status(batch_id, item, apply_failed=False)
+        if reconciled["outcome"] == "published":
+            latest = self.read(self._batch_path(batch_id), batch)
+            return {
+                "batch": self.public_batch(latest),
+                "retried": False,
+                "reconciled": "published",
+                "message": "防重发拦截：蚁小二原单已发布成功，已自动同步为「已发布」，未重复发送。",
+            }
+        if reconciled["outcome"] == "polling":
+            latest = self.read(self._batch_path(batch_id), batch)
+            return {
+                "batch": self.public_batch(latest),
+                "retried": False,
+                "reconciled": "polling",
+                "message": "防重发拦截：蚁小二原单仍在平台处理中，已恢复状态跟踪，未重复发送。",
+            }
+        if reconciled["outcome"] == "error":
+            err_txt = self.app.redact(str(reconciled.get("error") or ""))[:180]
+            raise ValueError(f"重试前反查蚁小二原单状态失败（{err_txt}），为防重复发帖已拦截重发，请稍后点「刷新状态」或在蚁小二后台核实。")
+
         with self.app.transaction():
             batch = self.read(self._batch_path(batch_id), None)
             if not batch:
@@ -823,26 +1145,45 @@ class PublishService:
             if item.get("status") in ACTIVE_ITEM_STATUSES:
                 raise ValueError("该条正在发布中，无需重复重试。")
             if item.get("status") == "published":
-                raise ValueError("该条已发布成功，无需重试。")
+                return {
+                    "batch": self.public_batch(batch),
+                    "retried": False,
+                    "reconciled": "published",
+                    "message": "该条已发布成功，无需重复发送。",
+                }
             if item.get("status") == "needs_verification" or (item.get("taskSetId") and item.get("step") == "查询超时"):
                 raise ValueError("该条发布状态不明，禁止一键盲目重试。请先点击「刷新状态」或核实蚁小二后台，再选择「标记已提交/填单号」或「确认未发出·强制重发」。")
             self._assert_no_conflicting_publish_locked(item.get("productKey", ""), item.get("platform", ""), exclude_item_id=item_id)
             now = time.time()
+            self._clear_account_recent_offline(str(item.get("accountId") or ""))
+            if item.get("taskSetId"):
+                record_item_task_set_id(item, item["taskSetId"])
             item.update(
                 status="queued",
                 step="排队中",
                 message="已重新加入发布队列",
                 taskSetId="",
                 remoteStatus=None,
+                errorCategory="",
+                errorLabel="",
+                errorActionHint="",
                 nextPollAt=0.0,
                 pollStartedAt=0.0,
                 updated=now,
             )
-            item.setdefault("events", []).append({"time": now, "kind": "info", "message": "手动发起重试"})
+            item.setdefault("events", []).append({"time": now, "kind": "info", "message": "手动发起重试（已反查旧单确认未发出）" if reconciled["checked"] else "手动发起重试"})
             item["events"] = item["events"][-40:]
             self._save_batch(batch)
         self.tick()
-        return self.public_batch(batch)
+        return {
+            "batch": self.public_batch(batch),
+            "retried": True,
+            "reconciled": "",
+            "message": "已重新加入发布队列",
+        }
+
+    def retry_item(self, batch_id: str, item_id: str) -> dict[str, Any]:
+        return self.retry_item_with_meta(batch_id, item_id)["batch"]
 
     def confirm_submitted(
         self,
@@ -873,11 +1214,15 @@ class PublishService:
                 raise ValueError("仅待核实或失败状态的发布项可执行人工核实登记。")
             now = time.time()
             if task_set_id:
+                record_item_task_set_id(item, task_set_id)
                 item.update(
                     status="polling",
                     step="等待平台确认",
                     message=f"已登记远端单号（{task_set_id}），正在查询平台最终结果…",
                     taskSetId=task_set_id,
+                    errorCategory="",
+                    errorLabel="",
+                    errorActionHint="",
                     pollStartedAt=now,
                     nextPollAt=now,
                     updated=now,
@@ -917,12 +1262,18 @@ class PublishService:
                 raise ValueError("仅状态不明·待核实的发布项需要强制重发。")
             self._assert_no_conflicting_publish_locked(item.get("productKey", ""), item.get("platform", ""), exclude_item_id=item_id)
             now = time.time()
+            self._clear_account_recent_offline(str(item.get("accountId") or ""))
+            if item.get("taskSetId"):
+                record_item_task_set_id(item, item["taskSetId"])
             item.update(
                 status="queued",
                 step="排队中",
                 message="运营已核实未发帖，已重新加入发布队列",
                 taskSetId="",
                 remoteStatus=None,
+                errorCategory="",
+                errorLabel="",
+                errorActionHint="",
                 nextPollAt=0.0,
                 pollStartedAt=0.0,
                 updated=now,
@@ -940,12 +1291,60 @@ class PublishService:
         item = next((i for i in batch.get("items") or [] if i["id"] == item_id), None)
         if not item:
             raise ValueError("发布子项不存在。")
-        if not item.get("taskSetId"):
+        tids = collect_item_task_set_ids(item)
+        if not tids:
             raise ValueError("该条尚未提交到蚁小二平台，暂无远端任务编号可查询。")
-        provider = self.make_provider({"channel": item.get("channel")})
-        res = provider.query_details(item["taskSetId"], account_id=item.get("accountId", ""))
-        self._apply_poll_result(batch_id, item_id, res)
+        rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=True)
+        if rec["outcome"] == "error":
+            raise PublishError(f"查询蚁小二状态失败：{rec.get('error') or '未知错误'}")
         return self.public_batch(self.read(self._batch_path(batch_id), batch))
+
+    def resume_platform_circuit(self, batch_id: str, platform: str) -> dict[str, Any]:
+        """Reset a tripped per-platform risk circuit breaker and resume paused items."""
+        pkey = str(platform or "").strip()
+        if pkey not in PLATFORM_KEY_TO_CN:
+            raise ValueError(f"不支持的平台：{pkey}")
+        resumed = 0
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                raise ValueError("发布批次不存在。")
+            now = time.time()
+            breakers = batch.setdefault("platformCircuitBreakers", {})
+            breakers[pkey] = {
+                "tripped": False,
+                "trippedAt": 0.0,
+                "consecutiveCount": 0,
+                "accounts": [],
+                "reason": "",
+                "resumedAt": now,
+            }
+            for item in batch.get("items") or []:
+                if item.get("platform") != pkey or item.get("status") != "paused":
+                    continue
+                item.update(
+                    status="queued",
+                    step="排队中",
+                    message="已解除风控熔断，重新加入发布队列",
+                    errorCategory="",
+                    errorLabel="",
+                    errorActionHint="",
+                    nextPollAt=0.0,
+                    pollStartedAt=0.0,
+                    updated=now,
+                )
+                item.setdefault("events", []).append({"time": now, "kind": "info", "message": "手动解除同平台风控熔断，恢复排队发布"})
+                item["events"] = item["events"][-40:]
+                resumed += 1
+            self._save_batch(batch)
+        if resumed > 0:
+            self.tick()
+        return {
+            "batch": self.public_batch(batch),
+            "platform": pkey,
+            "platformName": PLATFORM_KEY_TO_CN[pkey],
+            "resumed": resumed,
+        }
 
     def delete_batch(self, batch_id: str) -> dict[str, Any]:
         with self.app.transaction():
@@ -966,28 +1365,63 @@ class PublishService:
         *,
         item_ids: list[str] | None = None,
         product_keys: list[str] | None = None,
+        skip_risk_control: bool = False,
     ) -> dict[str, Any]:
-        """Safely retry failed items in a batch (never blindly retries needs_verification)."""
+        """Safely retry failed items in a batch (pre-checks remote status to prevent duplicates)."""
         item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
         product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
+        batch_snapshot = self.read(self._batch_path(batch_id), None)
+        if not batch_snapshot:
+            raise ValueError("发布批次不存在。")
+
         retried = 0
         skipped_verify = 0
+        skipped_risk = 0
+        reconciled_published = 0
+        reconciled_polling = 0
         skipped: list[dict[str, str]] = []
+        verified_retry_ids: set[str] = set()
+
+        for item in batch_snapshot.get("items") or []:
+            if item_id_set is not None and item.get("id") not in item_id_set:
+                continue
+            if product_key_set is not None and item.get("productKey") not in product_key_set:
+                continue
+            st = item.get("status")
+            if st == "needs_verification" or (item.get("taskSetId") and item.get("step") == "查询超时"):
+                skipped_verify += 1
+                continue
+            if st != "failed":
+                continue
+            if skip_risk_control:
+                cat = item.get("errorCategory") or classify_publish_error(str(item.get("message") or ""), status="failed")["category"]
+                if cat == "risk_control":
+                    skipped_risk += 1
+                    continue
+            rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=False)
+            if rec["outcome"] == "published":
+                reconciled_published += 1
+                continue
+            if rec["outcome"] == "polling":
+                reconciled_polling += 1
+                continue
+            if rec["outcome"] == "error":
+                skipped.append({
+                    "itemId": str(item.get("id") or ""),
+                    "reason": f"反查蚁小二原单失败，为防重复发帖已跳过（{self.app.redact(str(rec.get('error') or ''))[:120]}）",
+                })
+                continue
+            verified_retry_ids.add(str(item.get("id") or ""))
+
         with self.app.transaction():
             batch = self.read(self._batch_path(batch_id), None)
             if not batch:
                 raise ValueError("发布批次不存在。")
             now = time.time()
             for item in batch.get("items") or []:
-                if item_id_set is not None and item.get("id") not in item_id_set:
+                if str(item.get("id") or "") not in verified_retry_ids:
                     continue
-                if product_key_set is not None and item.get("productKey") not in product_key_set:
-                    continue
-                st = item.get("status")
-                if st == "needs_verification" or (item.get("taskSetId") and item.get("step") == "查询超时"):
-                    skipped_verify += 1
-                    continue
-                if st != "failed":
+                if item.get("status") != "failed":
                     continue
                 try:
                     self._assert_no_conflicting_publish_locked(
@@ -998,12 +1432,18 @@ class PublishService:
                 except ValueError as exc:
                     skipped.append({"itemId": str(item.get("id") or ""), "reason": str(exc)})
                     continue
+                self._clear_account_recent_offline(str(item.get("accountId") or ""))
+                if item.get("taskSetId"):
+                    record_item_task_set_id(item, item["taskSetId"])
                 item.update(
                     status="queued",
                     step="排队中",
                     message="批量重试：已重新加入发布队列",
                     taskSetId="",
                     remoteStatus=None,
+                    errorCategory="",
+                    errorLabel="",
+                    errorActionHint="",
                     nextPollAt=0.0,
                     pollStartedAt=0.0,
                     updated=now,
@@ -1015,9 +1455,13 @@ class PublishService:
                 self._save_batch(batch)
         if retried > 0:
             self.tick()
+        latest = self.read(self._batch_path(batch_id), batch)
         return {
-            "batch": self.public_batch(batch),
+            "batch": self.public_batch(latest),
             "retried": retried,
+            "reconciledPublished": reconciled_published,
+            "reconciledPolling": reconciled_polling,
+            "skippedRiskControl": skipped_risk,
             "skippedNeedsVerification": skipped_verify,
             "skipped": skipped,
         }
@@ -1029,7 +1473,7 @@ class PublishService:
         item_ids: list[str] | None = None,
         product_keys: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Refresh remote status for non-published items in a batch that already have a taskSetId."""
+        """Refresh remote status for non-published items in a batch across all known taskSetIds."""
         item_id_set = {str(x).strip() for x in (item_ids or []) if str(x).strip()} if item_ids else None
         product_key_set = {str(x).strip() for x in (product_keys or []) if str(x).strip()} if product_keys else None
         batch = self.read(self._batch_path(batch_id), None)
@@ -1041,22 +1485,24 @@ class PublishService:
                 continue
             if product_key_set is not None and item.get("productKey") not in product_key_set:
                 continue
-            if item.get("taskSetId") and item.get("status") != "published":
+            if collect_item_task_set_ids(item) and item.get("status") != "published":
                 targets.append(dict(item))
         refreshed = 0
+        synced_published = 0
         errors: list[dict[str, str]] = []
         for item in targets:
-            try:
-                provider = self.make_provider({"channel": item.get("channel")})
-                res = provider.query_details(item["taskSetId"], account_id=item.get("accountId", ""))
-                self._apply_poll_result(batch_id, item["id"], res)
+            rec = self._reconcile_item_remote_status(batch_id, item, apply_failed=True)
+            if rec["outcome"] == "error":
+                errors.append({"itemId": str(item.get("id") or ""), "error": self.app.redact(str(rec.get("error") or ""))[:240]})
+            elif rec["checked"]:
                 refreshed += 1
-            except Exception as exc:
-                errors.append({"itemId": str(item.get("id") or ""), "error": self.app.redact(str(exc))[:240]})
+                if rec["outcome"] == "published":
+                    synced_published += 1
         latest = self.read(self._batch_path(batch_id), batch)
         return {
             "batch": self.public_batch(latest),
             "refreshed": refreshed,
+            "syncedPublished": synced_published,
             "errors": errors,
         }
 
@@ -1074,26 +1520,35 @@ class PublishService:
             raise ValueError("单次最多批量操作 50 个批次。")
         return out
 
-    def batch_retry_batches_failed(self, batch_ids: list[str]) -> dict[str, Any]:
+    def batch_retry_batches_failed(self, batch_ids: list[str], *, skip_risk_control: bool = False) -> dict[str, Any]:
         ids = self._normalize_batch_ids(batch_ids)
         total_retried = 0
+        total_reconciled_published = 0
+        total_reconciled_polling = 0
+        total_skipped_risk = 0
         total_skipped_verify = 0
         batches_affected = 0
         skipped: list[dict[str, str]] = []
         for bid in ids:
             try:
-                res = self.retry_batch_failed(bid)
+                res = self.retry_batch_failed(bid, skip_risk_control=skip_risk_control)
             except ValueError as exc:
                 skipped.append({"batchId": bid, "reason": str(exc)})
                 continue
-            if res["retried"] > 0:
+            if res["retried"] > 0 or res.get("reconciledPublished", 0) > 0:
                 batches_affected += 1
             total_retried += int(res["retried"])
+            total_reconciled_published += int(res.get("reconciledPublished") or 0)
+            total_reconciled_polling += int(res.get("reconciledPolling") or 0)
+            total_skipped_risk += int(res.get("skippedRiskControl") or 0)
             total_skipped_verify += int(res["skippedNeedsVerification"])
             for s in res.get("skipped") or []:
                 skipped.append({"batchId": bid, **s})
         return {
             "retried": total_retried,
+            "reconciledPublished": total_reconciled_published,
+            "reconciledPolling": total_reconciled_polling,
+            "skippedRiskControl": total_skipped_risk,
             "batchesAffected": batches_affected,
             "skippedNeedsVerification": total_skipped_verify,
             "skipped": skipped,
@@ -1102,6 +1557,7 @@ class PublishService:
     def batch_refresh_batches(self, batch_ids: list[str]) -> dict[str, Any]:
         ids = self._normalize_batch_ids(batch_ids)
         total_refreshed = 0
+        total_synced_published = 0
         batches_affected = 0
         errors: list[dict[str, str]] = []
         for bid in ids:
@@ -1113,10 +1569,12 @@ class PublishService:
             if res["refreshed"] > 0:
                 batches_affected += 1
             total_refreshed += int(res["refreshed"])
+            total_synced_published += int(res.get("syncedPublished") or 0)
             for err in res.get("errors") or []:
                 errors.append({"batchId": bid, **err})
         return {
             "refreshed": total_refreshed,
+            "syncedPublished": total_synced_published,
             "batchesAffected": batches_affected,
             "errors": errors,
         }
@@ -1137,28 +1595,68 @@ class PublishService:
     def tick(self) -> None:
         settings = self.raw_settings()
         max_workers = settings["concurrency"]
+        platform_interval = float(settings.get("platform_interval_seconds") or 0) if self.pacing else 0.0
+        risk_cb_enabled = bool(settings.get("risk_circuit_breaker", True))
         now = time.time()
         to_launch: list[tuple[str, str, str]] = []
         with self._dispatch_lock:
             running_count = len(self._running_items)
-            if hasattr(self.app, "store"):
-                candidates = self.app.store.pending_publish_work(now)
+            if hasattr(self.app, "store") and hasattr(self.app.store, "pending_publish_work_detailed"):
+                candidates = self.app.store.pending_publish_work_detailed(now)
             else:
                 candidates = []
                 for batch in self.batches():
                     for item in batch.get("items") or []:
                         st = item.get("status")
-                        if st == "queued":
-                            candidates.append((batch["id"], item["id"], "execute"))
-                        elif st == "polling" and now >= float(item.get("nextPollAt") or 0):
-                            candidates.append((batch["id"], item["id"], "poll"))
-            for batch_id, item_id, mode in candidates:
+                        plat = str(item.get("platform") or "")
+                        if st == "polling" and now >= float(item.get("nextPollAt") or 0):
+                            candidates.append((batch["id"], item["id"], "poll", plat))
+                        elif st == "queued":
+                            candidates.append((batch["id"], item["id"], "execute", plat))
+                candidates.sort(key=lambda x: 0 if x[2] == "poll" else 1)
+
+            batch_cache: dict[str, dict[str, Any] | None] = {}
+            inflight_counts: dict[tuple[str, str], int] = {}
+
+            def _get_batch_cached(bid: str) -> dict[str, Any] | None:
+                if bid not in batch_cache:
+                    batch_cache[bid] = self.read(self._batch_path(bid), None)
+                return batch_cache[bid]
+
+            def _inflight_for(bid: str, plat: str) -> int:
+                k = (bid, plat)
+                if k not in inflight_counts:
+                    b = _get_batch_cached(bid)
+                    cnt = 0
+                    for it in (b or {}).get("items") or []:
+                        if it.get("platform") == plat and it.get("status") in ("checking", "uploading", "validating", "submitting", "polling"):
+                            cnt += 1
+                    inflight_counts[k] = cnt
+                return inflight_counts[k]
+
+            for batch_id, item_id, mode, plat in candidates:
                 key = f"{batch_id}:{item_id}"
                 if key in self._running_items:
                     continue
                 if mode == "execute":
                     if running_count >= max_workers:
                         continue
+                    if risk_cb_enabled and plat:
+                        b_obj = _get_batch_cached(batch_id)
+                        b_cb = ((b_obj or {}).get("platformCircuitBreakers") or {}).get(plat) or {}
+                        if not b_cb.get("tripped"):
+                            cc = int(b_cb.get("consecutiveCount") or 0)
+                            inflight = _inflight_for(batch_id, plat)
+                            if inflight > 0 and (cc + inflight) >= RISK_CIRCUIT_THRESHOLD:
+                                continue
+                    if platform_interval > 0 and plat:
+                        next_allowed = self._platform_next_allowed_at.get(plat, 0.0)
+                        if now < next_allowed:
+                            continue
+                        extra_jitter = random.uniform(0.3, 1.5) if self.jitter else 0.0
+                        self._platform_next_allowed_at[plat] = now + platform_interval + extra_jitter
+                    if risk_cb_enabled and plat:
+                        inflight_counts[(batch_id, plat)] = _inflight_for(batch_id, plat) + 1
                     self._running_items.add(key)
                     running_count += 1
                     to_launch.append((batch_id, item_id, "execute"))
@@ -1169,7 +1667,16 @@ class PublishService:
             target = self._run_item if mode == "execute" else self._poll_item
             threading.Thread(target=target, args=(batch_id, item_id), daemon=True).start()
 
-    def _update_item(self, batch_id: str, item_id: str, *, event: str = "", event_kind: str = "info", **patch) -> dict[str, Any] | None:
+    def _update_item(
+        self,
+        batch_id: str,
+        item_id: str,
+        *,
+        event: str = "",
+        event_kind: str = "info",
+        record_task_set_id: str = "",
+        **patch,
+    ) -> dict[str, Any] | None:
         with self.app.transaction():
             path = self._batch_path(batch_id)
             batch = self.read(path, None)
@@ -1180,6 +1687,8 @@ class PublishService:
                 return None
             now = time.time()
             item.update(patch)
+            if record_task_set_id:
+                record_item_task_set_id(item, record_task_set_id)
             item["updated"] = now
             if event:
                 safe_msg = self.app.redact(str(event))[:600]
@@ -1187,6 +1696,73 @@ class PublishService:
                 item["events"] = item["events"][-40:]
             self._save_batch(batch)
             return copy.deepcopy(item)
+
+    def _reset_risk_control_streak(self, batch_id: str, platform: str) -> None:
+        if not platform:
+            return
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                return
+            breakers = batch.get("platformCircuitBreakers")
+            if not isinstance(breakers, dict) or platform not in breakers:
+                return
+            info = breakers.get(platform)
+            if isinstance(info, dict) and not info.get("tripped") and info.get("consecutiveCount"):
+                info["consecutiveCount"] = 0
+                info["accounts"] = []
+                self._save_batch(batch)
+
+    def _record_risk_control_hit(self, batch_id: str, item: dict[str, Any]) -> bool:
+        """Track consecutive distinct-account risk failures per batch+platform; trip breaker at threshold."""
+        platform = str(item.get("platform") or "")
+        account_id = str(item.get("accountId") or item.get("id") or "")
+        if not platform:
+            return False
+        settings = self.raw_settings()
+        if not settings.get("risk_circuit_breaker", True):
+            return False
+        tripped_now = False
+        with self.app.transaction():
+            batch = self.read(self._batch_path(batch_id), None)
+            if not batch:
+                return False
+            breakers = batch.setdefault("platformCircuitBreakers", {})
+            info = breakers.get(platform)
+            if not isinstance(info, dict):
+                info = {"tripped": False, "trippedAt": 0.0, "consecutiveCount": 0, "accounts": [], "reason": ""}
+                breakers[platform] = info
+            accounts = list(info.get("accounts") or [])
+            if account_id and account_id not in accounts:
+                accounts.append(account_id)
+            info["accounts"] = accounts[-20:]
+            info["consecutiveCount"] = len(accounts)
+            if not info.get("tripped") and len(accounts) >= RISK_CIRCUIT_THRESHOLD:
+                now = time.time()
+                plat_cn = PLATFORM_KEY_TO_CN.get(platform, platform)
+                reason = f"{plat_cn}连续 {len(accounts)} 个账号触发平台风控验证，已自动暂停该平台剩余排队任务，避免继续撞墙。"
+                info["tripped"] = True
+                info["trippedAt"] = now
+                info["reason"] = reason
+                paused_n = 0
+                for other in batch.get("items") or []:
+                    if other.get("platform") == platform and other.get("status") == "queued":
+                        other.update(
+                            status="paused",
+                            step="风控已暂停",
+                            message=reason,
+                            errorCategory="risk_control",
+                            errorLabel="风控熔断已暂停",
+                            errorActionHint="请先检查代理配置或到蚁小二「打开创作中心」过完验证后，点击顶部「解除熔断并继续」。",
+                            updated=now,
+                        )
+                        other.setdefault("events", []).append({"time": now, "kind": "warning", "message": reason})
+                        other["events"] = other["events"][-40:]
+                        paused_n += 1
+                info["pausedCount"] = paused_n
+                tripped_now = True
+            self._save_batch(batch)
+        return tripped_now
 
     def _upload_lock(self, key: str) -> threading.Lock:
         with self._account_locks_guard:
@@ -1239,7 +1815,7 @@ class PublishService:
                     event="开始校验账号在线状态",
                 )
                 accounts = provider.list_accounts()
-                self.write(self.accounts_path, {"syncedAt": time.time(), "version": self.cached_accounts().get("version", ""), "items": accounts})
+                self._write_accounts_cache(accounts, preserve_recent_offline=True)
                 live = self._find_account(item["accountId"], accounts)
                 if not live:
                     raise PublishError("在蚁小二中未找到已绑定的目标账号，请先重新同步并绑定。")
@@ -1355,30 +1931,49 @@ class PublishService:
                     message="已提交至蚁小二，正在等待平台返回最终发布结果…",
                     taskSetId=task_set_id,
                     pollStartedAt=now,
-                    nextPollAt=now + 4.0,
+                    nextPollAt=now + (4.0 if self.jitter else 0.0),
+                    record_task_set_id=task_set_id,
                     event=f"任务已受理（taskSetId: {task_set_id}），等待平台确认",
                 )
         except Exception as exc:
             msg = self.app.redact(str(exc))[:600]
-            self._update_item(
+            err_code = str(getattr(exc, "code", "") or "")
+            err_info = classify_publish_error(msg, code=err_code, status="failed")
+            updated_item = self._update_item(
                 batch_id,
                 item_id,
                 status="failed",
                 step="发布失败",
                 message=msg,
+                errorCategory=err_info["category"],
+                errorLabel=err_info["label"],
+                errorActionHint=err_info["actionHint"],
                 event=f"发布失败：{msg}",
                 event_kind="error",
             )
+            if updated_item and err_info["category"] == "auth_expired":
+                self._mark_account_offline(str(updated_item.get("accountId") or ""))
+            elif updated_item and err_info["category"] == "risk_control":
+                self._record_risk_control_hit(batch_id, updated_item)
         finally:
             with self._dispatch_lock:
                 self._running_items.discard(run_key)
 
-    def _apply_poll_result(self, batch_id: str, item_id: str, result: dict[str, Any]) -> None:
+    def _apply_poll_result(
+        self,
+        batch_id: str,
+        item_id: str,
+        result: dict[str, Any],
+        *,
+        resolved_task_set_id: str = "",
+        reconciled_event: str = "",
+    ) -> None:
         state = result.get("state")
         msg = self.app.redact(str(result.get("message") or ""))[:600]
         now = time.time()
+        extra_tid = {"taskSetId": resolved_task_set_id} if resolved_task_set_id else {}
         if state == "published":
-            self._update_item(
+            updated_item = self._update_item(
                 batch_id,
                 item_id,
                 status="published",
@@ -1387,19 +1982,36 @@ class PublishService:
                 remoteStatus=result.get("rawStatus"),
                 publishUrl=str(result.get("publishUrl") or ""),
                 publishedAt=now,
-                event=f"发布成功：{msg or '平台已确认'}",
+                errorCategory="",
+                errorLabel="",
+                errorActionHint="",
+                record_task_set_id=resolved_task_set_id,
+                event=reconciled_event or f"发布成功：{msg or '平台已确认'}",
+                **extra_tid,
             )
+            if updated_item:
+                self._reset_risk_control_streak(batch_id, str(updated_item.get("platform") or ""))
         elif state == "failed":
-            self._update_item(
+            err_info = classify_publish_error(msg or "平台返回发布失败", status="failed")
+            updated_item = self._update_item(
                 batch_id,
                 item_id,
                 status="failed",
                 step="发布失败",
                 message=msg or "平台返回发布失败",
                 remoteStatus=result.get("rawStatus"),
+                errorCategory=err_info["category"],
+                errorLabel=err_info["label"],
+                errorActionHint=err_info["actionHint"],
+                record_task_set_id=resolved_task_set_id,
                 event=f"平台发布失败：{msg or '请检查蚁小二发布记录'}",
                 event_kind="error",
+                **extra_tid,
             )
+            if updated_item and err_info["category"] == "auth_expired":
+                self._mark_account_offline(str(updated_item.get("accountId") or ""))
+            elif updated_item and err_info["category"] == "risk_control":
+                self._record_risk_control_hit(batch_id, updated_item)
         else:
             batch = self.read(self._batch_path(batch_id), {})
             item = next((i for i in batch.get("items") or [] if i["id"] == item_id), {})
@@ -1455,7 +2067,7 @@ class PublishService:
         items = []
         for i in batch.get("items") or []:
             row = {k: v for k, v in i.items() if k not in ("videoPath", "coverPath")}
-            items.append(row)
+            items.append(enrich_item_error_meta(row))
         return {
             "id": batch["id"],
             "created": batch.get("created"),
@@ -1465,6 +2077,7 @@ class PublishService:
             "aiDeclaration": bool(batch.get("aiDeclaration", True)),
             "createdBy": batch.get("createdBy") or "",
             "createdByName": batch.get("createdByName") or "",
+            "platformCircuitBreakers": batch.get("platformCircuitBreakers") or {},
             "summary": self._batch_summary(batch),
             "items": items,
         }
@@ -1512,6 +2125,7 @@ class PublishService:
             published_n = sum(1 for v in vals if v["status"] == "published")
             active_n = sum(1 for v in vals if v["status"] in ACTIVE_ITEM_STATUSES)
             needs_verify_n = sum(1 for v in vals if v["status"] == "needs_verification")
+            paused_n = sum(1 for v in vals if v["status"] == "paused")
             failed_n = sum(1 for v in vals if v["status"] == "failed")
             if active_n:
                 overall = "publishing"
@@ -1521,7 +2135,7 @@ class PublishService:
                 overall = "partial"
             elif needs_verify_n:
                 overall = "needs_verification"
-            elif failed_n:
+            elif failed_n or paused_n:
                 overall = "failed"
             else:
                 overall = "unpublished"
@@ -1530,6 +2144,7 @@ class PublishService:
                 "publishedCount": published_n,
                 "activeCount": active_n,
                 "needsVerificationCount": needs_verify_n,
+                "pausedCount": paused_n,
                 "failedCount": failed_n,
                 "totalPlatforms": len(vals),
                 "platforms": plat_map,

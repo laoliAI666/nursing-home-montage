@@ -805,9 +805,25 @@ const PUBLISH_BATCH_STATUS_TEXT = {
   running: '发布中',
   published: '全部已发布',
   partial: '部分已发布',
+  paused: '风控已暂停',
   needs_verification: '含待核实',
   failed: '全部失败',
 };
+
+function formatPublishBatchRetryToast(res, scopeLabel = '失败发布项') {
+  const parts = [];
+  if (res.retried) parts.push(`已重试 ${res.retried} 条${scopeLabel}`);
+  if (res.reconciledPublished) parts.push(`反查同步 ${res.reconciledPublished} 条已发布（拦截防发重）`);
+  if (res.reconciledPolling) parts.push(`恢复跟踪 ${res.reconciledPolling} 条在途原单`);
+  if (res.skippedRiskControl) parts.push(`跳过 ${res.skippedRiskControl} 条待验证风控项`);
+  if (res.skippedNeedsVerification) parts.push(`跳过 ${res.skippedNeedsVerification} 条待核实项`);
+  if ((res.skipped || []).length) parts.push(`跳过 ${res.skipped.length} 条校验异常项`);
+  return parts.length ? parts.join(' · ') : `没有可安全重试的${scopeLabel}`;
+}
+
+function itemHasRefreshableTid(it) {
+  return Boolean(it && it.status !== 'published' && (it.taskSetId || (Array.isArray(it.historyTaskSetIds) && it.historyTaskSetIds.length > 0)));
+}
 
 function pubSortHeaderHtml(label, field, currentSortBy, currentSortOrder, actionName) {
   const active = currentSortBy === field;
@@ -830,6 +846,7 @@ function updatePublishBatchKpisAndTabs(data) {
   const activeItems = Number(summary.activeItems || 0);
   const publishedItems = Number(summary.publishedItems || 0);
   const failedItems = Number(summary.failedItems || 0);
+  const pausedItems = Number(summary.pausedItems || 0);
   const verifyItems = Number(summary.needsVerificationItems || 0);
   const totalBatches = Number(summary.totalBatches || 0);
   const activeBatches = Number(summary.activeBatches || 0);
@@ -841,8 +858,8 @@ function updatePublishBatchKpisAndTabs(data) {
   setText('#pub-stat-published', String(publishedItems));
   setText('#pub-stat-published-total', `/ ${totalItems}`);
   setText('#pub-stat-published-sub', `整体发布成功率 ${successRate}%`);
-  setText('#pub-stat-issues', String(failedItems + verifyItems));
-  setText('#pub-stat-issues-sub', `失败 ${failedItems} 项（可重试）· 待核实 ${verifyItems} 项`);
+  setText('#pub-stat-issues', String(failedItems + pausedItems + verifyItems));
+  setText('#pub-stat-issues-sub', `失败 ${failedItems} · 暂停 ${pausedItems} · 待核实 ${verifyItems}`);
 
   main.querySelectorAll('[data-action="publish-kpi-filter"]').forEach(card => {
     card.classList.toggle('is-selected', st.status === card.dataset.filter);
@@ -950,12 +967,13 @@ function paintPublishBatchesPaginated() {
     const pubC = Number(s.published || 0);
     const actC = Number(s.active || 0);
     const failC = Number(s.failed || 0);
+    const pausedC = Number(s.paused || 0);
     const verifyC = Number(s.needsVerification || 0);
     const workC = Number(b.workCount || 0);
     const pct = b.progressPercent != null ? Number(b.progressPercent) : (totalC ? Math.round((pubC / totalC) * 100) : 0);
     const okPct = totalC ? (pubC / totalC) * 100 : 0;
     const actPct = totalC ? (actC / totalC) * 100 : 0;
-    const failPct = totalC ? ((failC + verifyC) / totalC) * 100 : 0;
+    const failPct = totalC ? ((failC + pausedC + verifyC) / totalC) * 100 : 0;
 
     const insts = b.institutions || [];
     const instSummary = insts.length > 1 ? `${insts[0]} 等 ${insts.length} 家机构` : (insts[0] || `发布批次 · ${dateText(b.created)}`);
@@ -979,6 +997,7 @@ function paintPublishBatchesPaginated() {
     const subParts = [];
     if (actC) subParts.push(`<span class="pub-txt-warn">进行中 ${actC}</span>`);
     if (failC) subParts.push(`<span class="pub-txt-danger">失败 ${failC}</span>`);
+    if (pausedC) subParts.push(`<span class="pub-txt-warn">风控暂停 ${pausedC}</span>`);
     if (verifyC) subParts.push(`<span class="pub-txt-warn">待核实 ${verifyC}</span>`);
     if (!subParts.length && totalC > 0 && pubC === totalC) subParts.push('<span class="pub-txt-success">全部平台已确认</span>');
 
@@ -1080,6 +1099,7 @@ function renderPublishBatchListPage() {
   const totalItems = Number(sum.totalItems || 0);
   const publishedItems = Number(sum.publishedItems || 0);
   const failedItems = Number(sum.failedItems || 0);
+  const pausedItems = Number(sum.pausedItems || 0);
   const verifyItems = Number(sum.needsVerificationItems || 0);
   const successRate = totalItems > 0 ? Math.round((publishedItems / totalItems) * 100) : 0;
 
@@ -1102,8 +1122,8 @@ function renderPublishBatchListPage() {
     </button>
     <button type="button" class="publish-stat-card is-fail is-clickable ${st.status === 'failed' ? 'is-selected' : ''}" data-action="publish-kpi-filter" data-filter="failed">
       <span class="pub-kpi-top"><span>异常待处理</span><span>点击筛选 →</span></span>
-      <div class="pub-kpi-val"><strong id="pub-stat-issues">${failedItems + verifyItems}</strong><small>项</small></div>
-      <span class="pub-kpi-sub" id="pub-stat-issues-sub">失败 ${failedItems} 项（可重试）· 待核实 ${verifyItems} 项</span>
+      <div class="pub-kpi-val"><strong id="pub-stat-issues">${failedItems + pausedItems + verifyItems}</strong><small>项</small></div>
+      <span class="pub-kpi-sub" id="pub-stat-issues-sub">失败 ${failedItems} · 暂停 ${pausedItems} · 待核实 ${verifyItems}</span>
     </button>
     <div class="publish-stat-card">
       <span class="pub-kpi-top"><span>蚁小二在线账号</span><span>${E(syncedText)}</span></span>
@@ -1268,10 +1288,14 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
     const active = PUBLISH_ACTIVE_STATUSES.includes(it.status);
     const published = it.status === 'published';
     const failed = it.status === 'failed';
+    const paused = it.status === 'paused';
     const needsVerify = it.status === 'needs_verification';
-    const msgCls = failed ? 'is-error' : needsVerify ? 'is-verify' : '';
+    const msgCls = failed ? 'is-error' : (needsVerify || paused) ? 'is-verify' : '';
     const events = it.events || [];
     const logsOpen = openLogsSet.has(it.id);
+    const errMetaHtml = (failed || paused || needsVerify) && it.errorLabel
+      ? `<div class="pub-err-meta"><span class="pub-err-badge is-${E(it.errorCategory || 'other')}">${E(it.errorLabel)}</span>${it.errorActionHint ? `<span class="pub-err-hint">${E(it.errorActionHint)}</span>` : ''}</div>`
+      : '';
 
     const logsHtml = logsOpen
       ? `<div class="pub-modal-inline-logs">
@@ -1298,14 +1322,15 @@ function renderPublishWorkModalContent(batchId, work, highlightItemId, openLogsS
         <p>${E(it.message || '暂无状态说明')}</p>
         ${it.message ? `<button type="button" class="text-button pub-copy-msg-btn" data-action="publish-copy-text" data-copy-text="${E(it.message)}" data-copy-label="状态说明">${icon('copy')} 复制</button>` : ''}
       </div>
+      ${errMetaHtml}
       <div class="pub-modal-plat-foot">
         <div>
           ${it.taskSetId ? `<button type="button" class="pub-taskset-tag" data-action="publish-copy-taskset" data-copy-text="${E(it.taskSetId)}" title="点击复制远端单号">${icon('copy')} 单号：${E(it.taskSetId)}</button>` : '<span class="subtle">暂无远端任务单号</span>'}
         </div>
         <div class="pub-row-actions">
           ${it.publishUrl ? `<a class="text-button" href="${E(it.publishUrl)}" target="_blank" rel="noopener">查看作品 ${icon('arrow-up-right')}</a>` : ''}
-          ${canUpdate && it.taskSetId && !published ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-refresh-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
-          ${canUpdate && failed ? `<button type="button" class="primary pub-btn-xs" data-action="publish-retry-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">重试</button>` : ''}
+          ${canUpdate && itemHasRefreshableTid(it) ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-refresh-item" data-batch="${E(batchId)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
+          ${canUpdate && (failed || paused) ? `<button type="button" class="primary pub-btn-xs" data-action="publish-retry-item" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-err-cat="${E(it.errorCategory || '')}">${paused ? '单独重试' : '重试'}</button>` : ''}
           ${canUpdate && needsVerify ? `<button type="button" class="secondary pub-btn-xs" data-action="publish-confirm-submitted" data-batch="${E(batchId)}" data-item="${E(it.id)}" data-task-set-id="${E(it.taskSetId || '')}">填单号 / 标已发</button><button type="button" class="danger-button pub-btn-xs" data-action="publish-force-retry" data-batch="${E(batchId)}" data-item="${E(it.id)}">强制重发</button>` : ''}
           <button type="button" class="text-button" data-action="publish-modal-toggle-log" data-item="${E(it.id)}">${icon('text')} ${logsOpen ? '收起日志' : `日志 (${events.length})`}</button>
         </div>
@@ -1512,16 +1537,32 @@ function paintPublishBatchDetailHeader(batch) {
   const pubC = Number(s.published || 0);
   const actC = Number(s.active || 0);
   const failC = Number(s.failed || 0);
+  const pausedC = Number(s.paused || 0);
   const verifyC = Number(s.needsVerification || 0);
   const workC = Number(s.workCount || 0);
   const refreshable = Number(s.refreshableCount || 0);
   const okPct = totalC ? (pubC / totalC) * 100 : 0;
   const actPct = totalC ? (actC / totalC) * 100 : 0;
-  const failPct = totalC ? ((failC + verifyC) / totalC) * 100 : 0;
+  const failPct = totalC ? ((failC + pausedC + verifyC) / totalC) * 100 : 0;
   const statusLabel = PUBLISH_BATCH_STATUS_TEXT[s.status] || PUBLISH_STATUS_TEXT[s.status] || s.status;
   const canUpdate = !window.hasPerm || window.hasPerm('publish.update');
   const canDelete = !window.hasPerm || window.hasPerm('publish.delete');
   const instText = (batch.institutions || []).length ? `涉及机构：${batch.institutions.join('、')}` : '';
+  const breakers = batch.platformCircuitBreakers || {};
+  const trippedBanners = Object.entries(breakers)
+    .filter(([, info]) => info && info.tripped)
+    .map(([pkey, info]) => {
+      const pMeta = (batch.platforms || []).find(p => p.platform === pkey);
+      const pLabel = pMeta?.platformName || PUBLISH_PLATFORMS.find(p => p.key === pkey)?.label || pkey;
+      const pPaused = Number(pMeta?.paused ?? info.pausedCount ?? 0);
+      return `<div class="pub-circuit-banner" role="alert">
+        <div class="pub-circuit-banner-text">
+          <strong>${E(pLabel)}风控熔断已触发${pPaused ? `（已暂停剩余 ${pPaused} 条）` : ''}</strong>
+          <span>${E(info.reason || `${pLabel}连续多个账号触发风控验证，已暂停该平台剩余排队任务。请检查代理或完成创作者中心验证后再恢复。`)}</span>
+        </div>
+        ${canUpdate ? `<button type="button" class="primary pub-btn-sm" data-action="publish-resume-platform" data-batch="${E(batch.id)}" data-platform="${E(pkey)}">解除熔断并继续发布</button>` : ''}
+      </div>`;
+    }).join('');
 
   host.innerHTML = `<div class="pub-detail-top">
     <div class="pub-detail-title-wrap">
@@ -1541,10 +1582,11 @@ function paintPublishBatchDetailHeader(batch) {
     </div>
     <div class="pub-detail-actions">
       ${canUpdate && failC > 0 ? `<button type="button" class="primary" data-action="publish-retry-batch" data-batch="${E(batch.id)}">${icon('retry')} 批量重试失败 (${failC})</button>` : ''}
-      ${canUpdate && refreshable > 0 ? `<button type="button" class="secondary" data-action="publish-refresh-batch" data-batch="${E(batch.id)}">${icon('retry')} 刷新在途状态 (${refreshable})</button>` : ''}
+      ${canUpdate && refreshable > 0 ? `<button type="button" class="secondary" data-action="publish-refresh-batch" data-batch="${E(batch.id)}">${icon('retry')} 同步蚁小二状态 (${refreshable})</button>` : ''}
       ${canDelete && actC === 0 ? `<button type="button" class="danger-button" data-action="publish-delete-batch" data-batch="${E(batch.id)}">${icon('trash')} 删除批次记录</button>` : ''}
     </div>
   </div>
+  ${trippedBanners}
   <div class="pub-progress-track is-tall" aria-label="批次完成进度 ${s.progressPercent || 0}%">
     <div class="pub-seg-ok" style="width:${okPct}%"></div>
     <div class="pub-seg-active" style="width:${actPct}%"></div>
@@ -1556,7 +1598,7 @@ function paintPublishBatchDetailHeader(batch) {
     <div class="pub-mini-stat is-ok"><span>已发布成功</span><strong>${pubC}</strong></div>
     <div class="pub-mini-stat is-active"><span>进行中</span><strong>${actC}</strong></div>
     <div class="pub-mini-stat is-fail"><span>发布失败</span><strong>${failC}</strong></div>
-    <div class="pub-mini-stat is-verify"><span>待核实</span><strong>${verifyC}</strong></div>
+    <div class="pub-mini-stat is-verify"><span>${pausedC ? '暂停 / 待核实' : '待核实'}</span><strong>${pausedC ? `${pausedC} / ${verifyC}` : verifyC}</strong></div>
   </div>`;
 }
 
@@ -1681,12 +1723,13 @@ function paintPublishBatchDetail() {
   const renderPlatformItemActions = (it, smallCls = 'pub-btn-xs') => {
     const published = it.status === 'published';
     const failed = it.status === 'failed';
+    const paused = it.status === 'paused';
     const needsVerify = it.status === 'needs_verification';
     const evCount = (it.events || []).length;
     return `<div class="pub-row-actions">
       ${it.publishUrl ? `<a class="text-button" href="${E(it.publishUrl)}" target="_blank" rel="noopener">查看作品 ${icon('arrow-up-right')}</a>` : ''}
-      ${canUpdate && it.taskSetId && !published ? `<button type="button" class="secondary ${smallCls}" data-action="publish-refresh-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
-      ${canUpdate && failed ? `<button type="button" class="primary ${smallCls}" data-action="publish-retry-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}">重试</button>` : ''}
+      ${canUpdate && itemHasRefreshableTid(it) ? `<button type="button" class="secondary ${smallCls}" data-action="publish-refresh-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}">刷新状态</button>` : ''}
+      ${canUpdate && (failed || paused) ? `<button type="button" class="primary ${smallCls}" data-action="publish-retry-item" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-err-cat="${E(it.errorCategory || '')}">${paused ? '单独重试' : '重试'}</button>` : ''}
       ${canUpdate && needsVerify ? `<button type="button" class="secondary ${smallCls}" data-action="publish-confirm-submitted" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-task-set-id="${E(it.taskSetId || '')}">填单号 / 标已发</button><button type="button" class="danger-button ${smallCls}" data-action="publish-force-retry" data-batch="${E(batch.id)}" data-item="${E(it.id)}">强制重发</button>` : ''}
       <button type="button" class="text-button" data-action="publish-view-log" data-batch="${E(batch.id)}" data-item="${E(it.id)}">${icon('text')} 日志 (${evCount})</button>
     </div>`;
@@ -1720,19 +1763,25 @@ function paintPublishBatchDetail() {
           ? '发布中'
           : w.overall === 'partial'
             ? '部分发布'
-            : w.overall === 'needs_verification'
-              ? '待核实'
-              : '发布失败';
-      const msgCls = w.highlightStatus === 'failed' ? 'is-error' : w.highlightStatus === 'needs_verification' ? 'is-verify' : '';
+            : w.overall === 'paused'
+              ? '风控暂停'
+              : w.overall === 'needs_verification'
+                ? '待核实'
+                : '发布失败';
+      const msgCls = w.highlightStatus === 'failed' ? 'is-error' : (w.highlightStatus === 'needs_verification' || w.highlightStatus === 'paused') ? 'is-verify' : '';
       const focusItem = (w.items || []).find(x => x.status === 'needs_verification')
         || (w.items || []).find(x => x.status === 'failed')
+        || (w.items || []).find(x => x.status === 'paused')
         || (w.items || []).find(x => PUBLISH_ACTIVE_STATUSES.includes(x.status))
         || (w.items || [])[0];
+      const errBadge = w.highlightErrorLabel
+        ? `<span class="pub-err-badge is-${E(w.highlightErrorCategory || 'other')}">${E(w.highlightErrorLabel)}</span> `
+        : '';
       const msgTitle = focusItem
-        ? `${focusItem.platformName} · ${focusItem.step || PUBLISH_STATUS_TEXT[focusItem.status] || focusItem.status}`
+        ? `${focusItem.platformName} · ${focusItem.errorLabel || focusItem.step || PUBLISH_STATUS_TEXT[focusItem.status] || focusItem.status}`
         : '最新状态说明';
       const msgHtml = w.highlightMessage
-        ? `<button type="button" class="pub-msg-trigger pub-msg-line ${msgCls}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(focusItem?.id || '')}" data-full-msg="${E(w.highlightMessage)}" data-msg-title="${E(msgTitle)}" data-msg-tone="${E(msgCls)}">${E(w.highlightMessage)}</button>`
+        ? `<button type="button" class="pub-msg-trigger pub-msg-line ${msgCls}" data-action="publish-open-work-modal" data-product-key="${E(w.productKey)}" data-highlight-item="${E(focusItem?.id || '')}" data-full-msg="${E(w.highlightMessage)}" data-msg-title="${E(msgTitle)}" data-msg-tone="${E(msgCls)}">${errBadge}${E(w.highlightMessage)}</button>`
         : '<span class="subtle">—</span>';
 
       return `<tr class="pub-main-row ${isSel ? 'is-selected' : ''}">
@@ -1804,11 +1853,14 @@ function paintPublishBatchDetail() {
       const visText = it.visibility === 'private' ? (it.platform === 'channels' ? '草稿/私密' : '私密') : '公开';
       const stepText = it.step || PUBLISH_STATUS_TEXT[it.status] || it.status;
       const active = PUBLISH_ACTIVE_STATUSES.includes(it.status);
-      const itMsgCls = it.status === 'failed' ? 'is-error' : it.status === 'needs_verification' ? 'is-verify' : '';
+      const itMsgCls = it.status === 'failed' ? 'is-error' : (it.status === 'needs_verification' || it.status === 'paused') ? 'is-verify' : '';
       const metaSub = [it.institutionName || '未关联机构', it.personName].filter(Boolean).join(' · ');
-      const msgTitle = `${it.platformName} · ${stepText}`;
+      const itErrBadge = it.errorLabel
+        ? `<span class="pub-err-badge is-${E(it.errorCategory || 'other')}">${E(it.errorLabel)}</span> `
+        : '';
+      const msgTitle = `${it.platformName} · ${it.errorLabel || stepText}`;
       const itMsgHtml = it.message
-        ? `<button type="button" class="pub-msg-trigger pub-msg-line ${itMsgCls}" data-action="publish-view-log" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-full-msg="${E(it.message)}" data-msg-title="${E(msgTitle)}" data-msg-tone="${E(itMsgCls)}">${E(it.message)}</button>`
+        ? `<button type="button" class="pub-msg-trigger pub-msg-line ${itMsgCls}" data-action="publish-view-log" data-batch="${E(batch.id)}" data-item="${E(it.id)}" data-full-msg="${E(it.message)}" data-msg-title="${E(msgTitle)}" data-msg-tone="${E(itMsgCls)}">${itErrBadge}${E(it.message)}</button>`
         : '<span class="subtle">—</span>';
 
       return `<tr class="pub-main-row ${isSel ? 'is-selected' : ''}">
@@ -2185,12 +2237,37 @@ document.addEventListener('click', async e => {
   }
   if (action === 'publish-retry-batch') {
     const bid = btn.dataset.batch || '';
+    const ok = await window.uiConfirm({
+      title: `批量重试批次 #${bid.slice(0, 6)} 失败项`,
+      message: '重试前系统会自动反查蚁小二全部历史单号：若原单在蚁小二已发布成功会自动同步并跳过，避免重复发帖。如含平台风控失败项，请确认对应账号已在创作者中心过完验证。',
+      confirmLabel: '确认批量重试',
+    });
+    if (!ok) return;
     await busy(btn, async () => {
       try {
         const res = await api(`/api/publish/batches/${bid}/retry-failed`, {});
         await refreshPublishAfterAction();
-        const extra = res.skippedNeedsVerification ? `（已跳过 ${res.skippedNeedsVerification} 条待核实项防重复发帖）` : '';
-        notify(res.retried ? `已重试 ${res.retried} 条失败发布项${extra}` : `没有可安全重试的失败项${extra}`);
+        notify(formatPublishBatchRetryToast(res, '失败发布项'));
+      } catch (err) {
+        notify(err.message, true);
+      }
+    });
+    return;
+  }
+  if (action === 'publish-resume-platform') {
+    const bid = btn.dataset.batch || '';
+    const plat = btn.dataset.platform || '';
+    const ok = await window.uiConfirm({
+      title: '确认解除风控熔断并继续发布？',
+      message: '解除后该平台本批次剩余已暂停的排队项将重新进入发送队列。请确认已检查代理配置或完成创作者中心验证。',
+      confirmLabel: '解除熔断并继续',
+    });
+    if (!ok) return;
+    await busy(btn, async () => {
+      try {
+        const res = await api(`/api/publish/batches/${bid}/resume-platform`, { platform: plat });
+        await refreshPublishAfterAction();
+        notify(`已解除 ${res.platformName || plat} 熔断并恢复 ${res.resumed || 0} 条排队发布项`);
       } catch (err) {
         notify(err.message, true);
       }
@@ -2203,7 +2280,8 @@ document.addEventListener('click', async e => {
       try {
         const res = await api(`/api/publish/batches/${bid}/refresh`, {});
         await refreshPublishAfterAction();
-        notify(`已刷新 ${res.refreshed || 0} 条子项的平台状态${(res.errors || []).length ? `（${res.errors.length} 条查询暂时失败）` : ''}`);
+        const syncNote = res.syncedPublished ? `（其中 ${res.syncedPublished} 条已自动同步为「已发布」）` : '';
+        notify(`已同步 ${res.refreshed || 0} 条子项的蚁小二状态${syncNote}${(res.errors || []).length ? ` · ${res.errors.length} 条查询暂时失败` : ''}`);
       } catch (err) {
         notify(err.message, true);
       }
@@ -2213,13 +2291,18 @@ document.addEventListener('click', async e => {
   if (action === 'publish-bulk-retry-batches') {
     const batchIds = [...pagerState.publish.selected];
     if (!batchIds.length) return;
+    const ok = await window.uiConfirm({
+      title: `批量重试 ${batchIds.length} 个批次的失败项`,
+      message: '重试前系统会自动反查蚁小二旧单防发重；若包含风控失败项，请确认已过创作者中心验证。',
+      confirmLabel: '确认批量重试',
+    });
+    if (!ok) return;
     await busy(btn, async () => {
       try {
         const res = await api('/api/publish/batches/batch-retry-failed', { batchIds });
         pagerState.publish.selected.clear();
         await refreshPublishAfterAction();
-        const extra = res.skippedNeedsVerification ? `（已跳过 ${res.skippedNeedsVerification} 条待核实项）` : '';
-        notify(`已批量重试 ${res.retried || 0} 条失败发布项${extra}`);
+        notify(formatPublishBatchRetryToast(res, '失败发布项'));
       } catch (err) {
         notify(err.message, true);
       }
@@ -2234,7 +2317,8 @@ document.addEventListener('click', async e => {
         const res = await api('/api/publish/batches/batch-refresh', { batchIds });
         pagerState.publish.selected.clear();
         await refreshPublishAfterAction();
-        notify(`已批量刷新 ${res.refreshed || 0} 条在途/待核实子项状态`);
+        const syncNote = res.syncedPublished ? `（其中 ${res.syncedPublished} 条同步为已发布）` : '';
+        notify(`已批量同步 ${res.refreshed || 0} 条子项的蚁小二状态${syncNote}`);
       } catch (err) {
         notify(err.message, true);
       }
@@ -2332,12 +2416,21 @@ document.addEventListener('click', async e => {
   if (action === 'publish-retry-work') {
     const bid = btn.dataset.batch || '';
     const pk = btn.dataset.productKey || '';
+    const work = (pagerState.publishDetail.data?.items || []).find(w => w.productKey === pk);
+    const hasRisk = (work?.items || []).some(x => x.status === 'failed' && x.errorCategory === 'risk_control');
+    if (hasRisk) {
+      const ok = await window.uiConfirm({
+        title: '确认重试该作品失败平台？',
+        message: '该作品包含触发平台风控验证的失败项。请确认已完成对应平台的创作者中心验证；重试前系统也会自动反查蚁小二旧单防止重复发帖。',
+        confirmLabel: '确认重试',
+      });
+      if (!ok) return;
+    }
     await busy(btn, async () => {
       try {
         const res = await api(`/api/publish/batches/${bid}/retry-failed`, { productKeys: [pk] });
         await refreshPublishAfterAction();
-        const extra = res.skippedNeedsVerification ? `（已跳过 ${res.skippedNeedsVerification} 条待核实项）` : '';
-        notify(res.retried ? `已重试该作品 ${res.retried} 个失败平台${extra}` : `没有可安全重试的失败项${extra}`);
+        notify(formatPublishBatchRetryToast(res, '失败平台'));
       } catch (err) {
         notify(err.message, true);
       }
@@ -2351,7 +2444,8 @@ document.addEventListener('click', async e => {
       try {
         const res = await api(`/api/publish/batches/${bid}/refresh`, { productKeys: [pk] });
         await refreshPublishAfterAction();
-        notify(`已刷新该作品 ${res.refreshed || 0} 个平台的发布状态`);
+        const syncNote = res.syncedPublished ? `（其中 ${res.syncedPublished} 个已同步为已发布）` : '';
+        notify(`已刷新该作品 ${res.refreshed || 0} 个平台的发布状态${syncNote}`);
       } catch (err) {
         notify(err.message, true);
       }
@@ -2362,14 +2456,19 @@ document.addEventListener('click', async e => {
     const dp = pagerState.publishDetail;
     const keys = [...dp.selected];
     if (!keys.length || !dp.batchId) return;
+    const ok = await window.uiConfirm({
+      title: `重试选中的失败项`,
+      message: '重试前系统会自动反查蚁小二旧单防发重；若包含风控失败项，请确认已过创作者中心验证。',
+      confirmLabel: '确认重试',
+    });
+    if (!ok) return;
     const payload = dp.mode === 'works' ? { productKeys: keys } : { itemIds: keys };
     await busy(btn, async () => {
       try {
         const res = await api(`/api/publish/batches/${dp.batchId}/retry-failed`, payload);
         dp.selected.clear();
         await refreshPublishAfterAction();
-        const extra = res.skippedNeedsVerification ? `（已跳过 ${res.skippedNeedsVerification} 条待核实项）` : '';
-        notify(res.retried ? `已重试选中的 ${res.retried} 条失败项${extra}` : `选中项中没有可安全重试的失败项${extra}`);
+        notify(formatPublishBatchRetryToast(res, '选中失败项'));
       } catch (err) {
         notify(err.message, true);
       }

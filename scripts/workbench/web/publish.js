@@ -26,6 +26,7 @@ const PUBLISH_STATUS_TEXT = {
   polling: '等待平台确认',
   published: '已发布',
   failed: '发布失败',
+  paused: '风控已暂停',
   needs_verification: '状态不明 · 待核实',
   partial: '部分已发布',
   running: '发布中',
@@ -46,6 +47,8 @@ function getPublishState() {
       visibility: 'private',
       aiDeclaration: true,
       concurrency: 2,
+      platformIntervalSeconds: 20,
+      riskCircuitBreaker: true,
       apiKeyConfigured: false,
       cliInstalled: false,
     },
@@ -72,7 +75,7 @@ function productPublishInfo(taskId, index, version = 'original') {
 function publishChipClass(status) {
   if (status === 'published') return 'is-published';
   if (status === 'partial') return 'is-partial';
-  if (status === 'needs_verification') return 'is-verify';
+  if (status === 'needs_verification' || status === 'paused') return 'is-verify';
   if (status === 'failed') return 'is-failed';
   if (PUBLISH_ACTIVE_STATUSES.includes(status) || status === 'publishing' || status === 'running') return 'is-active';
   return '';
@@ -138,12 +141,16 @@ function publishSettingsCardHtml() {
     ? `本机已检测到 yxer CLI${acc.version ? ' v' + E(acc.version) : ''}`
     : '本机尚未安装 yxer CLI，请先在终端运行：npm install -g @yixiaoermail/cli';
 
+  const ps = summary.proxySummary || null;
+  const proxyNote = ps && (ps.dedicated || ps.default)
+    ? `<span class="publish-chip ${ps.dedicated ? 'is-published' : ''}">代理：团队独享 ${ps.dedicated || 0} / 默认代理 ${ps.default || 0}</span>`
+    : '';
   const platformSummaryHtml = summary.total
     ? `<div class="publish-account-summary">${PUBLISH_PLATFORMS.map(p => {
         const row = summary.byPlatform?.[p.key] || { total: 0, online: 0, expired: 0 };
         const cls = row.online > 0 ? 'is-published' : row.total > 0 ? 'is-failed' : '';
         return `<span class="publish-chip ${cls}">${p.label}：${row.online} 在线 / 共 ${row.total} 个</span>`;
-      }).join('')}${acc.syncedAt ? `<span class="publish-chip">最近同步 ${dateText(acc.syncedAt)}</span>` : ''}</div>`
+      }).join('')}${proxyNote}${acc.syncedAt ? `<span class="publish-chip">最近同步 ${dateText(acc.syncedAt)}</span>` : ''}</div>`
     : '<p class="form-help" style="margin-top:10px">保存 API Key 后点击「检测连接并同步账号」，即可在数字人资料中直接下拉绑定小红书、抖音、视频号、快手账号。</p>';
 
   return `<section class="panel" id="publish-settings-section">
@@ -194,8 +201,28 @@ function publishSettingsCardHtml() {
         </select>
         <p class="form-help">同一平台账号会自动串行排队，避免会话互踢。</p>
       </div>
+      <div class="form-group">
+        <label class="field-label" for="publish-platform-interval">同平台错峰发帖间隔</label>
+        <select id="publish-platform-interval" name="publish_platform_interval">
+          ${[
+            [0, '不限速（0 秒）'],
+            [15, '每条间隔 15 秒'],
+            [20, '每条间隔 20 秒（推荐）'],
+            [30, '每条间隔 30 秒'],
+            [45, '每条间隔 45 秒'],
+            [60, '每条间隔 60 秒'],
+            [120, '每条间隔 120 秒'],
+          ].map(([sec, lbl]) => `<option value="${sec}" ${Number(s.platformIntervalSeconds ?? 20) === sec ? 'selected' : ''}>${lbl}</option>`).join('')}
+        </select>
+        <p class="form-help">同一平台（如抖音、快手）连续发帖按此间隔错峰，其他平台并行不受影响。</p>
+      </div>
+    </div>
+    <div class="form-row">
       <div class="form-group" style="display:grid;align-content:center;gap:10px">
         <div class="switch-row" style="margin:0"><label for="publish-ai-decl">自动附带 AI 合成内容声明</label><input type="checkbox" class="switch" id="publish-ai-decl" name="publish_ai_declaration" ${s.aiDeclaration !== false ? 'checked' : ''}></div>
+        <div class="switch-row" style="margin:0"><label for="publish-risk-circuit">同平台连续 3 个账号命中风控时自动熔断暂停</label><input type="checkbox" class="switch" id="publish-risk-circuit" name="publish_risk_circuit_breaker" ${s.riskCircuitBreaker !== false ? 'checked' : ''}></div>
+      </div>
+      <div class="form-group" style="display:grid;align-content:center;gap:10px">
         <div class="switch-row" id="publish-fallback-row" style="margin:0" ${isLocal ? 'hidden' : ''}><label for="publish-auto-fallback">云发布失败时自动回退本机</label><input type="checkbox" class="switch" id="publish-auto-fallback" name="publish_auto_fallback_local" ${s.autoFallbackLocal ? 'checked' : ''}></div>
       </div>
     </div>
@@ -211,6 +238,8 @@ window.publishSettingsFields = function (form) {
     clientId: form.elements.publish_client_id?.value || '',
     visibility: form.elements.publish_visibility?.value || 'private',
     concurrency: Number(form.elements.publish_concurrency?.value || 2),
+    platformIntervalSeconds: Number(form.elements.publish_platform_interval?.value ?? 20),
+    riskCircuitBreaker: Boolean(form.elements.publish_risk_circuit_breaker?.checked ?? true),
     aiDeclaration: Boolean(form.elements.publish_ai_declaration?.checked),
     autoFallbackLocal: Boolean(form.elements.publish_auto_fallback_local?.checked),
   };
@@ -704,11 +733,18 @@ async function openPublishDialog(itemsToPublish, opener) {
       const platChecks = (item.platforms || []).map(p => {
         const disabled = !p.canSelect;
         const checked = p.defaultChecked;
+        const proxyTag = p.proxyMode === 'dedicated'
+          ? ' · 团队代理'
+          : p.proxyMode === 'default'
+            ? ' · 默认代理'
+            : p.proxyMode === 'none'
+              ? ' · 未设代理'
+              : '';
         const subText = p.blockedReason
           ? p.blockedReason
-          : `${p.accountName || p.accountId}${p.alreadyPublished ? ' · 已发布过（勾选可重发）' : ' · 在线'}`;
+          : `${p.accountName || p.accountId}${p.alreadyPublished ? ' · 已发布过（勾选可重发）' : ' · 在线'}${proxyTag}`;
         return `<label class="publish-platform-option ${disabled ? 'is-disabled' : ''}">
-          <input type="checkbox" data-dlg-item="${idx}" data-dlg-platform="${p.platform}" data-dlg-account="${E(p.accountId || '')}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
+          <input type="checkbox" data-dlg-item="${idx}" data-dlg-platform="${p.platform}" data-dlg-account="${E(p.accountId || '')}" data-dlg-proxy-mode="${E(p.proxyMode || '')}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
           <span><strong>${E(p.platformName)}</strong><small class="${disabled ? 'is-error' : ''}">${E(subText)}</small></span>
         </label>`;
       }).join('');
@@ -732,14 +768,33 @@ async function openPublishDialog(itemsToPublish, opener) {
       </div>`;
     }).join('');
 
-    body.innerHTML = `${needConfigMsg ? `<p class="inline-error">${E(needConfigMsg)} <a class="text-button" href="#settings" data-go-settings>前往设置 →</a></p>` : ''}${optionsHtml}${itemsHtml}`;
+    body.innerHTML = `${needConfigMsg ? `<p class="inline-error">${E(needConfigMsg)} <a class="text-button" href="#settings" data-go-settings>前往设置 →</a></p>` : ''}${optionsHtml}<div id="dlg-publish-proxy-warn" class="pub-proxy-warn" hidden></div>${itemsHtml}`;
 
     body.querySelector('[data-go-settings]')?.addEventListener('click', () => d.close());
 
     const recalc = () => {
-      const checkedCount = body.querySelectorAll('input[data-dlg-platform]:checked').length;
+      const checkedBoxes = [...body.querySelectorAll('input[data-dlg-platform]:checked')];
+      const checkedCount = checkedBoxes.length;
       submitBtn.textContent = checkedCount ? `确认提交发布（${checkedCount} 个平台子项）` : '请至少勾选一个可用平台';
       submitBtn.disabled = Boolean(needConfigMsg) || checkedCount === 0;
+      const warnBox = body.querySelector('#dlg-publish-proxy-warn');
+      if (warnBox) {
+        const curChannel = body.querySelector('#dlg-publish-channel')?.value || settings.channel || 'local';
+        const riskyShared = curChannel === 'cloud'
+          ? checkedBoxes.filter(cb =>
+              (cb.dataset.dlgPlatform === 'douyin' || cb.dataset.dlgPlatform === 'kuaishou')
+              && cb.dataset.dlgProxyMode !== 'dedicated'
+              && cb.dataset.dlgProxyMode !== ''
+            )
+          : [];
+        if (riskyShared.length > 0) {
+          warnBox.hidden = false;
+          warnBox.innerHTML = `<strong>云发布代理提示：</strong>当前勾选的 <strong>${riskyShared.length}</strong> 个抖音/快手账号正在使用共享「默认代理」或未设独立代理，新号首次云发布易触发创作者中心安全验证。建议首次使用先到蚁小二「环境配置 → 打开创作中心」发 1 条私密视频过验证，或绑定独享团队代理 / 切本机客户端发布。`;
+        } else {
+          warnBox.hidden = true;
+          warnBox.innerHTML = '';
+        }
+      }
     };
     body.addEventListener('change', recalc);
     recalc();
@@ -1043,11 +1098,19 @@ document.addEventListener('click', async e => {
     return;
   }
   if (action === 'publish-retry-item') {
+    if (btn.dataset.errCat === 'risk_control') {
+      const ok = await window.uiConfirm({
+        title: '确认已完成平台风控验证？',
+        message: '该账号上次因平台风控拦截失败。请确认你已前往对应平台的「创作者中心」手动发 1 条视频过完验证；如果你已在蚁小二后台点过「重新发布」，请改点「刷新状态」同步（点继续时系统也会自动反查旧单防止重复发帖）。',
+        confirmLabel: '已过验证，继续重试',
+      });
+      if (!ok) return;
+    }
     await busy(btn, async () => {
       try {
-        await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/retry`, {});
+        const res = await api(`/api/publish/items/${btn.dataset.batch}/${btn.dataset.item}/retry`, {});
         await refreshPublishAfterAction();
-        notify('已重新加入发布队列');
+        notify(res?.message || (res?.reconciled ? '已同步蚁小二状态，未重复发送' : '已重新加入发布队列'));
       } catch (err) {
         notify(err.message, true);
       }
