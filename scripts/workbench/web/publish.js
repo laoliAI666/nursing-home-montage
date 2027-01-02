@@ -236,14 +236,34 @@ function publishChipClass(status, item = null) {
   return '';
 }
 
-function renderProductPublishStatusChip(info) {
+function _scheduledTimeStats(info) {
+  const list = Object.values(info?.platforms || {}).filter(p => p && p.status === 'scheduled');
+  const distinctTimes = [...new Set(list.map(p => (p.scheduledAt ? formatScheduleShort(p.scheduledAt) : '')).filter(Boolean))];
+  const nextSched = info?.nextScheduledAt ? formatScheduleShort(info.nextScheduledAt) : (distinctTimes[0] || '');
+  return {
+    count: list.length,
+    distinctTimes,
+    hasMultipleTimes: distinctTimes.length > 1,
+    nextSched,
+  };
+}
+
+function renderProductPublishStatusChip(info, opts = {}) {
   if (!info || info.overall === 'unpublished') {
     return '<span class="publish-chip">未发布</span>';
   }
   const platforms = Object.values(info.platforms || {});
   const activePlatforms = platforms.filter(p => PUBLISH_ACTIVE_STATUSES.includes(p.status));
   const allReviewing = info.overall === 'publishing' && activePlatforms.length > 0 && activePlatforms.every(isPublishItemReviewing);
-  const nextSched = info.nextScheduledAt ? formatScheduleShort(info.nextScheduledAt) : '';
+  const { nextSched, hasMultipleTimes } = _scheduledTimeStats(info);
+  if (info.overall === 'scheduled' && opts.stacked) {
+    const timeText = nextSched ? (hasMultipleTimes ? `最近 ${nextSched}` : nextSched) : '';
+    const fullTip = info.nextScheduledAt ? formatScheduleDateTime(info.nextScheduledAt) : '';
+    const timeHtml = timeText
+      ? `<span class="work-list-status-time"${fullTip ? ` title="${E(`定时发布：${fullTip}`)}"` : ''}>${E(timeText)}</span>`
+      : '';
+    return `<span class="publish-chip is-scheduled">已定时</span>${timeHtml}`;
+  }
   const overallLabel = info.overall === 'published'
     ? '已发布'
     : info.overall === 'scheduled'
@@ -262,13 +282,14 @@ function renderProductPublishStatusChip(info) {
 function renderProductPublishPlatformChips(info, productKey = '') {
   const list = Object.values(info?.platforms || {});
   if (!list.length) return '<span class="work-list-empty">—</span>';
+  const { hasMultipleTimes } = _scheduledTimeStats(info);
   const chipsHtml = list.map(p => {
     const reviewing = isPublishItemReviewing(p);
     const schedShort = p.scheduledAt ? formatScheduleShort(p.scheduledAt) : '';
     const suffix = p.status === 'published'
       ? ' ✓'
       : p.status === 'scheduled'
-        ? ` 定时${schedShort ? ' ' + schedShort : ''}`
+        ? (hasMultipleTimes && schedShort ? ` ${schedShort}` : ' 定时')
         : p.status === 'needs_verification'
           ? ' 待核实'
           : p.status === 'failed'
@@ -280,7 +301,9 @@ function renderProductPublishPlatformChips(info, productKey = '') {
                 : ' 发布中';
     const vis = p.visibility === 'private' ? '·私密' : '';
     const targetHref = p.batchId ? `#publish/${E(p.batchId)}` : '#publish';
-    const tipText = p.accountName ? `${p.accountName} · ${p.message || ''}` : (p.message || '');
+    const schedTip = p.status === 'scheduled' && p.scheduledAt ? `定时 ${formatScheduleDateTime(p.scheduledAt)}` : '';
+    const tipDetail = p.message || schedTip;
+    const tipText = [p.accountName, tipDetail].filter(Boolean).join(' · ');
     return `<a href="${targetHref}" class="publish-chip is-link ${publishChipClass(p.status, p)}" title="${E(tipText)}">${E(p.platformName)}${vis}${suffix}</a>`;
   }).join('');
   const canUpdate = !window.hasPerm || window.hasPerm('publish.update');

@@ -1242,6 +1242,9 @@
   .work-list-status {
     grid-column: auto !important;
     margin-left: auto;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 6px !important;
   }
 
   /* Hide empty "—" platform row completely on mobile; show clean chips row when actually published */

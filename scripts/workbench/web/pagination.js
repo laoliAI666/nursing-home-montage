@@ -516,7 +516,7 @@ function renderPagedWorkRow(item) {
   const modalTrigger = workPlayerTriggerAttrs(item, 'play-work');
   const statusHtml = item.deletionPending
     ? '<span class="publish-chip is-failed">删除待完成</span>'
-    : renderProductPublishStatusChip(item.pubInfo);
+    : renderProductPublishStatusChip(item.pubInfo, { stacked: true });
   const platformsHtml = item.deletionPending
     ? '<span class="work-list-empty">—</span>'
     : renderProductPublishPlatformChips(item.pubInfo, item.key);

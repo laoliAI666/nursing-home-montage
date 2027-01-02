@@ -165,7 +165,7 @@ button.work-title-trigger:focus-visible,
 
 /* List view (strictly aligned multi-column table with right-side simplified actions) */
 .works-list-table {
-  --works-list-cols: 28px minmax(200px, 1fr) 104px 104px 96px 164px 218px;
+  --works-list-cols: 24px minmax(180px, 1fr) 88px 94px 116px 192px 212px;
   background: var(--paper, #ffffff);
   border: 1px solid var(--line, #e2e9e2);
   border-radius: 14px;
@@ -175,7 +175,7 @@ button.work-title-trigger:focus-visible,
   display: grid;
   grid-template-columns: var(--works-list-cols);
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   padding: 10px 16px;
   background: #f5f8f5;
   border-bottom: 1px solid var(--line, #e2e9e2);
@@ -198,7 +198,7 @@ button.work-title-trigger:focus-visible,
   display: grid;
   grid-template-columns: var(--works-list-cols);
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   padding: 10px 16px;
   background: var(--paper, #ffffff);
   border-bottom: 1px solid #edf2ee;
@@ -327,15 +327,35 @@ button.work-title-trigger:focus-visible,
   color: var(--muted, #5c6c68);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .work-list-status {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
   min-width: 0;
+  overflow: hidden;
 }
 .work-list-status .publish-chip,
 .work-list-status .badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.work-list-status-time {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted, #5c6c68);
+  font-variant-numeric: tabular-nums;
 }
 .work-list-platforms {
   display: flex;
@@ -343,10 +363,14 @@ button.work-title-trigger:focus-visible,
   flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
+  overflow: hidden;
 }
 .work-list-platforms .publish-chip {
   font-size: 11px;
   padding: 2px 7px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .work-list-empty {
@@ -371,9 +395,9 @@ button.work-title-trigger:focus-visible,
   border-radius: 7px;
   white-space: nowrap;
 }
-@media (max-width: 1200px) {
+@media (max-width: 1320px) {
   .works-list-table {
-    --works-list-cols: 24px minmax(160px, 1fr) 92px 94px 86px 128px 206px;
+    --works-list-cols: 24px minmax(136px, 1fr) 78px 86px 108px 164px 200px;
   }
   .works-list-head,
   .work-list-row {
@@ -381,7 +405,7 @@ button.work-title-trigger:focus-visible,
     padding: 10px 12px;
   }
 }
-@media (max-width: 900px) {
+@media (max-width: 1120px) {
   .works-list-head {
     display: none;
   }
@@ -396,6 +420,12 @@ button.work-title-trigger:focus-visible,
   .work-list-platforms,
   .work-list-actions {
     grid-column: 2 / -1;
+  }
+  .work-list-status {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
   }
   .work-list-spec {
     flex-direction: row;
