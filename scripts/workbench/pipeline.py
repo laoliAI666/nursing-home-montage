@@ -814,6 +814,74 @@ class Pipeline:
             nm.unlink(missing_ok=True)
         return {'fromVersion': frozen_version or 'unknown', 'toVersion': current_version or 'current'}
 
+    def _upgrade_engine_on_retry(self, job, row):
+        """When retrying a failed/interrupted video after workbench upgrade, advance frozen engine code snapshot
+        forward while preserving frozen settings, adapters, paid artifacts, and completed checkpoints."""
+        if self.invoke_override or not isinstance(row, dict) or not row.get('upgradeEngineOnRetry'):
+            return None
+        job = Path(job)
+        runtime_path = job / 'runtime.json'
+        if not runtime_path.is_file():
+            return None
+        runtime = self.read(runtime_path, {})
+        if not isinstance(runtime, dict):
+            return None
+        skill = Path(self.app.skill).resolve()
+        version_file = skill / 'VERSION'
+        current_version = version_file.read_text(encoding='utf-8').strip() if version_file.is_file() else ''
+        frozen_version = str(runtime.get('version') or '').strip()
+        from updater import is_newer_version
+        if not current_version or not is_newer_version(current_version, frozen_version):
+            return None
+        frozen_engine = Path(runtime.get('engine') or '')
+        try:
+            cur_lock = skill / 'assets/render-project/package-lock.json'
+            old_lock = frozen_engine / 'assets/render-project/package-lock.json'
+            if cur_lock.is_file() and old_lock.is_file() and fingerprint(cur_lock) != fingerprint(old_lock):
+                return None
+        except OSError:
+            return None
+        scripts_dir = str(skill / 'scripts')
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import uuid
+        import project_config as pc
+        from shared_cache import SharedCache, file_lock
+
+        files = pc.runtime_files(skill, include_workbench=False)
+        manifest = {str(p.relative_to(skill)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
+        ident = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:20]
+        engines_dir = Path(self.app.project) / '.montage' / 'engines'
+        engines_dir.mkdir(parents=True, exist_ok=True)
+        engine = engines_dir / ident
+        if not engine.exists():
+            cache = SharedCache(Path(self.app.project))
+            with file_lock(engine.with_suffix('.lock')):
+                if not engine.exists():
+                    staging = engine.with_name(f'.{ident}.{uuid.uuid4().hex[:8]}.tmp')
+                    try:
+                        staging.mkdir(parents=True)
+                        for p in files:
+                            relative = p.relative_to(skill)
+                            dest = staging / relative
+                            if relative.parts[0] == 'assets':
+                                cache.share_immutable(p, dest, engine, namespace='assets')
+                            else:
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(p, dest)
+                        staging.replace(engine)
+                    finally:
+                        if staging.exists():
+                            shutil.rmtree(staging, ignore_errors=True)
+        updated_runtime = {
+            **runtime,
+            'version': current_version,
+            'engine': str(engine),
+            'manifest': manifest,
+        }
+        self.write(runtime_path, updated_runtime)
+        return {'fromVersion': frozen_version or 'unknown', 'toVersion': current_version, 'engine': str(engine)}
+
     def _ensure_cover_avatar_cached(self, job):
         """Pre-populate person cover-cache with current local ONNX matting before cover runs.
 
@@ -1456,6 +1524,12 @@ class Pipeline:
                             'running',
                             f"检测到工作台已更新至 v{refreshed['toVersion']}，自动刷新引擎后继续执行 setup",
                         )
+                elif not self.invoke_override:
+                    upgraded = self._upgrade_engine_on_retry(job, current)
+                    if upgraded:
+                        note = f"检测到工作台已更新（v{upgraded['fromVersion']} → v{upgraded['toVersion']}），重试时已切换至新版引擎继续断点制作"
+                        self.app.queue.report(ident, lease, PHASE[step], 'running', note)
+                        self.app.event(row['taskId'], note)
                 if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
                     pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
                     if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):

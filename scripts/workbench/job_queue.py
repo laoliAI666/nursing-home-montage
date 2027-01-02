@@ -654,6 +654,8 @@ class JobQueue:
                 elif not row.get('settled'):raise ValueError('子 Agent 尚未结束，请先等待或请求检查旧执行者')
                 if row.get('settled'):
                     row.update(status='queued',message='按原序号继续当前作业',question=None)
+                    if action=='retry' and row.get('kind')=='video':
+                        row['upgradeEngineOnRetry']=True
                     for field in ('deadline','timeoutMinutes','stopReason','elapsedSeconds','lastActiveAt','finished'):
                         row.pop(field,None)
                     if row['kind']=='cover':self.cover_state(row,'queued',row['message'])
