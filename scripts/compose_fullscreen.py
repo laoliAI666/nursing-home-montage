@@ -514,10 +514,17 @@ def _compose_styled(job, cfg, template_id):
     source = job / 'caption-source.json'
     if not source.exists():
         write(source, read(job / 'captions.json'))
-    from build_job import CARE_TERMS, extract_institution_terms
+    from build_job import CARE_TERMS, extract_institution_terms, _append_caption_notices
     plan_inst = (read(job / 'plan.json') or {}).get('institution') if (job / 'plan.json').is_file() else {}
     reflow_protected = (*CARE_TERMS, *extract_institution_terms(plan_inst))
-    cues, changes = reflow(read(job / 'captions.json'), typography, clean, character_times(job), protected=reflow_protected)
+    reflow_warnings = []
+    cues, changes = reflow(
+        read(job / 'captions.json'), typography, clean, character_times(job),
+        protected=reflow_protected, resilient=True, warnings=reflow_warnings,
+    )
+    for cue in cues:
+        cue['lines'] = [l for l in cue.get('lines', []) if str(l)] or [str(cue.get('text') or '').strip() or ' ']
+    _append_caption_notices(job, reflow_warnings)
     write(job / 'captions.json', cues)
 
     profiles = select_profiles(cfg.get('platform_ui', {}))
@@ -677,7 +684,12 @@ def compose(job):
     typography=Typography(match['file'],match.get('index'),cap)
     source=job/'caption-source.json'
     if not source.exists():write(source,read(job/'captions.json'))
-    cues,changes=reflow(read(job/'captions.json'),typography,clean,character_times(job))
+    from build_job import _append_caption_notices
+    reflow_warnings=[]
+    cues,changes=reflow(read(job/'captions.json'),typography,clean,character_times(job),resilient=True,warnings=reflow_warnings)
+    for cue in cues:
+        cue['lines']=[l for l in cue.get('lines',[]) if str(l)] or [str(cue.get('text') or '').strip() or ' ']
+    _append_caption_notices(job,reflow_warnings)
     write(job/'captions.json',cues)
     profiles=select_profiles(cfg.get('platform_ui',{}))
     rows=[];max_height=0

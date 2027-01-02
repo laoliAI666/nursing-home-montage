@@ -174,6 +174,74 @@ def find_font(cfg):
         if not Path(override).is_file():raise ValueError('Configured body font missing')
         return Path(override)
     return SKILL/'assets/LXGWWenKai-Regular.ttf'
+def _append_caption_notices(job, notices):
+    items = [str(n).strip()[:900] for n in (notices or []) if str(n or '').strip()]
+    if not items:
+        return
+    path = Path(job) / 'review-notices.json'
+    records = read(path) if path.is_file() else {}
+    existing = list((records.get('captions') or {}).get('findings') or [])
+    merged = list(dict.fromkeys([*existing, *items]))[:80]
+    records['captions'] = {'findings': merged}
+    write(path, records)
+
+
+def _fallback_sentence_cues(s, parts, typography, display_chars, sent_start, sent_end, offset, duration, *, focus_terms=()):
+    """Proportional per-sentence fallback when automatic caption splitting hits a rare canonical edge case."""
+    valid_parts = [c for c in (parts or []) if c.get('lines') and any(str(l).strip() for l in c['lines'])]
+    if not valid_parts:
+        raw = strip_parenthetical(s.get('subtitleText') or s['text']).strip() or str(s.get('text') or '').strip()
+        lines = []
+        pos = 0
+        while pos < len(raw):
+            end = pos + 1
+            while end < len(raw) and typography.fits(raw[pos:end + 1].strip(), row=0, style_row=0):
+                end += 1
+            seg = raw[pos:end].strip().strip('、，,;；') or raw[pos:end].strip() or raw[pos:end]
+            if seg:
+                lines.append(seg)
+            pos = end
+        lines = lines or [raw or ' ']
+        valid_parts = [
+            {
+                'text': join_caption_lines(lines[i:i + 2]),
+                'lines': lines[i:i + 2],
+                'focus': _pick_focus(lines[i:i + 2], typography, focus_terms),
+                'accentSecondLine': False,
+            }
+            for i in range(0, len(lines), 2)
+        ]
+    n_chars = len(display_chars)
+    if n_chars and sent_start < sent_end <= n_chars:
+        t0 = float(display_chars[sent_start]['start'])
+        t1 = max(t0 + 0.05, float(display_chars[sent_end - 1]['end']))
+    else:
+        t0 = 0.0
+        t1 = max(0.05, float(duration))
+    weights = [max(1, len(str(c.get('text') or '').strip())) for c in valid_parts]
+    total_w = sum(weights) or 1
+    span = max(0, sent_end - sent_start)
+    out = []
+    acc_w = 0
+    for idx_c, (c, w) in enumerate(zip(valid_parts, weights)):
+        frac0 = acc_w / total_w
+        acc_w += w
+        frac1 = acc_w / total_w
+        st_t = round(t0 + (t1 - t0) * frac0 + offset, 4)
+        sp_end = round(t0 + (t1 - t0) * frac1 + offset, 4)
+        r0 = sent_start + round(span * frac0)
+        r1 = sent_end if idx_c + 1 == len(valid_parts) else sent_start + round(span * frac1)
+        out.append({
+            **c,
+            'text': join_caption_lines(c['lines']),
+            'focus': c.get('focus', ''),
+            'start': st_t,
+            'speechEnd': max(st_t, sp_end),
+            'canonicalRange': [r0, max(r0, r1)],
+        })
+    return out
+
+
 def caption_parts(s, typography, protected, characters, cursor, *, focus_terms=()):
     if s.get('captions'):return s['captions']
     result=[]
@@ -329,13 +397,14 @@ def build(job):
     inst_parts=extract_institution_terms(inst)
     protected={*CARE_TERMS,*inst_parts}
     brand_focus=tuple(p for p in inst_parts if len(p)>=2 and p not in _INSTITUTION_GENERIC_SUFFIXES)
+    caption_notices = []
     has_custom_subtitles=any(
         isinstance(s.get('subtitleText'),str) and s['subtitleText'].strip() and clean(s['subtitleText'])!=clean(s['text'])
         for s in plan['sentences']
     )
     if has_custom_subtitles:
         from alignment import map_display_characters
-        display_chars=[];group_offset=0
+        display_chars=[];display_ranges=[];group_offset=0
         for s,(first,last) in zip(plan['sentences'],ranges):
             sent_spoken=chars[first:last]
             sub_raw=strip_parenthetical(s.get('subtitleText') or s['text']).strip()
@@ -343,28 +412,51 @@ def build(job):
             if sub_clean==clean(s['text']):
                 piece=[{**c,'numberGroup':(c['numberGroup']+group_offset) if c.get('numberGroup') is not None else None} for c in sent_spoken]
             else:
-                piece=map_display_characters(sent_spoken,sub_clean,sub_raw,clean,phonemes,group_offset=group_offset,raw_spoken_text=s['text'])
+                piece=map_display_characters(
+                    sent_spoken,sub_clean,sub_raw,clean,phonemes,
+                    group_offset=group_offset,raw_spoken_text=s['text'],
+                    allow_short_fallback=True,warnings=caption_notices,
+                )
             max_ng=max((c['numberGroup'] for c in piece if c.get('numberGroup') is not None),default=group_offset-1)
             group_offset=max(group_offset,max_ng+1)
+            d_start = len(display_chars)
             display_chars.extend(piece)
+            display_ranges.append((d_start, len(display_chars)))
         display_canonical=''.join(c['c'] for c in display_chars)
     else:
         display_chars=chars
+        display_ranges=ranges
         display_canonical=canonical
     from caption_layout import _interpolated_char_times
     cues=[];cursor=0
-    for s in plan['sentences']:
-        for c in caption_parts(s,typography,protected,display_chars,cursor,focus_terms=brand_focus):
+    for si,(s,(sent_a,sent_b)) in enumerate(zip(plan['sentences'],display_ranges)):
+        parts=caption_parts(s,typography,protected,display_chars,sent_a,focus_terms=brand_focus)
+        sent_cues=[];local_cursor=sent_a;matched=True
+        for c in parts:
             n=len(clean(c['text']))
-            if clean(c['text'])!=display_canonical[cursor:cursor+n]:raise ValueError('Caption draft dropped/changed words; edit the plan')
-            if safe_boundary(display_chars,cursor) and safe_boundary(display_chars,cursor+n):
-                st_t=round(display_chars[cursor]['start']+offset,4)
-                sp_end=round(display_chars[cursor+n-1]['end']+offset,4)
+            if n<=0 or clean(c['text'])!=display_canonical[local_cursor:local_cursor+n]:
+                matched=False
+                break
+            if safe_boundary(display_chars,local_cursor) and safe_boundary(display_chars,local_cursor+n):
+                st_t=round(display_chars[local_cursor]['start']+offset,4)
+                sp_end=round(display_chars[local_cursor+n-1]['end']+offset,4)
             else:
-                raw_s,raw_e=_interpolated_char_times(display_chars,cursor,cursor+n,0.0,duration)
+                raw_s,raw_e=_interpolated_char_times(display_chars,local_cursor,local_cursor+n,0.0,duration)
                 st_t=round(raw_s+offset,4)
                 sp_end=round(raw_e+offset,4)
-            cues.append({**c,'focus':c.get('focus',''),'start':st_t,'speechEnd':sp_end,'canonicalRange':[cursor,cursor+n]});cursor+=n
+            sent_cues.append({**c,'focus':c.get('focus',''),'start':st_t,'speechEnd':sp_end,'canonicalRange':[local_cursor,local_cursor+n]})
+            local_cursor+=n
+        if matched and local_cursor==sent_b:
+            cues.extend(sent_cues)
+        elif s.get('captions'):
+            raise ValueError('Caption draft dropped/changed words; edit the plan')
+        else:
+            # Never abort a paid video job on an automatic caption splitting edge case;
+            # fall back strictly within this sentence's exact audio window and add a review notice.
+            cues.extend(_fallback_sentence_cues(s,parts,typography,display_chars,sent_a,sent_b,offset,duration,focus_terms=brand_focus))
+            caption_notices.append(f'第 {si + 1} 句字幕遇到特殊数字或符号切分边界，已按本句音频时段自动降级对齐，建议成片复核。')
+        cursor=sent_b
+    _append_caption_notices(job, caption_notices)
     # Enforce monotonic non-overlapping timings; gracefully clamp ultra-short cards instead of aborting.
     for i,c in enumerate(cues):
         if i>0 and c['start']<cues[i-1]['start']+0.05:

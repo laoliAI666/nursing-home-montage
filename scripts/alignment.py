@@ -151,15 +151,27 @@ def _clamp_span_bounds(mapped, span_start, span_end):
             item['end'] = en
 
 
-def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes, *, group_offset=0, raw_spoken_text=None):
+def map_display_characters(spoken_chars, expected_clean, raw_display_text, clean, phonemes, *, group_offset=0, raw_spoken_text=None, allow_short_fallback=False, warnings=None):
     """Map spoken character timings to a parallel standard-Mandarin display subtitle sentence."""
-    if len(spoken_chars) >= 10 and len(expected_clean) < len(spoken_chars) * 0.72:
+    if not expected_clean:
+        if allow_short_fallback:
+            if isinstance(warnings, list):
+                warnings.append('普通话字幕为空，已自动回退使用原口播字幕，建议成片复核。')
+            return [{**c, 'numberGroup': (c['numberGroup'] + group_offset) if c.get('numberGroup') is not None else None} for c in spoken_chars]
+        raise ValueError('标准普通话字幕不能为空。')
+    short_subtitle = len(spoken_chars) >= 10 and len(expected_clean) < len(spoken_chars) * 0.72
+    if short_subtitle and not allow_short_fallback:
         raise ValueError(
             f'标准普通话字幕字数（{len(expected_clean)} 字）明显少于原口播（{len(spoken_chars)} 字），'
             '存在漏句导致字幕断档风险；请补全 subtitleText 后重新构建。'
         )
+    if short_subtitle and isinstance(warnings, list):
+        warnings.append(
+            f'标准普通话字幕字数（{len(expected_clean)} 字）明显少于原口播（{len(spoken_chars)} 字），'
+            '已按整句时间区间安全降级对齐，建议成片复核该句字幕。'
+        )
     mapped = None
-    if raw_spoken_text:
+    if raw_spoken_text and not short_subtitle:
         spk_clauses = _split_clean_clauses(raw_spoken_text, clean)
         sub_clauses = _split_clean_clauses(raw_display_text, clean)
         if (
@@ -304,6 +316,8 @@ def character_map(data, text, clean, phonemes):
             chars.append({'c':c,'start':a,'end':b,'numberGroup':group if numeric else None})
     actual=''.join(c['c'] for c in chars);expected=clean(text)
     if len(actual)==len(expected) and phonemes(actual)==phonemes(expected):
+        for idx, ch in enumerate(expected):
+            chars[idx]['c'] = ch
         return chars
     if _fuzzy_phonetic_equal(actual, expected, phonemes):
         for idx, ch in enumerate(expected):
@@ -319,13 +333,13 @@ def safe_boundary(chars, index):
 
 
 def join_caption_lines(lines):
-    """Join caption lines without fusing adjacent ASCII digits after stripped line-break punctuation."""
+    """Join caption lines without fusing adjacent decimal digits (ASCII or full-width) after stripped line breaks."""
     parts = [str(line) for line in lines if str(line)]
     if not parts:
         return ''
     out = parts[0]
     for nxt in parts[1:]:
-        if out[-1].isascii() and out[-1].isdigit() and nxt[0].isascii() and nxt[0].isdigit():
+        if out[-1].isdecimal() and nxt[0].isdecimal():
             out += ' ' + nxt
         else:
             out += nxt

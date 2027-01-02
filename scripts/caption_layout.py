@@ -189,8 +189,21 @@ def auto_caption_lines(text, typography, protected, clean, characters, offset):
     strict_cuts = [i for i in strict_cuts if i in (0, len(text)) or (text[i] not in '）)、' and text[i - 1] not in '（(')]
     all_cuts = list(range(len(text) + 1))
     all_cuts = [i for i in all_cuts if i in (0, len(text)) or (text[i] not in '）)、' and text[i - 1] not in '（(')]
+    # Protect interior of context-sensitive numerals (\d{4}年, \d+\.\d+, \d+) even on relaxed DP tiers
+    # so clean(text[:i]) never drops decimals or flips 4-digit years (e.g. 2013年 -> 二千零一十三).
+    atomic_num_interior = set()
+    for m in re.finditer(r'\d{4}年|\d+\.\d+|\d+', text):
+        atomic_num_interior.update(range(m.start() + 1, m.end()))
+    safe_all_cuts = [i for i in all_cuts if i in (0, len(text)) or i not in atomic_num_interior]
     word_edges, multi_word_starts, tokens_ending_at = _token_spans(text, intact)
-    aligned = {i: offset + len(clean(text[:i])) for i in range(len(text) + 1)}
+    aligned = {}
+    prev_aligned = offset
+    for i in range(len(text) + 1):
+        val = offset + len(clean(text[:i]))
+        if i in atomic_num_interior and val < prev_aligned:
+            val = prev_aligned
+        aligned[i] = val
+        prev_aligned = max(prev_aligned, val)
     num_edges = set(boundaries(text, ''))
 
     def is_hanging(i):
@@ -271,15 +284,17 @@ def auto_caption_lines(text, typography, protected, clean, characters, offset):
     result = _solve(strict_cuts, require_safe_boundary=True, min_dur=0.2)
     if result is not None:
         return result
-    # Tier 2: allow breaking inside long numerals+units or oversized protected terms (soft penalty)
-    result = _solve(all_cuts, require_safe_boundary=True, min_dur=0.2)
-    if result is not None:
-        return result
+    # Tier 2: allow breaking inside oversized protected terms while keeping atomic numerals/years/decimals intact
+    for cand in (safe_all_cuts, all_cuts):
+        result = _solve(cand, require_safe_boundary=True, min_dur=0.2)
+        if result is not None:
+            return result
     # Tier 3: also relax numeral-group timing boundary & brief-card threshold
-    result = _solve(all_cuts, require_safe_boundary=False, min_dur=0.0)
-    if result is not None:
-        return result
-    # Tier 4: guaranteed greedy width-fit fallback (never aborts production)
+    for cand in (safe_all_cuts, all_cuts):
+        result = _solve(cand, require_safe_boundary=False, min_dur=0.0)
+        if result is not None:
+            return result
+    # Tier 4: guaranteed greedy width-fit fallback (never emits empty-clean cards or aborts production)
     cards = []
     pos = 0
     n_text = len(text)
@@ -291,8 +306,21 @@ def auto_caption_lines(text, typography, protected, clean, characters, offset):
             end = pos + 1
             while end < n_text and fits(pos, end + 1, row):
                 end += 1
+            while end > pos + 1 and end < n_text and end in atomic_num_interior and clean(text[pos:end - 1]):
+                end -= 1
+            if not clean(text[pos:end]):
+                while end < n_text and not clean(text[pos:end]):
+                    end += 1
             seg = text[pos:end].strip().strip('、，,;；') or text[pos:end].strip() or text[pos:end]
-            pair.append(seg)
+            if not clean(seg):
+                if pair:
+                    pair[-1] = pair[-1] + seg
+                elif cards and cards[-1]:
+                    cards[-1][-1] = cards[-1][-1] + seg
+                else:
+                    pair.append(seg)
+            else:
+                pair.append(seg)
             pos = end
         if pair:
             cards.append(pair)
@@ -413,17 +441,27 @@ def _interpolated_char_times(character_times, start_idx, end_idx, cue_start, cue
     return max(cue_start, min(cue_end, s_time)), max(cue_start, min(cue_end, max(s_time, e_time)))
 
 
-def reflow(cues, typography, clean, character_times=None, *, protected=()):
+def reflow(cues, typography, clean, character_times=None, *, protected=(), resilient=False, warnings=None):
     """No wording or cue timing changes unless an overlong cue must be split (resilient fallback, never aborts on width)."""
     output = []
     changes = []
-    for cue in cues:
+    for cue_idx, cue in enumerate(cues):
         original = copy.deepcopy(cue)
         cue = copy.deepcopy(cue)
+        if not cue.get('lines'):
+            fallback_line = str(cue.get('text') or '').strip() or ' '
+            cue['lines'] = [fallback_line]
+            if isinstance(warnings, list):
+                warnings.append(f'第 {cue_idx + 1} 张字幕卡缺少分行内容，已自动回退按原文展示。')
         text = join_caption_lines(cue['lines'])
         focus = cue.get('focus', '')
         if clean(text) != clean(cue['text']):
-            raise ValueError('Caption lines change the spoken wording')
+            if resilient:
+                cue['text'] = text
+                if isinstance(warnings, list):
+                    warnings.append(f'第 {cue_idx + 1} 张字幕卡分行文本与原串存在细微字符差异，已按分行原文继续排版，建议复核。')
+            else:
+                raise ValueError('Caption lines change the spoken wording')
         accent_row2 = cue.get('accentSecondLine', True)
         if 1 <= len(cue['lines']) <= 2 and all(
             typography.fits(t, focus, j, style_row=j if accent_row2 else 0)
@@ -449,7 +487,16 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
             has_timing = bool(character_times and cue.get('canonicalRange'))
             cursor = cue['canonicalRange'][0] if has_timing else 0
             cue_start = float(cue['start'])
-            cue_end = max(cue_start + 0.04 * len(card_lines_list), float(cue['end']))
+            raw_end = float(cue['end'])
+            next_cue_start = float(cues[cue_idx + 1]['start']) if cue_idx + 1 < len(cues) else None
+            cue_end = max(cue_start + 0.04 * len(card_lines_list), raw_end)
+            if next_cue_start is not None:
+                # Never extend a split cue past the next cue's start (prevents self-inflicted overlap crashes).
+                cue_end = min(cue_end, next_cue_start)
+            if cue_end <= cue_start:
+                cue_end = max(raw_end, cue_start + 0.01)
+                if next_cue_start is not None and next_cue_start > cue_start:
+                    cue_end = min(cue_end, next_cue_start)
             pieces = []
             seen_clean = 0
             for idx_card, card_lines in enumerate(card_lines_list):
@@ -469,23 +516,64 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
                     p['speechEnd'] = cue_start + (cue_end - cue_start) * seen_clean / total_clean
                 pieces.append(p)
             if has_timing and cursor != cue['canonicalRange'][1]:
-                raise ValueError('Caption reflow lost canonical characters')
-            # Enforce strictly monotonic, non-overlapping timings (distribute evenly if timestamps collapsed)
-            min_slice = min(0.05, max(0.01, (cue_end - cue_start) / max(1, len(pieces) * 2)))
+                if resilient:
+                    # Fallback to proportional timing across the cue's own window instead of aborting compose.
+                    c_lo, c_hi = int(cue['canonicalRange'][0]), int(cue['canonicalRange'][1])
+                    c_span = max(0, c_hi - c_lo)
+                    weights = [max(1, len(p['text'])) for p in pieces]
+                    total_w = sum(weights) or 1
+                    acc_w = 0
+                    for idx_p, (p, w) in enumerate(zip(pieces, weights)):
+                        frac0 = acc_w / total_w
+                        acc_w += w
+                        frac1 = acc_w / total_w
+                        p['start'] = cue_start + (cue_end - cue_start) * frac0
+                        p['speechEnd'] = cue_start + (cue_end - cue_start) * frac1
+                        p['canonicalRange'] = [
+                            c_lo + round(c_span * frac0),
+                            c_hi if idx_p + 1 == len(pieces) else c_lo + round(c_span * frac1),
+                        ]
+                    if isinstance(warnings, list):
+                        warnings.append(f'第 {cue_idx + 1} 张超长字幕卡拆分时遇到特殊数字/符号边界，已按本卡时段等比例安全重排，建议复核。')
+                else:
+                    raise ValueError('Caption reflow lost canonical characters')
+            # Enforce strictly monotonic, non-overlapping timings within [cue_start, cue_end]
+            span = max(0.0, cue_end - cue_start)
+            min_slice = min(0.05, max(0.001, span / max(1, len(pieces) * 2)))
             for i, p in enumerate(pieces):
                 if i == 0:
                     p['start'] = cue_start
                 else:
-                    p['start'] = max(pieces[i - 1]['start'] + min_slice, min(p['start'], cue_end - min_slice * (len(pieces) - i)))
+                    hi_bound = cue_end - min_slice * (len(pieces) - i)
+                    lo_bound = pieces[i - 1]['start'] + min_slice
+                    if lo_bound > hi_bound:
+                        p['start'] = cue_start + span * i / len(pieces)
+                    else:
+                        p['start'] = max(lo_bound, min(p['start'], hi_bound))
             for i, p in enumerate(pieces):
                 p['end'] = pieces[i + 1]['start'] if i + 1 < len(pieces) else cue_end
                 p['speechEnd'] = max(p['start'], min(p['end'], float(p.get('speechEnd', p['end']))))
-                p['duration'] = round(max(0.01, p['end'] - p['start']), 6)
+                p['duration'] = round(max(0.001, p['end'] - p['start']), 6)
             output.extend(pieces)
         changes.append({'before': original, 'after': [copy.deepcopy(p) for p in output if p['start'] >= original['start'] and p['start'] < original['end']]})
+    # Clamp any residual boundary overlap instead of failing the whole video.
+    for idx_out in range(len(output) - 1):
+        a, b = output[idx_out], output[idx_out + 1]
+        if a['end'] > b['start'] + 1e-6:
+            a['end'] = round(float(b['start']), 6)
+            a['speechEnd'] = round(min(float(a.get('speechEnd', a['end'])), a['end']), 6)
+            a['duration'] = round(max(0.001, a['end'] - float(a['start'])), 6)
     if ''.join(clean(c['text']) for c in output) != ''.join(clean(c['text']) for c in cues):
-        raise ValueError('Caption reflow changed the spoken content')
+        if resilient:
+            if isinstance(warnings, list):
+                warnings.append('字幕重排后存在细微字符边界差异，已按安全降级结果继续生成，建议成片复核。')
+        else:
+            raise ValueError('Caption reflow changed the spoken content')
     for a, b in zip(output, output[1:]):
         if a['end'] > b['start'] + 1e-6:
-            raise ValueError('Caption reflow produced overlapping cues')
+            if resilient:
+                a['end'] = round(float(b['start']), 6)
+                a['duration'] = round(max(0.001, a['end'] - float(a['start'])), 6)
+            else:
+                raise ValueError('Caption reflow produced overlapping cues')
     return output, changes

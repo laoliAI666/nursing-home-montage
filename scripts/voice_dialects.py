@@ -170,6 +170,18 @@ def uses_mandarin_subtitles_for_dialect(dialect):
     return normalize_dialect(dialect) == 'yue'
 
 
+def _numeral_present_in_subtitle(num_str, sub, spoken_context=''):
+    """Return True if a spoken numeric token appears in subtitle either verbatim or as Chinese numerals."""
+    if num_str in sub:
+        return True
+    from workflow import spoken_characters
+    sub_norm = spoken_characters(sub).replace('两', '二')
+    candidates = [spoken_characters(num_str).replace('两', '二')]
+    if re.fullmatch(r'\d{4}', num_str) and f'{num_str}年' in spoken_context:
+        candidates.append(spoken_characters(num_str + '年')[:-1].replace('两', '二'))
+    return any(cand and cand in sub_norm for cand in candidates)
+
+
 def mandarin_subtitle_issue(subtitle_text, spoken_text, dialect):
     """Validate standard Mandarin display subtitle against the spoken dialect sentence."""
     if not uses_mandarin_subtitles_for_dialect(dialect):
@@ -181,7 +193,7 @@ def mandarin_subtitle_issue(subtitle_text, spoken_text, dialect):
     if re.search(r'[（()）]', sub):
         return '标准普通话字幕禁止包含括号。'
     expected_nums = re.findall(r'\d+(?:\.\d+)?', spoken)
-    missing_nums = [num for num in dict.fromkeys(expected_nums) if num not in sub]
+    missing_nums = [num for num in dict.fromkeys(expected_nums) if not _numeral_present_in_subtitle(num, sub, spoken)]
     if missing_nums:
         return f'标准普通话字幕遗漏了原口播中的数字（{"、".join(missing_nums)}）。'
     found = _CANTONESE_SUBTITLE_MARKERS.findall(sub)
