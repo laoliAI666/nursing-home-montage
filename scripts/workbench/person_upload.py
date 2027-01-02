@@ -16,29 +16,46 @@ IMAGE_FORMATS = {'.jpg': 'jpeg_pipe', '.jpeg': 'jpeg_pipe', '.png': 'png_pipe', 
 MAX_IMAGE_BYTES = 20_000_000
 MAX_UPLOAD_BYTES = MAX_IMAGE_BYTES + MAX_AUDIO_BYTES + 65_536
 TEXT_FIELDS = {'name', 'social_media_name', 'speaker', 'custom_speaker_id', 'person_voice_provider', 'person_aliyun_model', 'person_volcengine_model', 'voice_drafts', 'voice_dialect', 'speech_rate', 'default', 'music_track_id', 'closing_hook', 'closing_hook_id', 'opening_avatar_enabled', 'opening_hook_id', 'opening_hook_text', 'xiaohongshu_account_id', 'douyin_account_id', 'channels_account_id', 'kuaishou_account_id', 'xiaohongshu_binding', 'douyin_binding', 'channels_binding', 'kuaishou_binding', 'platform_bindings', 'cover_template_id', 'video_style_id'}
+UPDATE_TEXT_FIELDS = TEXT_FIELDS | {'id', 'voice_slot', 'voice_overwrite'}
 
 
-def read_form(content_type, body):
+def read_form(content_type, body, *, allow_update=False):
     message = BytesParser(policy=policy.default).parsebytes(
         b'Content-Type: ' + content_type.encode('ascii') + b'\r\n\r\n' + body)
     if message.get_content_type() != 'multipart/form-data' or not message.is_multipart() or message.defects:
         raise ValueError('无法读取上传表单，请重新选择文件。')
+    allowed_text = UPDATE_TEXT_FIELDS if allow_update else TEXT_FIELDS
     parts = {}
     for part in message.iter_parts():
         field = part.get_param('name', header='content-disposition')
-        if (field not in TEXT_FIELDS | {'photo', 'recording'} or field in parts or part.is_multipart()
+        if (field not in allowed_text | {'photo', 'recording'} or field in parts or part.is_multipart()
                 or part.defects or part.get_content_disposition() != 'form-data' or part.get('Content-Transfer-Encoding')):
             raise ValueError('人物资料上传格式不正确。')
         data = part.get_payload(decode=True) or b''
-        if field in TEXT_FIELDS:
+        if field in allowed_text:
             limit = 2048 if field in ('closing_hook', 'opening_hook_text', 'voice_drafts') else 1024
             if part.get_filename() or len(data) > limit:
                 raise ValueError('人物资料字段格式不正确。')
             parts[field] = data.decode('utf-8')
         else:
-            parts[field] = (Path(part.get_filename() or '').suffix.lower(), data)
-    photo_suffix, photo = parts.pop('photo', ('', b''))
-    audio_suffix, recording = parts.pop('recording', ('', b''))
+            raw_name = part.get_filename() or ''
+            parts[field] = (Path(raw_name).suffix.lower(), data, raw_name)
+    photo_part = parts.pop('photo', ('', b'', ''))
+    audio_part = parts.pop('recording', ('', b'', ''))
+    photo_suffix, photo = photo_part[0], photo_part[1]
+    audio_suffix, recording, audio_name = audio_part[0], audio_part[1], audio_part[2]
+    is_update = allow_update and bool(str(parts.get('id') or '').strip())
+    if is_update:
+        if not recording:
+            raise ValueError('请先选择要更换的新录音文件。')
+        if audio_suffix not in AUDIO_FORMATS or len(recording) > MAX_AUDIO_BYTES:
+            raise ValueError('请选择不超过 10 MB 的 WAV、MP3、M4A、AAC、FLAC 或 OGG 录音。')
+        raw_default = str(parts.get('default') or '').strip().lower()
+        parts['default'] = raw_default in ('on', 'true', '1', 'yes')
+        if 'opening_avatar_enabled' in parts:
+            raw_flag = str(parts['opening_avatar_enabled'] or '').strip().lower()
+            parts['opening_avatar_enabled'] = raw_flag in ('on', 'true', '1', 'yes')
+        return parts, None, (audio_suffix, recording, audio_name)
     if not photo or not recording:
         raise ValueError('请同时上传一张人物图片和一段录音。')
     if photo_suffix not in IMAGE_FORMATS or len(photo) > MAX_IMAGE_BYTES:

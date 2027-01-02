@@ -1164,12 +1164,26 @@ function revokePersonDraftSample(form) {
 function canResumeSavedVoice(person, choice) {
   const voice = person?.voiceTraining;
   if (choice.provider === 'aliyun') {
-    return voice?.aliyunClone?.resuming && voice.aliyunClone.model === choice.model;
+    if (voice?.aliyunClone?.resuming && voice.aliyunClone.model === choice.model) return true;
+    return Boolean(voice?.aliyunClone?.started && ['failed', 'paused'].includes(voice?.state)
+      && (!voice.aliyunClone.model || voice.aliyunClone.model === choice.model));
   }
   if (choice.provider === 'volcengine') {
+    if (voice?.volcengineClone?.resuming && (!voice.volcengineClone.model || voice.volcengineClone.model === choice.model)) return true;
+    if (voice?.volcengineClone?.started && ['failed', 'paused'].includes(voice?.state)
+      && (!voice.volcengineClone.model || voice.volcengineClone.model === choice.model)) return true;
     return voice?.canQuery && voice.attemptProvider === 'volcengine' && (!voice.attemptModel || voice.attemptModel === choice.model);
   }
   return voice?.canQuery && voice.attemptProvider === choice.provider;
+}
+function hasPendingNewRecording(form) {
+  if (!form?.elements?.id?.value) return false;
+  const draft = personVoiceDrafts.get(form);
+  if (!draft) return false;
+  const localFile = personVoiceFile(form);
+  if (!localFile) return false;
+  const choice = personVoiceChoice(form);
+  return draft.clonedFiles?.get(choice.key) !== localFile;
 }
 function paintPersonVoice(form) {
   const draft = personVoiceDrafts.get(form);
@@ -1180,12 +1194,15 @@ function paintPersonVoice(form) {
   const binding = currentPersonVoice(form, key);
   const status = draft.attempts.get(key);
   const legacy = person?.voiceTraining;
-  const canResume = status?.resumable || canResumeSavedVoice(person, choice);
+  const localFile = personVoiceFile(form);
+  const pendingReclone = hasPendingNewRecording(form);
+  const canResume = status?.resumable || (!localFile && canResumeSavedVoice(person, choice));
   const reference = provider === 'aliyun' ? legacy?.aliyunClone
     : provider === 'minimax' ? legacy?.minimaxSwitch
     : provider === 'volcengine' ? legacy?.volcengineClone : null;
-  const hasSample = personVoiceFile(form) || legacy?.hasSample || reference?.hasSample;
+  const hasSample = localFile || legacy?.hasSample || reference?.hasSample;
   const legacyActive = activeVoiceStates.includes(legacy?.state);
+  const legacySwitchIssue = Boolean(legacy?.switching && ['failed', 'paused'].includes(legacy?.state) && !legacyActive);
   const working = Boolean(draft.active || legacyActive);
   const configured = provider === 'volcengine' && person
     ? person.volcengineCloneConfigured
@@ -1209,14 +1226,18 @@ function paintPersonVoice(form) {
     generate.textContent = '用当前' + (voicePlatforms[reference?.boundProvider] || '') + '音色生成参考录音';
   }
   const output = form.querySelector('#person-voice-status');
-  output.className = ['failed', 'paused'].includes(status?.state) && !working ? 'inline-error' : 'form-help';
+  const showError = !working && (['failed', 'paused'].includes(status?.state) || (!pendingReclone && legacySwitchIssue));
+  output.className = showError ? 'inline-error' : 'form-help';
   output.textContent = draft.active
     ? (status?.id === draft.active.id ? status.message : '正在复刻' + voicePlatforms[draft.active.provider] + '音色…')
-    : legacyActive ? legacy.message || '正在处理音色复刻…'
-    : status?.message || (canResume ? legacy?.message || '点击「复刻」继续处理上次的请求。' : '')
+    : legacyActive ? legacy.message || '正在后台复刻新音色…'
+    : pendingReclone
+      ? (configured ? '已选新录音：点击底部「保存人物资料」后将在后台自动复刻音色，也可先点「复刻」立即测试。'
+        : '请先到工作台设置配置' + voicePlatforms[provider] + '。')
+    : status?.message || (legacySwitchIssue ? (legacy?.message || '上次后台复刻未完成，可点「复刻」重试或重新更换录音。') : '')
+      || (canResume ? legacy?.message || '点击「复刻」继续处理上次的请求。' : '')
       || (!configured ? '请先到工作台设置配置' + voicePlatforms[provider] + '。'
       : !hasSample ? voiceMissingSampleNotice(reference, voicePlatforms[provider]) : '');
-  const localFile = personVoiceFile(form);
   if (localFile !== draft.sampleFile) {
     if (draft.sampleUrl) URL.revokeObjectURL(draft.sampleUrl);
     draft.sampleFile = localFile || null;
@@ -1246,26 +1267,60 @@ function paintPersonVoice(form) {
   if (note) {
     if (localFile) {
       note.hidden = false;
-      note.textContent = '原录音 · ' + localFile.name;
+      note.textContent = pendingReclone
+        ? '已选新录音 · ' + localFile.name + '（点「保存人物资料」后将后台自动复刻）'
+        : '新录音已复刻 · ' + localFile.name + '（点「保存人物资料」生效）';
     } else if (sampleSrc) {
       note.hidden = false;
-      note.textContent = reference?.hasStagedSample ? '当前参考原录音' : '当前已保存的原录音';
+      note.textContent = reference?.hasStagedSample
+        ? (legacyActive ? '正在用这段新录音后台复刻…' : '当前待复刻的新录音')
+        : '当前已保存的原录音';
     } else {
       note.hidden = true;
       note.textContent = '';
     }
   }
+  const previewBtn = form.querySelector('#generate-voice-preview');
+  const previewStaleNote = form.querySelector('#voice-preview-stale-note');
+  if (previewBtn && previewStaleNote) {
+    if (legacyActive) {
+      previewBtn.disabled = true;
+      previewStaleNote.className = 'form-help person-voice-stale-note';
+      previewStaleNote.textContent = '新录音正在后台复刻中，复刻完成后即可试听新音色。';
+      previewStaleNote.hidden = false;
+    } else if (pendingReclone) {
+      previewBtn.disabled = false;
+      previewStaleNote.className = 'inline-error person-voice-stale-note';
+      previewStaleNote.textContent = '提示：当前试听使用的是已保存的旧音色；如需试听新录音效果，请先点击底部「保存人物资料」等待后台复刻完成后再试听。';
+      previewStaleNote.hidden = false;
+    } else if (draft.results.size > 0) {
+      previewBtn.disabled = false;
+      previewStaleNote.className = 'inline-error person-voice-stale-note';
+      previewStaleNote.textContent = '提示：新复刻的音色尚未保存，当前试听的仍是旧音色；请先点击底部「保存人物资料」后再试听新音色。';
+      previewStaleNote.hidden = false;
+    } else {
+      previewBtn.disabled = false;
+      previewStaleNote.textContent = '';
+      previewStaleNote.hidden = true;
+    }
+  }
   const missing = !form.elements.name.value.trim() ||
     (form.elements.photo && (!form.elements.photo.files.length || !form.elements.recording.files.length));
-  form.querySelector('[type=submit]').disabled = Boolean(!binding || working || draft.saving || missing);
-  form.querySelector('#person-save-help').textContent = working ? '复刻完成后可以保存。'
+  const blockedByPending = pendingReclone && !configured;
+  form.querySelector('[type=submit]').disabled = Boolean((!binding && !pendingReclone) || blockedByPending || working || draft.saving || missing);
+  form.querySelector('#person-save-help').textContent = working ? '音色复刻进行中，完成后可继续编辑。'
+    : blockedByPending ? '请先到工作台设置配置' + voicePlatforms[provider] + '后再保存。'
+    : pendingReclone ? '点击「保存人物资料」后将自动在后台用新录音复刻音色。'
     : !binding ? '请先完成当前平台的音色复刻。'
     : missing ? '请补齐人物名称、图片和录音。' : '';
 }
-function setPersonVoiceResult(form, result) {
+function setPersonVoiceResult(form, result, requestFile = null) {
   const draft = personVoiceDrafts.get(form);
   draft.attempts.set(result.key, result);
-  if (result.voice) draft.results.set(result.key, result);
+  if (result.voice) {
+    draft.results.set(result.key, result);
+    if (requestFile) draft.clonedFiles.set(result.key, requestFile);
+  }
   if (!activeVoiceStates.includes(result.state)) draft.active = null;
   paintPersonVoice(form);
 }
@@ -1301,7 +1356,7 @@ async function trackPersonVoice(form, request) {
         result = await api(path);
       }
       if (!form.isConnected) return;
-      setPersonVoiceResult(form, result);
+      setPersonVoiceResult(form, result, request.file || null);
     } catch (error) {
       if (!form.isConnected) return;
       if (error.status && error.status < 500 && error.status !== 429) {
@@ -1334,8 +1389,9 @@ async function startPersonVoice(button) {
   const person = state.config.people.find(item => item.id === personId);
   const existing = Boolean(currentPersonVoice(form, target.key));
   const last = draft.attempts.get(target.key);
-  if (last?.resumable) return trackPersonVoice(form, {...target, id:last.id, resume:true});
-  if (canResumeSavedVoice(person, target)) {
+  const pickedFile = personVoiceFile(form);
+  if (last?.resumable && !pickedFile) return trackPersonVoice(form, {...target, id:last.id, resume:true});
+  if (!pickedFile && canResumeSavedVoice(person, target)) {
     await busy(button, async () => {
       const result = await api('/api/people/' + encodeURIComponent(personId) + '/voice-training', {
         provider:target.provider, model:target.model, retrain:Boolean(person.voiceTraining.hasReplacement),
@@ -1914,11 +1970,12 @@ function personEditor() {
                   <button type="button" class="secondary" data-action="start-voice-training">复刻</button>
                 </div>
                 <p id="person-voice-status" class="form-help" role="status"></p>
-                <audio id="person-clone-demo" controls preload="none" aria-label="试听原录音" hidden></audio>
+                <audio id="person-clone-demo" controls preload="metadata" aria-label="试听原录音" hidden></audio>
                 <p id="person-selected-recording" class="form-help" hidden></p>
               </div>
               ${p?`<details id="voice-preview" class="form-group" ${p.speaker?'':'hidden'}>
                 <summary class="field-label">试听音色</summary>
+                <p id="voice-preview-stale-note" class="form-help person-voice-stale-note" role="status" hidden></p>
                 <label class="field-label" for="voice-preview-text">试听文案 <span class="optional">选填</span></label>
                 <textarea id="voice-preview-text" maxlength="200" placeholder="留空会用人物名生成一段约 10 秒的自我介绍。"></textarea>
                 <p class="form-help">使用当前绑定的 <span id="voice-preview-platform">${E(voicePreviewPlatformText(p))}</span> 音色，按平台规则计费。</p>
@@ -2131,7 +2188,7 @@ function syncPersonVoice(form) {
 function bindPerson() {
   const form = $('#person-form');
   if (!form) return;
-  const draft = {results:new Map(), attempts:new Map(), active:null, saving:false, sampleFile:null, sampleUrl:''};
+  const draft = {results:new Map(), attempts:new Map(), clonedFiles:new Map(), active:null, saving:false, sampleFile:null, sampleUrl:''};
   personVoiceDrafts.set(form, draft);
   const dialogRoot = form.closest('.person-editor-dialog') || form;
   const scrollArea = dialogRoot.querySelector('.person-modal-content');
@@ -2287,6 +2344,7 @@ function bindPerson() {
   }, { once: true });
   form.querySelector('#person-voice-file')?.addEventListener('change', () => {
     paintPersonVoice(form);
+    if (typeof form._refreshOpeningPreview === 'function') form._refreshOpeningPreview();
   });
   const portraitBtn = form.querySelector('[data-action="replace-person-portrait"]');
   const portraitInput = form.querySelector('#person-portrait-replace');
@@ -2437,7 +2495,8 @@ function bindPerson() {
     const provider = form.elements.person_voice_provider?.value || (p ? personVoicePlatform(p) : state.config.voice.provider);
     const activeSpeakerField = form.querySelector(`[data-person-platform="${provider}"] input[name="speaker"]`);
     const formSpeaker = String(activeSpeakerField?.value || '').trim();
-    const hasVoice = Boolean(formSpeaker || p?.speaker || draft.results.size > 0);
+    const pendingReclone = hasPendingNewRecording(form);
+    const hasVoice = Boolean(formSpeaker || p?.speaker || draft.results.size > 0 || pendingReclone);
     if (!hasVoice) return { enabled: true, hasHook: true, hasVoice: false, willRender: false, willReuse: false, est, reason: '' };
     if (p) {
       const oa = p.openingAsset || {};
@@ -2448,7 +2507,8 @@ function bindPerson() {
       const curModel = curProvider === 'aliyun' ? String(form.elements.person_aliyun_model?.value || '') : curProvider === 'volcengine' ? String(form.elements.person_volcengine_model?.value || '') : '';
       const prevModel = prevProvider === 'aliyun' ? String(p.aliyun_model || state.config.voice.aliyunModel || '') : prevProvider === 'volcengine' ? String(personVolcengineModel(p) || '') : '';
       const sameVoice = (
-        draft.results.size === 0
+        !pendingReclone
+        && draft.results.size === 0
         && curProvider === prevProvider
         && curModel === prevModel
         && (!formSpeaker || formSpeaker === (p.speaker || ''))
@@ -2463,7 +2523,9 @@ function bindPerson() {
         return { enabled: true, hasHook: true, hasVoice: true, willRender: false, willReuse: false, isRendering: true, est, reason: '' };
       }
       let reason = '已开启开场数字人，保存后将开始后台渲染默认开场视频。';
-      if (p.opening_avatar_enabled === false) {
+      if (pendingReclone) {
+        reason = '更换了新录音，保存后将先在后台自动复刻音色，复刻完成后再自动重新渲染开场数字人视频。';
+      } else if (p.opening_avatar_enabled === false) {
         reason = '已重新开启开场数字人（尚无匹配当前钩子的已保存视频），保存后将开始后台渲染。';
       } else if (rawTemplate !== String(p.opening_hook_text || '')) {
         reason = '更换了开场钩子，保存后将在后台重新渲染对应的开场数字人视频。';
@@ -2705,6 +2767,33 @@ function bindPerson() {
       musicSelect.focus();
       return;
     }
+    const pendingReclone = hasPendingNewRecording(form);
+    const localRecloneFile = pendingReclone ? personVoiceFile(form) : null;
+    let voiceSlotChoice = null;
+    if (pendingReclone) {
+      const target = personVoiceChoice(form);
+      const person = editing();
+      if (target.provider === 'volcengine' && (person?.voiceCloneMode || state.config.connection.cloneMode) !== 'postpaid') {
+        voiceSlotChoice = await new Promise(resolve => {
+          let settled = false;
+          showVoiceSlots(button, {
+            personId: person?.id,
+            submit: async (slot, overwrite) => {
+              settled = true;
+              resolve({ slot, overwrite });
+            },
+          }).then(() => {
+            const dlg = document.querySelector('dialog.management-dialog[open]');
+            if (dlg) {
+              dlg.addEventListener('close', () => { if (!settled) resolve(null); }, { once: true });
+            } else if (!settled) {
+              resolve(null);
+            }
+          });
+        });
+        if (!voiceSlotChoice) return;
+      }
+    }
     const renderPlan = evaluateOpeningRenderNeed();
     if (renderPlan.willRender) {
       const ok = await confirmOpeningRenderCost({
@@ -2729,7 +2818,15 @@ function bindPerson() {
         draft.saving = true;
         paintPersonVoice(form);
         let saveRes;
-        if (data.has('id')) {
+        if (data.has('id') && pendingReclone && localRecloneFile) {
+          data.set('default', form.elements.default.checked ? 'on' : '');
+          data.set('recording', localRecloneFile, localRecloneFile.name);
+          if (voiceSlotChoice) {
+            if (voiceSlotChoice.slot) data.set('voice_slot', voiceSlotChoice.slot);
+            if (voiceSlotChoice.overwrite) data.set('voice_overwrite', 'true');
+          }
+          saveRes = await api('/api/people', undefined, { method: 'POST', body: data });
+        } else if (data.has('id')) {
           saveRes = await api('/api/people', {
             ...Object.fromEntries(data),
             default: form.elements.default.checked,
@@ -2745,7 +2842,11 @@ function bindPerson() {
         await refresh(false, true);
         if (route === 'people') renderPeople();
         scheduleOpeningPrebakePoll();
-        if (saveRes?.openingAsset?.enqueued) {
+        if (saveRes?.voiceRecloning) {
+          notify(saveRes?.willPrebakeAfterClone
+            ? '人物资料已保存，新录音正在后台复刻音色，完成后将自动渲染开场视频'
+            : '人物资料已保存，新录音正在后台复刻音色');
+        } else if (saveRes?.openingAsset?.enqueued) {
           notify('人物资料已保存，正在后台渲染默认开场视频');
         } else if (saveRes?.openingAsset?.reused) {
           notify('人物资料已保存，已直接复用此前缓存的开场数字人视频');

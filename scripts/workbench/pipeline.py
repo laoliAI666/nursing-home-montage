@@ -1530,11 +1530,52 @@ class Pipeline:
                         note = f"检测到工作台已更新（v{upgraded['fromVersion']} → v{upgraded['toVersion']}），重试时已切换至新版引擎继续断点制作"
                         self.app.queue.report(ident, lease, PHASE[step], 'running', note)
                         self.app.event(row['taskId'], note)
-                if step == 'voice' and not self.invoke_override and hasattr(self.app, 'opening_prebake'):
-                    pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
-                    if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):
-                        self.app.queue.report(ident, lease, PHASE[step], 'running', '检查并等待数字人开场预渲染视频就绪')
-                        self.app.opening_prebake.wait_until_ready(str(pre_cfg['personId']), str(pre_cfg['fingerprint']), timeout=900)
+                if step == 'voice' and not self.invoke_override:
+                    plan_doc = self.read(job / 'plan.json', {})
+                    plan_person = str(plan_doc.get('person') or task.get('person') or '').strip()
+                    if plan_person and hasattr(self.app, 'voice_training'):
+                        if self.app.voice_training.active(plan_person):
+                            self.app.queue.report(ident, lease, PHASE[step], 'running', '等待数字人新录音后台复刻完成')
+                        settled = self.app.voice_training.wait_until_settled(plan_person, timeout=300)
+                        if settled.get('waited') and hasattr(self.app, 'opening_prebake'):
+                            pre_cfg = (plan_doc.get('settings') or {}).get('prebaked_opening')
+                            if isinstance(pre_cfg, dict) and pre_cfg.get('personId') == plan_person:
+                                cfg_now = self.app.pc.load()
+                                p_now = cfg_now.get('people', {}).get(plan_person)
+                                if p_now:
+                                    from person_hooks import inspect_person_opening_state
+                                    fresh_oa = inspect_person_opening_state(
+                                        cfg_now,
+                                        p_now,
+                                        montage_dir=self.app.pc.directory().resolve(),
+                                        skill_dir=self.app.skill.resolve(),
+                                    )
+                                    new_fp = fresh_oa.get('fingerprint')
+                                    if new_fp and new_fp != pre_cfg.get('fingerprint'):
+                                        self.app.opening_prebake.enqueue_if_needed(plan_person)
+                                        self.app.queue.report(ident, lease, PHASE[step], 'running', '新音色已就绪，等待开场数字人视频同步更新')
+                                        waited_oa = self.app.opening_prebake.wait_until_ready(plan_person, new_fp, timeout=900)
+                                        pre_cfg['fingerprint'] = new_fp
+                                        if waited_oa and waited_oa.get('dir'):
+                                            pre_cfg['assetDir'] = str(Path(waited_oa['dir']).resolve())
+                                        elif fresh_oa.get('dir'):
+                                            pre_cfg['assetDir'] = str(Path(fresh_oa['dir']).resolve())
+                                        if waited_oa and isinstance(waited_oa.get('manifest'), dict):
+                                            man = waited_oa['manifest']
+                                            if man.get('spokenText'):
+                                                pre_cfg['spokenText'] = str(man['spokenText'])
+                                            if man.get('subtitleText'):
+                                                pre_cfg['subtitleText'] = str(man['subtitleText'])
+                                            if man.get('durationSeconds') is not None:
+                                                pre_cfg['durationSeconds'] = man['durationSeconds']
+                                        self.write(job / 'plan.json', plan_doc)
+                                        journal['plan'] = fingerprint(job / 'plan.json')
+                                        self.write(journal_path, journal)
+                    if hasattr(self.app, 'opening_prebake'):
+                        pre_cfg = (self.read(job / 'plan.json', {}).get('settings') or {}).get('prebaked_opening')
+                        if isinstance(pre_cfg, dict) and pre_cfg.get('personId') and pre_cfg.get('fingerprint'):
+                            self.app.queue.report(ident, lease, PHASE[step], 'running', '检查并等待数字人开场预渲染视频就绪')
+                            self.app.opening_prebake.wait_until_ready(str(pre_cfg['personId']), str(pre_cfg['fingerprint']), timeout=900)
                 avatar_slot = (
                     None
                     if (step != 'avatars' or self._avatars_cached_locally(job))

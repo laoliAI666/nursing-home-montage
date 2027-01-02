@@ -1,8 +1,10 @@
 """Background voice registration and polling for the local workbench."""
 import base64
 import json
+import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -28,6 +30,20 @@ BOUND_VOICE_SAMPLE_TEXT = (
     '大家好，今天带大家实地看看这家养老公寓的居住环境、日常餐饮和专业照护服务。'
     '这里阳光充足，房间宽敞安静，院子里有散步花园和活动室，长辈住在这里既舒心又安心。'
 )
+
+
+def _ensure_group_readable(path: Path) -> None:
+    if os.name == 'nt':
+        return
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return
+    if not (mode & stat.S_IRGRP):
+        try:
+            os.chmod(path, mode | stat.S_IRGRP)
+        except OSError:
+            pass
 
 
 def managed_postpaid(person, record):
@@ -251,17 +267,25 @@ class VoiceTraining:
             }
         volc_sample = self.pc.asset_path(record.get('volcengineSample'))
         volc_staged = bool(volc_sample and volc_sample.is_file())
-        volc_can_upload = state_name not in ACTIVE and not ali_resuming and (not can_query or needs_slot)
+        volc_started = switching and record.get('provider') == 'volcengine' and phase != 'ready'
+        volc_resuming = volc_started and phase in ('submitted', 'submission_unknown')
+        volc_can_upload = state_name not in ACTIVE and not ali_resuming and not volc_resuming and (not can_query or needs_slot or volc_started)
         volcengine_clone = {
+            'started': volc_started,
+            'model': record.get('model') if volc_started else None,
+            'resuming': volc_resuming,
             'hasSample': has_sample or volc_staged,
             'hasStagedSample': volc_staged,
             'sampleVersion': self._file_version(volc_sample) if volc_staged else sample_version,
             'canUpload': volc_can_upload,
+            'canStart': state_name not in ACTIVE and (not can_query or needs_slot or volc_started),
             'canGenerateFromBound': bool(bound and volc_can_upload and bound_configured),
             'boundProvider': bound_provider,
         }
         return {
             'state': state_name,
+            'active': state_name in ACTIVE,
+            'switching': switching,
             'message': permission_message(http_status, record) if needs_permission else message,
             'hasSample': has_sample,
             'sampleVersion': sample_version,
@@ -285,6 +309,159 @@ class VoiceTraining:
 
     def active(self, ident):
         return self.read(self.path(ident), {}).get('workbench', {}).get('state') in ACTIVE
+
+    def wait_until_settled(self, ident, *, timeout=300):
+        """Wait for any in-progress background voice clone for ident to settle.
+
+        Raises ValueError if the background reclone failed, paused, or timed out so
+        production never silently synthesizes narration with an outdated voice.
+        """
+        if not ident or not re.fullmatch(PERSON_ID, str(ident)):
+            return {'waited': False, 'status': 'ready'}
+        path = self.path(ident)
+        waited = False
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while True:
+            record = self.read(path, {})
+            wb = record.get('workbench') or {}
+            state = wb.get('state')
+            if state in ACTIVE:
+                waited = True
+                if time.monotonic() >= deadline:
+                    raise ValueError('数字人新录音后台复刻等待超时，请先在「我的数字人」确认复刻完成后再重试。')
+                try:
+                    self.tick()
+                except Exception:
+                    pass
+                time.sleep(1.0)
+                continue
+            switching = bool(record.get('previousBinding'))
+            if switching and state in ('failed', 'paused'):
+                cfg = self.pc.load()
+                person = cfg.get('people', {}).get(ident, {})
+                name = person.get('name') or ident
+                reason = wb.get('message') or '后台音色复刻未完成'
+                raise ValueError(f'数字人「{name}」的新录音复刻未完成：{reason}。请先在「我的数字人」重试或重新更换录音后再制作。')
+            return {'waited': waited, 'status': state or 'ready'}
+
+    def prepare_background_reclone(self, ident, provider, model, filename, data, *, slot=None, overwrite=False):
+        """Validate & normalize an uploaded recording outside the state lock for background reclone."""
+        if provider not in ('aliyun', 'minimax', 'volcengine'):
+            raise ValueError('请选择支持的语音平台。')
+        suffix = Path(filename or '').suffix.lower()
+        if suffix not in AUDIO_FORMATS or not 0 < len(data or b'') <= MAX_AUDIO_BYTES:
+            raise ValueError('请选择不超过 10 MB 的 WAV、MP3、M4A、AAC、FLAC 或 OGG 录音。')
+        cfg, person = self.load_person(ident)
+        if self.active(ident):
+            raise ValueError('音色复刻进行中，请等当前复刻完成后再更换录音。')
+        connection = person.get('connection') or 'main'
+        if provider == 'aliyun':
+            conn = cfg['connections'].get('aliyun', {})
+            if not self.pc.connection_keys(conn)[0]:
+                raise ValueError('请先在设置保存阿里百炼 API Key。')
+            workspace = aliyun_voice.workspace_id(conn.get('workspace'))
+            resolved_model = aliyun_voice.model_id(
+                model or person.get('aliyun_model')
+                or cfg.get('settings', {}).get('aliyun_model', aliyun_voice.DEFAULT_MODEL)
+            )
+            identity = {'workspace': workspace}
+        elif provider == 'minimax':
+            conn = cfg['connections'].get('minimax', {})
+            if not self.pc.connection_keys(conn)[0]:
+                raise ValueError('请先在语音合成与复刻设置保存 MiniMax API Key。')
+            resolved_model = None
+            identity = {'speaker_id': 'montage-' + uuid.uuid4().hex}
+        else:
+            conn = cfg['connections'].get(connection, {})
+            if not self.pc.connection_keys(conn)[0]:
+                raise ValueError('请先在语音合成与复刻设置保存火山 API Key。')
+            resolved_model = volcengine_voice.model_id(model or volcengine_voice.person_model(person, cfg))
+            mode = conn.get('clone_mode') or self.default_mode
+            if mode == 'postpaid':
+                identity = self.reserve(cfg, person, conn)
+            else:
+                slots = self.available_slots(ident, conn.get('voice_project', 'default'))
+                identity = self.select_slot(cfg, ident, slots, slot or None, bool(overwrite))
+
+        staging_dir = Path(tempfile.mkdtemp(prefix='voice-reclone-', dir=self.app.data))
+        try:
+            source = staging_dir / ('upload' + suffix)
+            source.write_bytes(data)
+            uploaded = staging_dir / 'sample.wav'
+            self.normalize_sample(source, uploaded)
+            if provider == 'aliyun':
+                # Synchronously verify Aliyun 5-60s duration constraint before accepting save.
+                aliyun_voice.sample_audio(uploaded)
+            return {
+                'staging_dir': staging_dir,
+                'sample_path': uploaded,
+                'provider': provider,
+                'model': resolved_model,
+                'connection': connection,
+                'identity': identity,
+            }
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+    def commit_background_reclone(self, cfg, person, staged):
+        """Move normalized sample into person folder and enqueue background clone inside a transaction."""
+        ident = person['id']
+        if self.active(ident):
+            raise ValueError('音色复刻进行中，请等当前复刻完成后再更换录音。')
+        folder = self.folder(ident)
+        folder.mkdir(parents=True, exist_ok=True)
+        destination = folder / ('sample-' + uuid.uuid4().hex[:12] + '.wav')
+        shutil.move(str(staged['sample_path']), str(destination))
+        _ensure_group_readable(destination)
+        relative_sample = str(destination.relative_to(self.pc.directory().resolve()))
+        provider = staged['provider']
+        model = staged['model']
+        identity = staged['identity']
+        prior = voice_binding(person) if person.get('speaker') else None
+        now = time.time()
+        try:
+            if not prior:
+                person['sample'] = relative_sample
+                person.pop('sample_source', None)
+            if provider == 'aliyun':
+                record = {
+                    'provider': 'aliyun',
+                    'model': model,
+                    'workspace': identity['workspace'],
+                    'phase': 'workbench_queued',
+                    'prefix': 'wb' + uuid.uuid4().hex[:8],
+                    'aliyunSample': relative_sample,
+                    'workbench': {'state': 'queued', 'nextAt': now, 'until': now + 600,
+                                  'message': '等待后台提交阿里百炼复刻'},
+                }
+            elif provider == 'minimax':
+                record = {
+                    'provider': 'minimax',
+                    'phase': 'workbench_queued',
+                    'speaker_id': identity['speaker_id'],
+                    'minimaxSample': relative_sample,
+                    'workbench': {'state': 'queued', 'nextAt': now, 'until': now + 600,
+                                  'message': '等待后台提交 MiniMax 复刻'},
+                }
+            else:
+                record = {
+                    **identity,
+                    'provider': 'volcengine',
+                    'model': model,
+                    'phase': 'workbench_queued',
+                    'connection': staged['connection'],
+                    'volcengineSample': relative_sample,
+                    'workbench': {'state': 'queued', 'nextAt': now, 'until': now + 600,
+                                  'message': '等待后台提交火山语音复刻'},
+                }
+            if prior:
+                record['previousBinding'] = prior
+            self.write(self.path(ident), record)
+            return destination
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
 
     def load_person(self, ident, *, draft=False):
         self.folder(ident)
@@ -669,6 +846,24 @@ class VoiceTraining:
                 return self.start_aliyun(cfg, person, path, record, model)
             if configured == 'minimax' and can_replace_with_minimax(person) and slots is None:
                 return self.start_minimax_switch(cfg, person, path, record)
+            if (configured == 'volcengine' and record.get('provider') == 'volcengine'
+                    and record.get('previousBinding') and record.get('phase') != 'ready'):
+                if not matches_binding(person, record['previousBinding']):
+                    raise ValueError('人物音色已变化，请检查当前绑定。')
+                connection = cfg['connections'].get(person.get('connection'), {})
+                if not self.pc.connection_keys(connection)[0]:
+                    raise ValueError('请先在语音合成与复刻设置保存火山 API Key。')
+                phase = record.get('phase')
+                resume = phase in ('submission_unknown', 'submitted') and record.get('workbench', {}).get('state') == 'paused'
+                if phase == 'retryable' or phase in UNSENT:
+                    self.sample({'sample': record.get('volcengineSample') or person.get('sample')})
+                    record['phase'] = 'workbench_queued'
+                    resume = False
+                now = time.time()
+                record['workbench'] = {'state': 'queued', 'nextAt': now, 'until': now + 600, 'resume': resume,
+                                       'message': '等待重新提交火山语音复刻' if record['phase'] in UNSENT else '正在恢复火山语音复刻'}
+                self.write(path, record)
+                return self.public(person)
             if person.get('speaker') and not self.public(person)['canQuery']:
                 return self.public(person)
             connection = cfg['connections'].get(person.get('connection'), {})
@@ -831,7 +1026,7 @@ class VoiceTraining:
                 if identity['speaker_id'] != 'custom_speaker_id' and time.time() - record.get('slotCheckedAt', 0) > 60:
                     self.check_slot(path, record, ticket, identity, key)
                     return
-                sample = person
+                sample = {'sample': record['volcengineSample']} if record.get('volcengineSample') else person
                 if record.get('retraining'):
                     reply = voice_clone.call('get_voice', identity, key, base_url=base_url)
                     status = reply.get('status')
@@ -979,6 +1174,7 @@ class VoiceTraining:
                 return
 
     def bind(self, ident, path, record, ticket, identity):
+        should_prebake = False
         with self.app.transaction():
             if self.read(path, {}).get('workbench', {}).get('ticket') != ticket:
                 return
@@ -992,9 +1188,11 @@ class VoiceTraining:
             cfg, person = self.load_person(ident)
             if record.get('retraining'):
                 person['sample'] = record['replacementSample']
+                person.pop('sample_source', None)
                 self.pc.write(self.pc.directory() / 'project.json', cfg)
                 for field in ('retraining', 'replacementSample', 'previousVoice'):
                     record.pop(field, None)
+                should_prebake = True
                 message = '重练完成，继续使用原来的音色 ID。'
             elif record.get('provider') == 'aliyun':
                 voice_id = identity['speaker_id']
@@ -1006,17 +1204,21 @@ class VoiceTraining:
                     person['voice_profiles'] = voice_profiles(person)
                     person.update(speaker=voice_id, custom_speaker_id=None, status='ready', voice_provider='aliyun',
                                   aliyun_model=record['model'], aliyun_workspace=record['workspace'])
+                    person.pop('volcengine_model', None)
+                    person['voice_profiles'] = voice_profiles(person)
                     from voice_dialects import supported_dialects
                     if person.get('voice_dialect') and person['voice_dialect'] not in supported_dialects('aliyun', record['model']):
                         person.pop('voice_dialect', None)
                     if record.get('aliyunSample'):
                         person['sample'] = record['aliyunSample']
+                        person.pop('sample_source', None)
                     cfg['default_person'] = cfg.get('default_person') or ident
                     self.pc.write(self.pc.directory() / 'project.json', cfg)
+                    should_prebake = True
                 record.pop('previousBinding', None)
                 record.pop('aliyunSample', None)
-                message = '阿里百炼复刻完成，已绑定音色'
-            elif record.get('previousBinding'):
+                message = '阿里百炼复刻完成，已绑定新音色'
+            elif record.get('previousBinding') and record.get('provider') == 'minimax':
                 voice_id = identity['speaker_id']
                 if person.get('voice_provider') != 'minimax' or person.get('speaker') != voice_id:
                     if not matches_binding(person, record['previousBinding']):
@@ -1026,16 +1228,53 @@ class VoiceTraining:
                     person.update(speaker=voice_id, custom_speaker_id=None, status='ready', voice_provider='minimax')
                     person.pop('aliyun_model', None)
                     person.pop('aliyun_workspace', None)
+                    person.pop('volcengine_model', None)
+                    person['voice_profiles'] = voice_profiles(person)
                     from voice_dialects import supported_dialects
                     mm_model = cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd')
                     if person.get('voice_dialect') and person['voice_dialect'] not in supported_dialects('minimax', mm_model):
                         person.pop('voice_dialect', None)
                     if record.get('minimaxSample'):
                         person['sample'] = record['minimaxSample']
+                        person.pop('sample_source', None)
                     self.pc.write(self.pc.directory() / 'project.json', cfg)
+                    should_prebake = True
                 record.pop('previousBinding', None)
                 record.pop('minimaxSample', None)
                 message = 'MiniMax 复刻完成，已切换为新音色'
+            elif record.get('previousBinding') and record.get('provider') == 'volcengine':
+                if not matches_binding(person, record['previousBinding']):
+                    self.finish(path, record, ticket, 'failed', '人物音色已变化，请检查当前绑定。')
+                    return
+                owner = cfg['people'].get(record.get('slotOwner'))
+                if owner and owner['id'] != ident and owner.get('speaker') == identity['speaker_id']:
+                    for pkey in list(owner.get('voice_profiles') or {}):
+                        if is_volcengine_profile_key(pkey) and owner['voice_profiles'][pkey].get('speaker') == identity['speaker_id']:
+                            owner['voice_profiles'].pop(pkey, None)
+                    owner.update(speaker=None, custom_speaker_id=None, status='needs_voice')
+                    owner.pop('voice_provider', None)
+                    owner.pop('volcengine_model', None)
+                    old_path = self.path(owner['id'])
+                    self.write(old_path, {'phase': 'retryable', 'workbench': {'state': 'failed',
+                       'message': '原槽位已转给其他人物，上传录音后可以重新复刻。'}})
+                person['voice_profiles'] = voice_profiles(person)
+                bound_model = record.get('model') or volcengine_voice.LEGACY_MODEL
+                person.update(speaker=identity['speaker_id'], custom_speaker_id=identity.get('custom_speaker_id'),
+                              status='ready', voice_provider='volcengine', volcengine_model=bound_model)
+                person.pop('aliyun_model', None)
+                person.pop('aliyun_workspace', None)
+                person['voice_profiles'] = voice_profiles(person)
+                from voice_dialects import supported_dialects
+                if person.get('voice_dialect') and person['voice_dialect'] not in supported_dialects('volcengine', bound_model):
+                    person.pop('voice_dialect', None)
+                if record.get('volcengineSample'):
+                    person['sample'] = record['volcengineSample']
+                    person.pop('sample_source', None)
+                self.pc.write(self.pc.directory() / 'project.json', cfg)
+                should_prebake = True
+                record.pop('previousBinding', None)
+                record.pop('volcengineSample', None)
+                message = '火山语音复刻完成，已切换为新音色'
             else:
                 if not person.get('speaker') and (record.get('slotOwner') or record.get('provider') == 'minimax' or record.get('model')):
                     owner = cfg['people'].get(record.get('slotOwner'))
@@ -1058,16 +1297,28 @@ class VoiceTraining:
                     else:
                         bound_model = cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd') if bound_provider == 'minimax' else None
                         person.pop('volcengine_model', None)
+                    person['voice_profiles'] = voice_profiles(person)
                     from voice_dialects import supported_dialects
                     if person.get('voice_dialect') and person['voice_dialect'] not in supported_dialects(bound_provider, bound_model):
                         person.pop('voice_dialect', None)
+                    if record.get('volcengineSample'):
+                        person['sample'] = record['volcengineSample']
+                        person.pop('sample_source', None)
                     cfg['default_person'] = cfg.get('default_person') or ident
                     self.pc.write(self.pc.directory() / 'project.json', cfg)
+                    should_prebake = True
                 elif not person.get('speaker'):
                     self.app.people.bind(ident, identity['speaker_id'], identity.get('custom_speaker_id'))
+                    should_prebake = True
+                record.pop('volcengineSample', None)
                 message = '复刻完成，音色 ID 已自动填写'
             record['phase'] = 'ready'
             self.finish(path, record, ticket, 'ready', message)
+        if should_prebake and hasattr(self.app, 'opening_prebake'):
+            try:
+                self.app.opening_prebake.enqueue_if_needed(ident)
+            except Exception:
+                pass
 
     def finish(self, path, record, ticket, state, message, delay=0):
         with self.app.transaction():

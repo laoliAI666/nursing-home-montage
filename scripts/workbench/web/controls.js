@@ -3,6 +3,7 @@
 paths.search='<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>';
 paths['chevron-down']='<path d="m6 9 6 6 6-6"/>';
 paths.pause='<path d="M9 5v14M15 5v14"/>';
+paths.spinner='<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
 paths.volume='<path d="m11 5-6 4H2v6h3l6 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/>';
 paths.muted='<path d="m11 5-6 4H2v6h3l6 4zM16 9l5 6M21 9l-5 6"/>';
 const styledSelects=new WeakMap(),styledAudio=new WeakMap(),styledDisclosures=new WeakSet();let activeSelect=null,controlFrame;
@@ -48,40 +49,115 @@ function enhanceAudio(audio){
   const player=document.createElement('div');player.className='audio-player';audio.before(player);player.append(audio);audio.controls=false;audio.classList.add('audio-source');
   player.insertAdjacentHTML('beforeend',`<button type="button" class="audio-play" aria-label="播放 ${E(getLabel())}">${icon('play')}</button><div class="audio-position"><input type="range" min="0" max="100" value="0" step="0.1" aria-label="${E(getLabel())}播放进度" disabled><span class="audio-time">0:00 / ${audio.dataset.duration?musicDuration(Number(audio.dataset.duration)):'—'}</span></div><button type="button" class="audio-mute" aria-label="静音" aria-pressed="false">${icon('volume')}</button>`);
   const play=player.querySelector('.audio-play'),mute=player.querySelector('.audio-mute'),seek=player.querySelector('input'),time=player.querySelector('.audio-time');
-  let lastSrc=audio.getAttribute('src')||'',loadError=false;
+  let lastSrc=audio.getAttribute('src')||'',loadError=false,playPending=false,buffering=false,playSeq=0;
+  let lastIcon='play',lastPlayLabel='',lastSeekLabel='',lastTimeText='',lastPlayedPct='',lastLoading=false;
   const sync=()=>{
     const label=getLabel();
     const hasSrc=Boolean(audio.getAttribute('src')||audio.currentSrc);
-    player.hidden=audio.hidden;
-    play.disabled=!hasSrc||loadError;
-    play.innerHTML=icon(audio.paused?'play':'pause');
-    play.setAttribute('aria-label',(audio.paused?'播放 ':'暂停 ')+label);
-    seek.setAttribute('aria-label',label+'播放进度');
-    if(loadError){seek.disabled=true;time.textContent='文件不可用';return;}
+    if(player.hidden!==audio.hidden)player.hidden=audio.hidden;
+    const nextPlayDisabled=!hasSrc||loadError;
+    if(play.disabled!==nextPlayDisabled)play.disabled=nextPlayDisabled;
+    const loading=Boolean((playPending||buffering)&&!loadError&&hasSrc);
+    const nextIcon=loading?'spinner':(audio.paused?'play':'pause');
+    if(nextIcon!==lastIcon){
+      lastIcon=nextIcon;
+      play.innerHTML=icon(nextIcon);
+    }
+    if(loading!==lastLoading){
+      lastLoading=loading;
+      play.classList.toggle('is-loading',loading);
+      if(loading)play.setAttribute('aria-busy','true');
+      else play.removeAttribute('aria-busy');
+    }
+    const nextPlayLabel=(loading?'加载中，点击取消 ':(audio.paused?'播放 ':'暂停 '))+label;
+    if(nextPlayLabel!==lastPlayLabel){
+      lastPlayLabel=nextPlayLabel;
+      play.setAttribute('aria-label',nextPlayLabel);
+    }
+    const nextSeekLabel=label+'播放进度';
+    if(nextSeekLabel!==lastSeekLabel){
+      lastSeekLabel=nextSeekLabel;
+      seek.setAttribute('aria-label',nextSeekLabel);
+    }
+    if(loadError){
+      if(!seek.disabled)seek.disabled=true;
+      if(lastTimeText!=='文件不可用'){lastTimeText='文件不可用';time.textContent='文件不可用';}
+      return;
+    }
     const duration=Number.isFinite(audio.duration)?audio.duration:Number(audio.dataset.duration)||0;
-    seek.disabled=!hasSrc||!audio.readyState;
-    seek.max=duration||100;
-    seek.value=audio.currentTime;
-    time.textContent=musicDuration(audio.currentTime)+' / '+(duration?musicDuration(duration):'—');
-    seek.style.setProperty('--played',(duration?audio.currentTime/duration*100:0)+'%');
+    const nextSeekDisabled=!hasSrc||!audio.readyState;
+    if(seek.disabled!==nextSeekDisabled)seek.disabled=nextSeekDisabled;
+    const nextMax=String(duration||100);
+    if(seek.max!==nextMax)seek.max=nextMax;
+    const nextVal=String(audio.currentTime);
+    if(seek.value!==nextVal)seek.value=nextVal;
+    const nextTimeText=musicDuration(audio.currentTime)+' / '+(duration?musicDuration(duration):'—');
+    if(nextTimeText!==lastTimeText){
+      lastTimeText=nextTimeText;
+      time.textContent=nextTimeText;
+    }
+    const nextPlayedPct=(duration?audio.currentTime/duration*100:0)+'%';
+    if(nextPlayedPct!==lastPlayedPct){
+      lastPlayedPct=nextPlayedPct;
+      seek.style.setProperty('--played',nextPlayedPct);
+    }
   };
   const syncShell=()=>{
     const nextSrc=audio.getAttribute('src')||'';
-    if(nextSrc!==lastSrc){lastSrc=nextSrc;loadError=false;}
+    if(nextSrc!==lastSrc){
+      lastSrc=nextSrc;
+      loadError=false;
+      playPending=false;
+      buffering=false;
+      playSeq+=1;
+    }
     sync();
   };
   play.onclick=async()=>{
     if(!audio.getAttribute('src')&&!audio.currentSrc)return;
-    try{if(audio.paused)await audio.play();else audio.pause();}catch{notify('这段音频暂时无法播放，请检查文件或重新上传。',true);}
+    if(!audio.paused||playPending){
+      playSeq+=1;
+      playPending=false;
+      buffering=false;
+      audio.pause();
+      sync();
+      return;
+    }
+    const seq=++playSeq;
+    loadError=false;
+    playPending=true;
+    sync();
+    try{
+      if(audio.error)audio.load();
+      await audio.play();
+      if(seq===playSeq){
+        playPending=false;
+        buffering=false;
+      }
+    }catch(err){
+      if(seq!==playSeq)return;
+      playPending=false;
+      buffering=false;
+      if(err?.name!=='AbortError'){
+        notify('这段音频暂时无法播放，请检查文件或重新上传。',true);
+      }
+    }
     sync();
   };
   seek.oninput=()=>{audio.currentTime=Number(seek.value);sync();};
   mute.onclick=()=>{audio.muted=!audio.muted;mute.setAttribute('aria-pressed',String(audio.muted));mute.setAttribute('aria-label',audio.muted?'取消静音':'静音');mute.innerHTML=icon(audio.muted?'muted':'volume');};
-  ['loadstart','emptied','play','pause','timeupdate','loadedmetadata','canplay','ended','durationchange'].forEach(event=>audio.addEventListener(event,()=>{
+  ['loadstart','emptied','play','playing','waiting','stalled','pause','timeupdate','loadedmetadata','canplay','ended','durationchange'].forEach(event=>audio.addEventListener(event,()=>{
     if(event==='loadstart'||event==='loadedmetadata'||event==='canplay'||event==='emptied')loadError=false;
+    if(event==='waiting'||event==='stalled'){if(!audio.paused&&audio.readyState<3)buffering=true;}
+    if(event==='playing'||event==='canplay'||event==='pause'||event==='ended'||event==='emptied'){
+      buffering=false;
+      if(event==='playing'||event==='pause'||event==='ended'||event==='emptied')playPending=false;
+    }
     sync();
   }));
   audio.addEventListener('error',()=>{
+    playPending=false;
+    buffering=false;
     if(!audio.getAttribute('src')&&!audio.currentSrc){loadError=false;sync();return;}
     loadError=true;
     sync();

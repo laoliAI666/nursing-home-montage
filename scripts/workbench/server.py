@@ -1141,36 +1141,119 @@ class App:
         res = self.opening_prebake.enqueue_if_needed(ident, force=force)
         return {"id": ident, "openingAsset": res, "config": self.config()}
 
-    def save_person(self, values, *, actor_id=None):
-        with self.transaction():
-            ident = values.get("id")
-            if not ident:
-                raise ValueError('请同时上传一张人物图片和一段录音。')
-            cfg = self.pc.load()
-            if ident not in cfg["people"]:
+    def save_person(self, values, *, actor_id=None, recording=None):
+        ident = values.get("id")
+        if not ident:
+            raise ValueError('请同时上传一张人物图片和一段录音。')
+        staged_reclone = None
+        if recording is not None:
+            audio_suffix, audio_data, audio_name = recording
+            cfg_probe = self.pc.load()
+            person_probe = cfg_probe.get("people", {}).get(ident)
+            if not person_probe:
                 raise ValueError("人物不存在")
-            if (actor_id is not None or values.get('speaker')) and self.voice_training.active(ident):
-                raise ValueError('音色复刻进行中，请等结果返回后再修改音色 ID。')
-            person = cfg['people'][ident]
-            binding = sample = destination = None
-            if actor_id is not None:
-                values, binding, sample = self.voice_training.prepare_save(cfg, person, values, actor_id)
-            self.apply_person_fields(cfg, person, values, binding=binding)
+            target_provider = values.get('person_voice_provider') or person_probe.get('voice_provider') or 'volcengine'
+            target_model = (
+                values.get('person_aliyun_model') if target_provider == 'aliyun'
+                else values.get('person_volcengine_model') if target_provider == 'volcengine'
+                else None
+            )
+            slot = str(values.get('voice_slot') or '').strip() or None
+            overwrite = str(values.get('voice_overwrite') or '').strip().lower() in ('true', '1', 'on', 'yes')
+            staged_reclone = self.voice_training.prepare_background_reclone(
+                ident,
+                target_provider,
+                target_model,
+                audio_name or ('upload' + audio_suffix),
+                audio_data,
+                slot=slot,
+                overwrite=overwrite,
+            )
+        voice_recloning = False
+        will_prebake_after_clone = False
+        try:
+            with self.transaction():
+                cfg = self.pc.load()
+                if ident not in cfg["people"]:
+                    raise ValueError("人物不存在")
+                if (actor_id is not None or values.get('speaker') or staged_reclone is not None) and self.voice_training.active(ident):
+                    raise ValueError('音色复刻进行中，请等结果返回后再修改音色 ID。')
+                person = cfg['people'][ident]
+                binding = sample = destination = None
+                if staged_reclone is not None:
+                    # Keep existing bound speaker/provider intact while the new recording clones in background;
+                    # validate any requested dialect against the target provider/model being cloned.
+                    preserve_values = {
+                        **values,
+                        'speaker': person.get('speaker') or '',
+                        'custom_speaker_id': person.get('custom_speaker_id'),
+                        'person_voice_provider': person.get('voice_provider') or 'volcengine',
+                    }
+                    if person.get('aliyun_model'):
+                        preserve_values['person_aliyun_model'] = person['aliyun_model']
+                    if person.get('volcengine_model'):
+                        preserve_values['person_volcengine_model'] = person['volcengine_model']
+                    pending_dialect = None
+                    if 'voice_dialect' in preserve_values:
+                        from voice_dialects import normalize_dialect, validate_dialect
+                        raw_d = normalize_dialect(preserve_values.pop('voice_dialect'))
+                        if raw_d:
+                            eff_m = (staged_reclone['model'] if staged_reclone['provider'] in ('aliyun', 'volcengine')
+                                     else cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd'))
+                            pending_dialect = validate_dialect(raw_d, staged_reclone['provider'], eff_m)
+                        else:
+                            pending_dialect = ''
+                    self.apply_person_fields(cfg, person, preserve_values, binding=None)
+                    if pending_dialect is not None:
+                        if pending_dialect:
+                            person['voice_dialect'] = pending_dialect
+                        else:
+                            person.pop('voice_dialect', None)
+                    destination = self.voice_training.commit_background_reclone(cfg, person, staged_reclone)
+                    try:
+                        self.pc.write(self.pc.directory() / "project.json", cfg)
+                    except Exception:
+                        if destination:
+                            destination.unlink(missing_ok=True)
+                        raise
+                    voice_recloning = True
+                    will_prebake_after_clone = bool(person.get('opening_avatar_enabled', True) and str(person.get('opening_hook_text') or '').strip())
+                else:
+                    if actor_id is not None:
+                        values, binding, sample = self.voice_training.prepare_save(cfg, person, values, actor_id)
+                    self.apply_person_fields(cfg, person, values, binding=binding)
+                    try:
+                        if sample:
+                            folder = self.voice_training.folder(ident)
+                            folder.mkdir(parents=True, exist_ok=True)
+                            destination = folder / ('sample-' + uuid.uuid4().hex[:12] + '.wav')
+                            shutil.copyfile(self.pc.asset_path(sample), destination)
+                            from voice_training import _ensure_group_readable
+                            _ensure_group_readable(destination)
+                            person['sample'] = str(destination.relative_to(self.pc.directory().resolve()))
+                            person.pop('sample_source', None)
+                        self.pc.write(self.pc.directory() / "project.json", cfg)
+                    except Exception:
+                        if destination:
+                            destination.unlink(missing_ok=True)
+                        raise
+        finally:
+            if staged_reclone and staged_reclone.get('staging_dir'):
+                shutil.rmtree(staged_reclone['staging_dir'], ignore_errors=True)
+        if voice_recloning:
             try:
-                if sample:
-                    folder = self.voice_training.folder(ident)
-                    folder.mkdir(parents=True, exist_ok=True)
-                    destination = folder / ('sample-' + uuid.uuid4().hex[:12] + '.wav')
-                    shutil.copyfile(self.pc.asset_path(sample), destination)
-                    person['sample'] = str(destination.relative_to(self.pc.directory().resolve()))
-                    person.pop('sample_source', None)
-                self.pc.write(self.pc.directory() / "project.json", cfg)
+                self.voice_training.tick()
             except Exception:
-                if destination:
-                    destination.unlink(missing_ok=True)
-                raise
+                pass
+            return {
+                "id": ident,
+                "voiceRecloning": True,
+                "willPrebakeAfterClone": will_prebake_after_clone,
+                "openingAsset": {"enqueued": False, "reused": False},
+                "config": self.config(),
+            }
         opening_result = self.opening_prebake.enqueue_if_needed(ident)
-        return {"id": ident, "openingAsset": opening_result, "config": self.config()}
+        return {"id": ident, "voiceRecloning": False, "openingAsset": opening_result, "config": self.config()}
 
     def apply_person_fields(self, cfg, person, values, *, binding=None):
         name = str(values.get('name', person.get('name', ''))).strip()
@@ -2604,7 +2687,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.auth.log_audit(actor, action="settings.brand_icon_update", resource_type="settings", summary=f"更换工作台自定义图标「{parse_qs(url.query).get('name', [''])[0]}」", ip=ip)
                 return res
             if url.path == '/api/people' and self.headers.get('Content-Type', '').split(';')[0] == 'multipart/form-data':
-                self.require_perm(actor, "people.create")
                 return self.upload_person(actor, ip=ip)
             if url.path == '/api/people/voice-drafts':
                 self.require_perm(actor, "people.voice_clone")
@@ -3351,7 +3433,22 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if len(body) != length:
             raise ValueError('上传中断，请重新保存。')
-        values, photo, recording = read_form(self.headers['Content-Type'], body)
+        values, photo, recording = read_form(self.headers['Content-Type'], body, allow_update=True)
+        if photo is None and values.get('id'):
+            self.require_perm(actor, "people.update", message="没有更新数字人资料的权限。")
+            self.require_perm(actor, "people.voice_clone", message="没有复刻数字人音色的权限。")
+            res = self.app.save_person(values, actor_id=actor.user_id if actor else None, recording=recording)
+            if actor:
+                self.app.auth.log_audit(
+                    actor,
+                    action="people.voice_clone",
+                    resource_type="person",
+                    resource_id=values['id'],
+                    summary=f"保存数字人「{values.get('name', values['id'])}」并提交新录音后台复刻",
+                    ip=ip,
+                )
+            return self.reply(200, res)
+        self.require_perm(actor, "people.create")
         ident = create_person(self.app, values, photo, recording, run_command, actor_id=actor.user_id if actor else None)
         opening_result = self.app.opening_prebake.enqueue_if_needed(ident)
         if actor:
