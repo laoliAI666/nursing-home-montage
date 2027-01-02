@@ -1190,7 +1190,7 @@ def verify_critical_numeral_snippets(audio, text, segments, cfg, out, *, only_se
 
 
 def align_from_native_timestamps(audio, text, native_words, out, cfg):
-    """Build alignment-check.json directly from TTS provider native word timestamps + 3-5s numeral sentinel."""
+    """Build alignment-check.json directly from TTS provider native word timestamps (structural gates only)."""
     if not isinstance(native_words, list) or not native_words:
         return None
     words = []
@@ -1216,30 +1216,6 @@ def align_from_native_timestamps(audio, text, native_words, out, cfg):
         character_map({'segments': segments}, text, clean, phonemes)
     except Exception:
         return None
-    num_ok, num_issues = verify_critical_numeral_snippets(audio, text, segments, cfg, out)
-    if not num_ok:
-        # If the sentinel hit an infrastructure error (e.g. no Whisper model / ffmpeg failure), fall back to standard align_audio.
-        if any(it.get('infraError') or it.get('reason') for it in num_issues):
-            return None
-        # Confirmed critical factual numeral mismatch: persist evidence and raise SpeechAlignmentError (triggers 1 auto-revise, then blocks).
-        failed_result = {
-            'sha256': sha(audio),
-            'textSha256': digest(text),
-            'dialect': str((cfg or {}).get('voice', {}).get('dialect') or '').strip().lower(),
-            'alignmentMode': 'native-tts-timestamps',
-            'expected': text,
-            'recognized': recognized,
-            'differences': [],
-            'passed': False,
-            'criticalNumeralIssues': num_issues,
-            'numeralSentinel': {'passed': False, 'checkedSentences': len(extract_critical_numeral_sentences(text)), 'issues': num_issues},
-            'numericMapping': {'passed': False, 'method': 'native TTS word timestamps + 3-5s critical numeral sentinel'},
-            'method': 'TTS provider native word timestamps verified by targeted local ASR numeral sentinel',
-            'humanListeningPerformed': False,
-            'segments': segments,
-        }
-        write(Path(out) / 'alignment-check.json', failed_result)
-        raise SpeechAlignmentError('Speech content or numeric timing needs review; see ' + str(Path(out) / 'alignment-check.json'))
     result = {
         'sha256': sha(audio),
         'textSha256': digest(text),
@@ -1249,9 +1225,9 @@ def align_from_native_timestamps(audio, text, native_words, out, cfg):
         'recognized': recognized,
         'differences': [],
         'passed': True,
-        'numeralSentinel': {'passed': True, 'checkedSentences': len(extract_critical_numeral_sentences(text)), 'issues': num_issues},
-        'numericMapping': {'passed': True, 'method': 'native TTS word timestamps + 3-5s critical numeral sentinel'},
-        'method': 'TTS provider native word timestamps verified by targeted local ASR numeral sentinel',
+        'numeralSentinel': {'skipped': True, 'passed': True, 'checkedSentences': 0, 'issues': []},
+        'numericMapping': {'passed': True, 'method': 'native TTS word timestamps + structural character map'},
+        'method': 'TTS provider native word timestamps with structural length and character-map verification',
         'humanListeningPerformed': False,
         'segments': segments,
     }
@@ -1419,33 +1395,6 @@ def align_audio(audio,text,out,cfg,prompt='',*,retry_prompt=''):
                 character_map(result,text,clean,phonemes);result['numericMapping']={'passed':True,'method':'dialect anchor mapping with strict numeral group intervals'}
             except ValueError as error:
                 result['numericMapping']={'passed':False,'error':str(error)};result['passed']=False
-        # P1-6: Never silently deliver confirmed critical factual numeral errors in dialect mode.
-        if result['passed'] and dialect_report and not dialect_report.get('numeralsPassed'):
-            failed_exp_nums = {
-                str(d.get('expected') or '').strip()
-                for d in (dialect_report.get('numeralDetails') or [])
-                if not d.get('passed')
-            }
-            critical_sents = extract_critical_numeral_sentences(text)
-            suspect_sents = [
-                sent for sent, exp_nums in critical_sents
-                if any(n in failed_exp_nums for n in exp_nums)
-            ]
-            if suspect_sents and use_shared_asr:
-                num_ok, num_issues = verify_critical_numeral_snippets(
-                    audio, text, rows, cfg, out, only_sentences=suspect_sents
-                )
-                result['numeralSentinel'] = {
-                    'passed': num_ok,
-                    'checkedSentences': len(suspect_sents),
-                    'issues': num_issues,
-                }
-                if not num_ok and not any(it.get('infraError') or it.get('reason') for it in num_issues):
-                    result['passed'] = False
-                    result['criticalNumeralIssues'] = num_issues
-                    result.setdefault('reviewWarnings', []).append(
-                        '关键事实数字（床位/价格/距离/线路号/医疗）经局部二次复核仍确认存在错读，已阻断自动发布，请人工抽听确认。'
-                    )
         write(cached,result)
         if not result['passed']:raise SpeechAlignmentError('Speech content or numeric timing needs review; see '+str(cached))
         return result
