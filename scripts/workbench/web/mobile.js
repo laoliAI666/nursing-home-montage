@@ -128,6 +128,7 @@
       `;
     }).join('');
 
+    const canCheckUpdate = Boolean(window.currentUser && (window.currentUser.isSuperAdmin || window.currentUser.role === 'super_admin'));
     sheetPanel.innerHTML = `
       <div class="mobile-sheet-handle" aria-hidden="true"><span></span></div>
       <div class="mobile-sheet-head">
@@ -136,11 +137,8 @@
       </div>
       <div class="mobile-sheet-grid">${itemsHtml}</div>
       <div class="mobile-sheet-foot">
-        <button type="button" class="mobile-sheet-help" data-sheet-onboarding>
-          ${typeof icon === 'function' ? icon('help') : ''}
-          <span>首次使用指南</span>
-        </button>
-        <span class="mobile-sheet-meta">${E(modeText)}${versionText && versionText !== '…' ? ' · ' + E(versionText) : ''}</span>
+        ${canCheckUpdate ? `<button type="button" class="mobile-sheet-help" data-upd-action="check-now" data-open-on-update="1" data-sheet-check-update>${typeof icon === 'function' ? icon('refresh') : ''}<span>检查更新</span></button>` : '<span></span>'}
+        <span class="mobile-sheet-meta">${versionText && versionText !== '…' ? E(versionText) : ''}</span>
       </div>
     `;
 
@@ -148,11 +146,8 @@
     sheetPanel.querySelectorAll('[data-sheet-nav]').forEach(el => {
       el.addEventListener('click', () => closeSheet());
     });
-    sheetPanel.querySelector('[data-sheet-onboarding]')?.addEventListener('click', () => {
+    sheetPanel.querySelector('[data-sheet-check-update]')?.addEventListener('click', () => {
       closeSheet();
-      const helpBtn = document.querySelector('.sidebar-help');
-      if (helpBtn) helpBtn.click();
-      else location.hash = '#onboarding';
     });
   }
 

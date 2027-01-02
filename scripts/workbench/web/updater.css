@@ -161,7 +161,45 @@
   color: var(--pine-deep, #10312c);
 }
 
-/* Keep sidebar bottom version row single-line & crisp */
+/* Sidebar Bottom Always-Ready Check Update Button */
+.sidebar-check-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  margin-bottom: 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(220, 234, 188, .22);
+  background: rgba(255, 255, 255, .05);
+  color: #dce8d6;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .16s, border-color .16s, color .16s;
+}
+.sidebar-check-btn[hidden] { display: none !important; }
+.sidebar-check-btn:hover:not(:disabled) {
+  background: rgba(220, 234, 188, .13);
+  border-color: rgba(220, 234, 188, .42);
+  color: #ffffff;
+}
+.sidebar-check-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.sidebar-check-btn[aria-busy="true"] svg {
+  animation: updSpin 1s linear infinite;
+}
+
+/* Keep sidebar bottom compact and crisp */
+.sidebar-bottom {
+  padding-top: 20px;
+}
 .sidebar-bottom .version {
   display: flex;
   align-items: center;
@@ -169,7 +207,7 @@
   gap: 6px;
   white-space: nowrap;
   padding-top: 12px;
-  margin-top: 16px;
+  margin-top: 0;
   border-top: 1px solid rgba(220, 234, 188, .14);
 }
 .sidebar-bottom .version span {

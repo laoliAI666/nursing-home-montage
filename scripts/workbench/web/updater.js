@@ -18,9 +18,10 @@
     settingsLoaded: false,
   };
 
-  // Register arrow-up icon if not present
-  if (typeof paths === 'object' && !paths['arrow-up']) {
-    paths['arrow-up'] = '<path d="M12 19V5m-6 6 6-6 6 6"/>';
+  // Register icons if not present
+  if (typeof paths === 'object') {
+    if (!paths['arrow-up']) paths['arrow-up'] = '<path d="M12 19V5m-6 6 6-6 6 6"/>';
+    if (!paths['refresh']) paths['refresh'] = '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>';
   }
 
   function isSuperAdmin() {
@@ -118,7 +119,7 @@
       else topbarActions.insertAdjacentHTML('beforeend', pillHtml);
     }
 
-    // 3. Sidebar bottom full-width highlighted upgrade card (above .local-note)
+    // 3. Sidebar bottom: upgrade card (when update available/upgrading) + always-ready check-update button
     const sidebarBottom = $('.sidebar-bottom');
     if (sidebarBottom && !$('#sidebar-upgrade-card')) {
       sidebarBottom.insertAdjacentHTML('afterbegin', `
@@ -128,6 +129,10 @@
             <span id="sidebar-upgrade-text">可升级</span>
           </span>
           ${icon('chevron-right')}
+        </button>
+        <button type="button" id="sidebar-check-update" class="sidebar-check-btn" data-upd-action="check-now" data-open-on-update="1" hidden>
+          ${icon('refresh')}
+          <span>检查更新</span>
         </button>
       `);
     }
@@ -207,26 +212,32 @@
       }
     }
 
-    // 3. Sidebar bottom full-width highlighted card (Super Admin only)
+    // 3. Sidebar bottom controls (Super Admin only)
     const sideCard = $('#sidebar-upgrade-card');
     const sideText = $('#sidebar-upgrade-text');
+    const sideCheck = $('#sidebar-check-update');
     if (sideCard && sideText) {
       if (!superAdmin) {
         sideCard.hidden = true;
+        if (sideCheck) sideCheck.hidden = true;
       } else if (isUpgrading) {
         sideCard.hidden = false;
         sideCard.className = 'sidebar-upgrade-card is-upgrading';
         sideText.textContent = UPD_STATE.reconnecting ? '正在重启恢复…' : `正在升级 (${u?.step || 1}/4)…`;
+        if (sideCheck) sideCheck.hidden = true;
       } else if (isScheduled) {
         sideCard.hidden = false;
         sideCard.className = 'sidebar-upgrade-card is-scheduled';
         sideText.textContent = `已预约 v${u.scheduledVersion || targetVer}`;
+        if (sideCheck) sideCheck.hidden = true;
       } else if (hasUpdate) {
         sideCard.hidden = false;
         sideCard.className = 'sidebar-upgrade-card';
         sideText.textContent = `可升级 v${u.latestVersion}`;
+        if (sideCheck) sideCheck.hidden = true;
       } else {
         sideCard.hidden = true;
+        if (sideCheck) sideCheck.hidden = false;
       }
     }
 
@@ -790,6 +801,7 @@
       return;
     }
     if (act === 'check-now') {
+      const openOnUpdate = el.dataset.openOnUpdate === '1';
       await busy(el, async () => {
         try {
           const res = await api('/api/update/check', { force: true });
@@ -801,8 +813,12 @@
           if (UPD_STATE.drawerOpen) renderDrawer();
           renderSettingsUpdatePanelIfMounted();
           if (res.lastError) notify(res.lastError, true);
-          else if (res.hasUpdate) notify(`检测到最新正式版 v${res.latest.version}`);
-          else notify(`当前 v${res.currentVersion} 已是最新正式版`);
+          else if (res.hasUpdate) {
+            notify(`检测到最新正式版 v${res.latest.version}`);
+            if (openOnUpdate && !UPD_STATE.drawerOpen) openUpdateDrawer();
+          } else {
+            notify(`当前 v${res.currentVersion} 已是最新正式版`);
+          }
         } catch (err) {
           notify(err.message || '检查更新失败', true);
         }
