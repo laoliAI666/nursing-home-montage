@@ -641,7 +641,7 @@ def _concat_mp3_chunks(blobs, sample_rate=24000, *, chunk_words_list=None):
         return out_mp3
 
 
-def _chunk_cache_key(model, voice, dialect, rate, chunk_text):
+def _chunk_cache_key(model, voice, dialect, rate, chunk_text, *, ssml_text=None):
     import hashlib
     payload = {
         'model': str(model or ''),
@@ -650,6 +650,8 @@ def _chunk_cache_key(model, voice, dialect, rate, chunk_text):
         'rate': round(float(rate), 4),
         'text': str(chunk_text or ''),
     }
+    if ssml_text and ssml_text != chunk_text:
+        payload['ssml'] = str(ssml_text)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:24]
 
 
@@ -750,10 +752,11 @@ def _tts_bucket():
         return _ALIYUN_TTS_BUCKET
 
 
-def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None, cache_dir=None, return_timestamps=False):
+def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *, verify_chunks=None, cache_dir=None, return_timestamps=False, pronunciation_dict=None):
     import os
     import sys
     from concurrent.futures import ThreadPoolExecutor
+    from pronunciation import build_aliyun_ssml, restore_aliyun_ssml_word_timestamps
 
     target_model = model_id(model)
     normalized = normalize_tts_text(text)
@@ -786,17 +789,24 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
     first_payload = None
     cache_hits = 0
     pending_jobs = []
+    any_ssml = False
     for idx, chunk_text in enumerate(chunks):
+        ssml_text, use_ssml, ssml_spans = build_aliyun_ssml(chunk_text, pronunciation_dict, dialect=dialect)
+        if use_ssml:
+            any_ssml = True
         payload_input = {
-            'text': chunk_text, 'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
+            'text': ssml_text if use_ssml else chunk_text,
+            'voice': voice, 'format': 'mp3', 'sample_rate': 24000,
             'rate': rate_val,
             **dialect_params,
         }
+        if use_ssml:
+            payload_input['enable_ssml'] = True
         payload = {'model': target_model, 'input': payload_input}
         if first_payload is None:
             first_payload = payload
 
-        ckey = _chunk_cache_key(target_model, voice, dialect, rate_val, chunk_text)
+        ckey = _chunk_cache_key(target_model, voice, dialect, rate_val, chunk_text, ssml_text=(ssml_text if use_ssml else None))
         cached = _load_cached_chunk(cache_dir, ckey)
         if cached is not None:
             best_blob, best_rid, cached_guard, cached_words = cached
@@ -806,7 +816,7 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
                 results_by_idx[idx] = (best_blob, best_rid, guard_out, cached_words)
                 print(f'[voice-chunk] {idx + 1}/{len(chunks)} cache-hit ({ckey})', file=sys.stderr, flush=True)
                 continue
-        pending_jobs.append((idx, chunk_text, payload, ckey))
+        pending_jobs.append((idx, chunk_text, payload, ckey, ssml_spans))
 
     qc_model = None
     max_chunk_retries = 0
@@ -818,7 +828,7 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
     bucket = _tts_bucket()
 
     def _run_chunk(item):
-        idx, chunk_text, payload, ckey = item
+        idx, chunk_text, payload, ckey, ssml_spans = item
         best_blob = None
         best_rid = None
         best_qc = None
@@ -833,6 +843,8 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
             if want_native_ts:
                 try:
                     blob, rid, words = request_sse_tts(workspace, key, payload)
+                    if words and ssml_spans:
+                        words = restore_aliyun_ssml_word_timestamps(words, ssml_spans)
                 except Exception:
                     blob = None
                     words = None
@@ -902,12 +914,16 @@ def synthesize(text, voice, model, speech_rate, key, workspace, dialect=None, *,
         if return_timestamps:
             return blobs[0], first_payload, (req_ids[0] if req_ids else None), chunk_words_list[0]
         return blobs[0], first_payload, (req_ids[0] if req_ids else None)
+    audit_input = {k: v for k, v in first_payload['input'].items() if k != 'enable_ssml'}
+    audit_input['text'] = normalized
     audit_payload = {
         'model': target_model,
-        'input': {**first_payload['input'], 'text': normalized},
+        'input': audit_input,
         'chunks': chunks,
         'chunkCacheHits': cache_hits,
     }
+    if any_ssml:
+        audit_payload['ssmlApplied'] = True
     if chunk_guard_log:
         audit_payload['chunkGuard'] = chunk_guard_log
     if return_timestamps or any(isinstance(w, list) and w for w in chunk_words_list):

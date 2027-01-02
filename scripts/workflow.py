@@ -325,8 +325,8 @@ def setup(job,install=False):
     e['avatar'].update(connection.get('avatar',{}))
     if cfg['avatar'].get('prompt'):e['avatar']['prompt']=cfg['avatar']['prompt']
     if cfg['voice'].get('pronunciation_dict'):
-        rules={r.split('/',1)[0]:r for r in e['tts']['pronunciation_dict']['tone']+cfg['voice']['pronunciation_dict']['tone']}
-        e['tts']['pronunciation_dict']={'tone':list(rules.values())}
+        from pronunciation import merge_pronunciation_dicts
+        e['tts']['pronunciation_dict']=merge_pronunciation_dicts(e['tts'].get('pronunciation_dict'),cfg['voice'].get('pronunciation_dict'))
     write(job/'avatar-engine.json',e)
     write(job/'meta.json',{'id':job.name,'name':job.name})
     if install:

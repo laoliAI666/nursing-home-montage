@@ -74,10 +74,13 @@ def synthesize(text, cfg, directory, revision=0):
             import aliyun_voice
             extra = settings['workspace']
             chunk_cache = directory / 'chunks' if revision == 0 else None
+            syn_kwargs = {'dialect': dialect, 'cache_dir': chunk_cache}
+            if settings.get('pronunciation_dict'):
+                syn_kwargs['pronunciation_dict'] = settings.get('pronunciation_dict')
             data, payload, trace = aliyun_voice.synthesize(
                 text, settings['speaker'], settings['model'],
                 settings['speech_rate'], key, extra,
-                dialect=dialect, cache_dir=chunk_cache,
+                **syn_kwargs,
             )
             if want_ts and hasattr(aliyun_voice, 'pop_last_word_timestamps'):
                 word_timestamps = aliyun_voice.pop_last_word_timestamps()

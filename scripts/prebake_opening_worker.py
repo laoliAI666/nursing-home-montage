@@ -182,8 +182,10 @@ def _prepare_engine_config(work_dir: Path, person_id: str) -> dict:
     if cfg["avatar"].get("prompt"):
         e["avatar"]["prompt"] = cfg["avatar"]["prompt"]
     if cfg["voice"].get("pronunciation_dict"):
-        rules = {r.split("/", 1)[0]: r for r in e["tts"]["pronunciation_dict"]["tone"] + cfg["voice"]["pronunciation_dict"]["tone"]}
-        e["tts"]["pronunciation_dict"] = {"tone": list(rules.values())}
+        from pronunciation import merge_pronunciation_dicts
+        e["tts"]["pronunciation_dict"] = merge_pronunciation_dicts(
+            e["tts"].get("pronunciation_dict"), cfg["voice"].get("pronunciation_dict")
+        )
     _write_json(work_dir / "avatar-engine.json", e)
     return cfg
 

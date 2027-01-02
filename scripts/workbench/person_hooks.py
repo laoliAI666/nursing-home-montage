@@ -343,6 +343,11 @@ def opening_asset_fingerprint(
         "matte": "u2net_human_seg",
         "size": [320, 440],
     }
+    from pronunciation import matched_rules_for_text, resolve_pronunciation_dict
+    eff_pron = resolve_pronunciation_dict(cfg, person, skill_dir=skill_dir)
+    matched_pron = matched_rules_for_text(resolved_text, eff_pron, dialect=person.get("voice_dialect"))
+    if matched_pron:
+        payload["pronunciationRules"] = matched_pron
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 

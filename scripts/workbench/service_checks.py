@@ -189,6 +189,8 @@ def person_audio(app, cfg, person, text, fields, main_key=None):
         raise ValueError('请先为人物绑定音色。')
     provider = person.get('voice_provider') or 'volcengine'
     dialect = (person.get('voice_dialect') or '').strip() or None
+    from pronunciation import resolve_pronunciation_dict
+    pron_dict = resolve_pronunciation_dict(cfg, person, skill_dir=app.skill)
     if provider in ('aliyun', 'minimax'):
         target = cfg['connections'].get(provider, {})
         raw = fields.get(provider + '_api_key', '')
@@ -199,10 +201,16 @@ def person_audio(app, cfg, person, text, fields, main_key=None):
         if provider == 'aliyun':
             from aliyun_voice import synthesize
             workspace = person.get('aliyun_workspace') or fields.get('aliyun_workspace') or target.get('workspace')
-            return synthesize(text, person['speaker'], person.get('aliyun_model'), person.get('speech_rate') or 0, key, workspace, dialect=dialect)[0]
+            return synthesize(
+                text, person['speaker'], person.get('aliyun_model'), person.get('speech_rate') or 0,
+                key, workspace, dialect=dialect, pronunciation_dict=pron_dict,
+            )[0]
         from minimax_voice import synthesize
         model = fields.get('minimax_model') or cfg.get('settings', {}).get('minimax_model', 'speech-2.8-hd')
-        return synthesize(text, person['speaker'], model, person.get('speech_rate') or 0, key, dialect=dialect)[0]
+        return synthesize(
+            text, person['speaker'], model, person.get('speech_rate') or 0,
+            key, rules=pron_dict, dialect=dialect,
+        )[0]
     from volcengine_voice import is_v3, person_model, synthesize_v3
     volc_model = person_model(person, cfg)
     connection_name = person.get('connection') or 'main'
@@ -219,6 +227,7 @@ def person_audio(app, cfg, person, text, fields, main_key=None):
             key,
             custom_speaker_id=person.get('custom_speaker_id'),
             dialect=dialect,
+            pronunciation_dict=pron_dict,
             timeout=25,
         )[0]
     if dialect:
@@ -229,7 +238,8 @@ def person_audio(app, cfg, person, text, fields, main_key=None):
     voice = {**media['tts'], **defaults, **cfg.get('settings', {}).get('voice', {}), **connection.get('tts', {})}
     voice.update(endpoint='https://openspeech.bytedance.com/api/v3/tts/unidirectional',
                  speaker=person['speaker'], speech_rate=person.get('speech_rate', voice['speech_rate']),
-                 custom_speaker_id=person.get('custom_speaker_id'))
+                 custom_speaker_id=person.get('custom_speaker_id'),
+                 pronunciation_dict=pron_dict)
     return speech(voice, key, text)
 
 
@@ -264,6 +274,9 @@ def speech(voice, key, text):
                                        'speech_rate': voice['speech_rate'], 'bit_rate': voice['bit_rate']}}
     if voice.get('custom_speaker_id'):
         request_params['custom_speaker_id'] = voice['custom_speaker_id']
+    tones = (voice.get('pronunciation_dict') or {}).get('tone') if isinstance(voice.get('pronunciation_dict'), dict) else None
+    if tones:
+        request_params['additions'] = json.dumps({'pronunciation_dict': {'tone': list(tones)}}, ensure_ascii=False)
     request = urllib.request.Request(voice['endpoint'], json.dumps({
         'user': {'uid': 'montage-connection-test'}, 'req_params': request_params}).encode('utf-8'),
         {'Content-Type': 'application/json', 'X-Api-Key': key, 'X-Api-Resource-Id': voice['resource_id'],

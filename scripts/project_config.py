@@ -419,6 +419,11 @@ def resolved(job):
             'coverTemplateId':p.get('cover_template_id'),'videoStyleId':p.get('video_style_id'),
             'closingHooks':copy.deepcopy(p.get('closing_hooks',{}))}
     out=merge(out,plan.get('settings',{}))
+    from pronunciation import resolve_pronunciation_dict
+    plan_voice_pron=((plan.get('settings') or {}).get('voice') or {}).get('pronunciation_dict')
+    eff_pron=resolve_pronunciation_dict(cfg, p, extra=plan_voice_pron, skill_dir=SKILL)
+    if eff_pron.get('tone'):
+        out.setdefault('voice',{})['pronunciation_dict']=eff_pron
     for role,font in out.get('template',{}).get('overrides',{}).get('fonts',{}).items():
         if font.get('file'):font['file']=str(asset_path(font['file']))
     conn=cfg['connections'].get(out.get('person',{}).get('connection'),{})
