@@ -128,15 +128,19 @@ loadStyleStickers().then(s => { cachedStickerStrings = s; }).catch(() => {});
 function embedStickerSvg(key, x, y, w, h, uid, rotate = 0) {
   const raw = cachedStickerStrings[key];
   if (!raw) return '';
-  const m = raw.match(/viewBox="([^"]+)"/);
+  const trimmed = raw.trim();
+  const openTag = (trimmed.match(/^<svg\b[^>]*>/) || [''])[0];
+  const m = openTag.match(/viewBox="([^"]+)"/);
   const vb = m ? m[1] : '0 0 180 180';
-  let inner = raw.trim().replace(/^<svg[^>]*>|<\/svg>\s*$/g, '');
+  const fillM = openTag.match(/\bfill="([^"]+)"/);
+  const fillAttr = fillM ? ` fill="${fillM[1]}"` : '';
+  let inner = trimmed.replace(/^<svg[^>]*>|<\/svg>\s*$/g, '');
   const ids = [...new Set([...inner.matchAll(/\bid="([^"]+)"/g)].map(x => x[1]))];
   for (const old of ids) {
     const nxt = `p_${uid}_${old}`;
     inner = inner.replaceAll(`id="${old}"`, `id="${nxt}"`).replaceAll(`url(#${old})`, `url(#${nxt})`);
   }
-  const svg = `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="${vb}" overflow="visible">${inner}</svg>`;
+  const svg = `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="${vb}"${fillAttr} overflow="visible">${inner}</svg>`;
   return rotate ? `<g transform="rotate(${rotate} ${x + w / 2} ${y + h / 2})">${svg}</g>` : svg;
 }
 

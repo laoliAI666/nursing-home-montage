@@ -55,8 +55,30 @@ function extractInlineStyles(indexHtml) {
 }
 
 function extractTemplateSvg(compHtml) {
-  const m = compHtml.match(/<svg\b[\s\S]*?<\/svg>/i);
-  return m ? m[0] : '';
+  const src = String(compHtml || '');
+  const openRe = /<svg\b[^>]*>/i;
+  const openMatch = openRe.exec(src);
+  if (!openMatch) return '';
+  const start = openMatch.index;
+  const tagRe = /<\/?svg\b[^>]*>/gi;
+  tagRe.lastIndex = start;
+  let depth = 0;
+  let m;
+  while ((m = tagRe.exec(src)) !== null) {
+    const tag = m[0];
+    if (/^<\/svg\b/i.test(tag)) {
+      depth--;
+      if (depth === 0) {
+        return src.slice(start, m.index + tag.length);
+      }
+    } else if (!/\/>\s*$/.test(tag)) {
+      depth++;
+    } else if (depth === 0) {
+      return src.slice(start, m.index + tag.length);
+    }
+  }
+  const fallbackEnd = src.toLowerCase().lastIndexOf('</svg>');
+  return fallbackEnd >= start ? src.slice(start, fallbackEnd + 6) : '';
 }
 
 function clampEvenBox(box, maxW = 1080, maxH = 1920, pad = 24) {

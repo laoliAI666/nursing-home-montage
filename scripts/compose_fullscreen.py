@@ -125,15 +125,20 @@ def _embed_sticker(stickers, key, x, y, w, h, uid='s1', rotate=0):
     raw = stickers.get(key)
     if not raw:
         return ''
-    m = re.search(r'viewBox="([^"]+)"', raw)
+    trimmed = raw.strip()
+    open_m = re.match(r'^<svg\b[^>]*>', trimmed)
+    open_tag = open_m.group(0) if open_m else ''
+    m = re.search(r'viewBox="([^"]+)"', open_tag)
     vb = m.group(1) if m else '0 0 180 180'
-    inner = re.sub(r'^<svg[^>]*>|</svg>\s*$', '', raw.strip())
+    fill_m = re.search(r'\bfill="([^"]+)"', open_tag)
+    fill_attr = f' fill="{html.escape(fill_m.group(1), quote=True)}"' if fill_m else ''
+    inner = re.sub(r'^<svg[^>]*>|</svg>\s*$', '', trimmed)
     # Namespace gradient/filter IDs to prevent collisions inside the shared SVG document.
     ids = set(re.findall(r'\bid="([^"]+)"', inner))
     for old in ids:
         new = f'stk_{uid}_{old}'
         inner = inner.replace(f'id="{old}"', f'id="{new}"').replace(f'url(#{old})', f'url(#{new})')
-    svg = f'<svg x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" viewBox="{vb}" overflow="visible">{inner}</svg>'
+    svg = f'<svg x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" viewBox="{vb}"{fill_attr} overflow="visible">{inner}</svg>'
     if rotate:
         cx, cy = x + w / 2, y + h / 2
         return f'<g transform="rotate({rotate} {cx:.1f} {cy:.1f})">{svg}</g>'
