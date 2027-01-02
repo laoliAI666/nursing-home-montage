@@ -2,6 +2,7 @@
 from pathlib import Path
 import copy,hashlib,json,math,os,re,shutil,subprocess,sys,uuid,zipfile
 from narration_timing import MINUTE_TARGET, frame_duration, minute_tempo, within_target
+from alignment import join_caption_lines
 
 SKILL=Path(__file__).resolve().parent.parent
 ENGINE=SKILL/'modules/digital-human'
@@ -269,7 +270,7 @@ def validate_plan(job):
         expected_caption_clean=clean(s['subtitleText']) if s.get('subtitleText') else clean(s['text'])
         if s.get('captions') and ''.join(clean(c['text']) for c in s['captions'])!=expected_caption_clean:raise ValueError('Captions must cover the complete original sentence')
         for c in s.get('captions',[]):
-            if clean(''.join(c['lines']))!=clean(c['text']) or not 1<=len(c['lines'])<=2:raise ValueError('Caption lines must preserve wording and use 1–2 lines')
+            if clean(join_caption_lines(c['lines']))!=clean(c['text']) or not 1<=len(c['lines'])<=2:raise ValueError('Caption lines must preserve wording and use 1–2 lines')
     _validate_plan_typography(plan,cfg)
     # Quotations prove provenance, not the truth of an arbitrary paraphrase; SKILL.md requires semantic source review.
     (job/'narration.txt').write_text('\n'.join(strip_parenthetical(s['text']) for s in plan['sentences'])+'\n', encoding='utf-8')

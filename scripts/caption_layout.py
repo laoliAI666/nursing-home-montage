@@ -5,6 +5,7 @@ from pathlib import Path
 from fontTools.ttLib import TTFont
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.transformPen import TransformPen
+from alignment import join_caption_lines
 
 
 _GLYPH_FALLBACKS = {
@@ -419,7 +420,7 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
     for cue in cues:
         original = copy.deepcopy(cue)
         cue = copy.deepcopy(cue)
-        text = ''.join(cue['lines'])
+        text = join_caption_lines(cue['lines'])
         focus = cue.get('focus', '')
         if clean(text) != clean(cue['text']):
             raise ValueError('Caption lines change the spoken wording')
@@ -444,7 +445,7 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
             output.append(cue)
         else:
             card_lines_list = [expanded[i:i + 2] for i in range(0, len(expanded), 2)]
-            total_clean = sum(len(clean(''.join(cl))) for cl in card_lines_list) or 1
+            total_clean = sum(len(clean(join_caption_lines(cl))) for cl in card_lines_list) or 1
             has_timing = bool(character_times and cue.get('canonicalRange'))
             cursor = cue['canonicalRange'][0] if has_timing else 0
             cue_start = float(cue['start'])
@@ -452,9 +453,10 @@ def reflow(cues, typography, clean, character_times=None, *, protected=()):
             pieces = []
             seen_clean = 0
             for idx_card, card_lines in enumerate(card_lines_list):
-                count = len(clean(''.join(card_lines)))
+                joined_card = join_caption_lines(card_lines)
+                count = len(clean(joined_card))
                 p = copy.deepcopy(cue)
-                p.update(text=''.join(card_lines), lines=card_lines)
+                p.update(text=joined_card, lines=card_lines)
                 if has_timing:
                     p['canonicalRange'] = [cursor, cursor + count]
                     st_t, sp_end = _interpolated_char_times(character_times, cursor, cursor + count, cue_start, cue_end)

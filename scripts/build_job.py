@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib,json,math,re
 from workflow import *
 from workflow import _resolve_prebaked_opening
-from alignment import character_map,safe_boundary
+from alignment import character_map,join_caption_lines,safe_boundary
 from caption_layout import Typography,auto_caption_lines
 
 CARE_TERMS=(
@@ -190,7 +190,7 @@ def caption_parts(s, typography, protected, characters, cursor, *, focus_terms=(
     for clause in merged:
         count=len(clean(clause))
         for lines in auto_caption_lines(clause,typography,protected,clean,characters,cursor):
-            result.append({'text':''.join(lines),'lines':lines,'focus':_pick_focus(lines,typography,focus_terms),'accentSecondLine':False})
+            result.append({'text':join_caption_lines(lines),'lines':lines,'focus':_pick_focus(lines,typography,focus_terms),'accentSecondLine':False})
         cursor+=count
     return result
 

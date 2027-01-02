@@ -316,3 +316,17 @@ def character_map(data, text, clean, phonemes):
 
 def safe_boundary(chars, index):
     return index<=0 or index>=len(chars) or chars[index].get('numberGroup') is None or chars[index].get('numberGroup')!=chars[index-1].get('numberGroup')
+
+
+def join_caption_lines(lines):
+    """Join caption lines without fusing adjacent ASCII digits after stripped line-break punctuation."""
+    parts = [str(line) for line in lines if str(line)]
+    if not parts:
+        return ''
+    out = parts[0]
+    for nxt in parts[1:]:
+        if out[-1].isascii() and out[-1].isdigit() and nxt[0].isascii() and nxt[0].isdigit():
+            out += ' ' + nxt
+        else:
+            out += nxt
+    return out
