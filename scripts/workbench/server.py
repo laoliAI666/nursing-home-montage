@@ -549,6 +549,7 @@ class App:
         keys = self.pc.connection_keys(c)
         can_people = actor is None or actor.can("people.read") or actor.can("tasks.create") or actor.can("tasks.read") or actor.can("works.read")
         can_settings = actor is None or actor.can("settings.read")
+        from person_groups import load_person_groups, person_group_ids
         from person_hooks import (
             inspect_person_opening_state,
             load_person_closing_hooks,
@@ -573,7 +574,7 @@ class App:
                 sample_exists = bool(voice_training.get("hasSample"))
                 sample_version = str(voice_training.get("sampleVersion") or "")
                 opening_state = inspect_person_opening_state(cfg, {**p, 'id': ident}, montage_dir=montage_dir, skill_dir=self.skill.resolve())
-                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "hasSample": sample_exists, "sampleVersion": sample_version, "isDefault": ident == cfg.get("default_person"), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "closing_hook_id": p.get("closing_hook_id") or "", "opening_avatar_enabled": person_opening_avatar_enabled(p), "opening_hook_id": p.get("opening_hook_id") or "", "opening_hook_text": p.get("opening_hook_text") or "", "openingAsset": opening_state, "narrationReference": p.get("narration_reference") or None, "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
+                people.append({k: p.get(k) for k in ("name", "social_media_name", "speaker", "custom_speaker_id", "status", "speech_rate", "connection", "sample", "voice_provider", "aliyun_model", "volcengine_model")} | {"id": ident, "ready": bool(p.get("speaker") and portrait_exists), "hasPortrait": bool(p.get("portrait")), "portraitVersion": portrait_version, "hasSample": sample_exists, "sampleVersion": sample_version, "isDefault": ident == cfg.get("default_person"), "groupIds": person_group_ids(cfg, p), "voiceTraining": voice_training, "voice_dialect": p.get("voice_dialect") or "", "music_track_id": p.get("music_track_id") or "", "cover_template_id": p.get("cover_template_id") or "", "video_style_id": p.get("video_style_id") or "", "closing_hook": person_closing_hook(p), "closing_hook_id": p.get("closing_hook_id") or "", "opening_avatar_enabled": person_opening_avatar_enabled(p), "opening_hook_id": p.get("opening_hook_id") or "", "opening_hook_text": p.get("opening_hook_text") or "", "openingAsset": opening_state, "narrationReference": p.get("narration_reference") or None, "platform_accounts": accounts, "platform_bindings": bindings, "xiaohongshu_account_id": accounts["xiaohongshu"], "douyin_account_id": accounts["douyin"], "channels_account_id": accounts["channels"], "kuaishou_account_id": accounts["kuaishou"]})
                 people[-1]['voiceProfiles'] = {
                     key: {name: profile.get(name) for name in ('speaker', 'custom_speaker_id')}
                     for key, profile in voice_profiles(p).items()
@@ -656,6 +657,7 @@ class App:
             "deployMode": self.deploy_mode,
             "version": (self.skill / "VERSION").read_text().strip(),
             "people": people,
+            "personGroups": load_person_groups(cfg) if can_people else [],
             "defaultPerson": cfg.get("default_person"),
             "voice": voice_public,
             "connection": {
@@ -1104,6 +1106,37 @@ class App:
             self.pc.write(self.pc.directory() / "project.json", cfg)
         return {"personClosingHooks": items, "config": self.config()}
 
+    def manage_person_groups(self, values, *, actor=None):
+        from person_groups import (
+            assign_people_to_group,
+            create_person_group,
+            delete_person_group,
+            load_person_groups,
+            rename_person_group,
+        )
+        action = str((values or {}).get("action") or "").strip().lower()
+        extra = {}
+        with self.transaction():
+            cfg = self.pc.load()
+            if action == "create":
+                group = create_person_group(cfg, values.get("name"))
+                extra["group"] = group
+            elif action == "rename":
+                group = rename_person_group(cfg, values.get("id"), values.get("name"))
+                extra["group"] = group
+            elif action == "delete":
+                group = delete_person_group(cfg, values.get("id"))
+                extra["group"] = group
+            elif action == "assign":
+                mode = str(values.get("mode") or "add").strip().lower()
+                assign_res = assign_people_to_group(cfg, values.get("id"), values.get("peopleIds"), mode=mode)
+                extra.update(assign_res)
+            else:
+                raise ValueError("不支持的分组操作。")
+            self.pc.write(self.pc.directory() / "project.json", cfg)
+            groups = load_person_groups(cfg)
+        return {"action": action, "personGroups": groups, **extra, "config": self.config(actor=actor)}
+
     def trigger_person_opening_render(self, ident, *, force=False):
         res = self.opening_prebake.enqueue_if_needed(ident, force=force)
         return {"id": ident, "openingAsset": res, "config": self.config()}
@@ -1290,6 +1323,10 @@ class App:
                 person['video_style_id'] = vid
             else:
                 person.pop('video_style_id', None)
+        if 'group_ids' in values or 'groupIds' in values:
+            from person_groups import set_person_groups
+            raw_gids = values.get('groupIds') if 'groupIds' in values else values.get('group_ids')
+            set_person_groups(cfg, person, raw_gids)
         apply_platform_accounts(person, values)
         apply_platform_bindings(person, values)
         if values.get('default') or (speaker and not cfg.get('default_person')):
@@ -2211,6 +2248,7 @@ class Handler(BaseHTTPRequestHandler):
             filename = {
                 "/": "index.html", "/app.js": "app.js", "/portrait_cropper.js": "portrait_cropper.js", "/library.js": "library.js", "/video.js": "video.js",
                 "/music.js": "music.js", "/controls.js": "controls.js", "/queue.js": "queue.js",
+                "/people_groups.js": "people_groups.js", "/people_groups.css": "people_groups.css",
                 "/styles.js": "styles.js", "/styles.css": "styles.css", "/text_styles.js": "text_styles.js", "/materials.js": "materials.js",
                 "/materials.css": "materials.css", "/publish.js": "publish.js", "/publish.css": "publish.css",
                 "/baidu_pan.js": "baidu_pan.js", "/baidu_pan.css": "baidu_pan.css",
@@ -3186,6 +3224,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_any_perm(actor, "people.update", "people.create")
                 res = self.app.save_person_closing_hooks(v)
                 self.app.auth.log_audit(actor, action="people.closing_hooks_update", resource_type="settings", summary=f"更新数字人片尾钩子库（共 {len(res['personClosingHooks'])} 条）", ip=ip)
+                return self.reply(200, res)
+            if url.path == "/api/people/groups":
+                self.require_any_perm(actor, "people.update", "people.create")
+                res = self.app.manage_person_groups(v, actor=actor)
+                act = res.get("action") or "update"
+                gname = (res.get("group") or {}).get("name") or ""
+                self.app.auth.log_audit(actor, action=f"people.group_{act}", resource_type="person_group", resource_id=(res.get("group") or {}).get("id") or "", summary=f"数字人分组操作：{act}「{gname}」", ip=ip)
                 return self.reply(200, res)
             match = re.fullmatch(r'/api/people/([A-Za-z0-9_-]{1,80})/opening-render', url.path)
             if match:

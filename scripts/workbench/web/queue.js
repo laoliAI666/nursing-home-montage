@@ -43,25 +43,39 @@ renderCreate=function(){
   delete createDraft.videoPreferences;
   delete createDraft.videoPreferenceMap;
   let slots=[];
+  const PAGE_SIZE = 20;
+  const pgApi = window.personGroupsApi;
+  const selectedMap = new Map();
+  for (const s of selections) {
+    if (s && s.id && people.some(p => p.id === s.id)) {
+      selectedMap.set(s.id, Math.max(1, Math.min(20, Number(s.count) || 1)));
+    }
+  }
+  const countMemory = new Map(selectedMap);
+  let searchQuery = '';
+  let currentPage = 1;
+
   const peopleGroup=oldPicker.closest('.form-group');
   peopleGroup.classList.add('batch-people-group');
   const labelRow=peopleGroup.querySelector('.label-row');
-  const label=labelRow?.querySelector('label');if(label)label.outerHTML='<span class="field-label">出镜数字人与每人数量</span>';
-  let toggleAllBtn=null;
-  if(labelRow && people.length){
-    const manageLink=labelRow.querySelector('a.text-button');
-    const actions=document.createElement('div');
-    actions.className='batch-people-actions';
-    toggleAllBtn=document.createElement('button');
-    toggleAllBtn.type='button';
-    toggleAllBtn.id='batch-people-toggle';
-    toggleAllBtn.className='text-button batch-people-toggle';
-    toggleAllBtn.textContent='全选';
-    actions.appendChild(toggleAllBtn);
-    if(manageLink)actions.appendChild(manageLink);
-    labelRow.appendChild(actions);
+  const manageLink=labelRow?.querySelector('a.text-button');
+  if(labelRow){
+    labelRow.innerHTML=`<div class="batch-people-header-left"><span class="field-label">出镜数字人与每人数量</span><span class="batch-selected-pill" id="batch-selected-pill">已选 0 / ${people.length}</span></div><div class="batch-people-header-right"><div class="pg-search-wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><input type="text" id="batch-people-search" class="pg-search-input" placeholder="搜索数字人"> <button type="button" class="pg-search-clear" id="batch-people-search-clear" hidden aria-label="清空搜索">✕</button></div><button type="button" id="batch-people-toggle" class="pg-btn is-sm">全选</button><button type="button" id="batch-people-clear" class="pg-btn is-sm">清空</button>${manageLink ? manageLink.outerHTML : ''}</div>`;
   }
-  oldPicker.outerHTML=`<fieldset class="batch-people"><legend class="sr-only">选择出镜数字人与每人制作数量</legend>${people.map(p=>{const s=selections.find(x=>x.id===p.id);const tags=[];if(p.cover_template_id){const cv=state.styles?.covers?.find(x=>x.id===p.cover_template_id);if(cv)tags.push('封面：'+cv.name);}if(p.video_style_id){const vd=state.styles?.videos?.find(x=>x.id===p.video_style_id);if(vd)tags.push('视频：'+vd.name);}if(p.music_track_id){const tr=(state.music?.tracks||[]).find(t=>!t.archived&&t.id===p.music_track_id);tags.push(tr?'配乐：'+tr.name:'配乐待重选');}if(p.opening_avatar_enabled===false)tags.push('无开场数字人');else if(p.openingAsset?.status==='ready')tags.push('开场视频就绪');else if(p.opening_hook_text)tags.push('已绑片头');if(p.closing_hook)tags.push('已绑片尾');const platformCount=[p.xiaohongshu_account_id||p.platform_bindings?.xiaohongshu?.accountId,p.douyin_account_id||p.platform_bindings?.douyin?.accountId,p.channels_account_id||p.platform_bindings?.channels?.accountId,p.kuaishou_account_id||p.platform_bindings?.kuaishou?.accountId].filter(Boolean).length;if(platformCount)tags.push(platformCount+' 个平台账号');const subtitle=tags.length?tags.join(' · '):(p.ready?'已就绪 · 默认视觉风格':'待配置音色');return `<div class="batch-person ${s?'is-selected':''}"><label class="batch-person-choice"><input type="checkbox" data-queue-person="${E(p.id)}" aria-label="选择${E(p.name)}" ${s?'checked':''}>${p.hasPortrait?`<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="">`:icon('person')}<span><strong>${E(p.name)}</strong><small>${E(subtitle)}</small></span></label><div class="batch-person-count"><label class="sr-only" for="quantity-${E(p.id)}">${E(p.name)}制作数量</label><select data-search="false" id="quantity-${E(p.id)}" data-queue-count="${E(p.id)}" ${s?'':'disabled'}>${Array.from({length:20},(_,i)=>i+1).map(n=>`<option value="${n}" ${n===(s?.count||1)?'selected':''}>${n} 条</option>`).join('')}</select></div></div>`;}).join('')}</fieldset>`;
+  const toggleAllBtn = peopleGroup.querySelector('#batch-people-toggle');
+  const clearAllBtn = peopleGroup.querySelector('#batch-people-clear');
+  const searchInput = peopleGroup.querySelector('#batch-people-search');
+  const searchClearBtn = peopleGroup.querySelector('#batch-people-search-clear');
+  const selectedPill = peopleGroup.querySelector('#batch-selected-pill');
+
+  oldPicker.outerHTML=`<div id="batch-group-strip" class="batch-group-strip" hidden><div class="batch-group-strip-label">按分组选择</div><div class="batch-group-strip-pills" id="batch-group-strip-pills"></div></div><fieldset class="batch-people" id="batch-people-fieldset"><legend class="sr-only">选择出镜数字人与每人制作数量</legend></fieldset><div class="batch-people-footer" id="batch-people-footer"><span id="batch-people-page-info"></span><div class="pg-pager" id="batch-people-pager"></div></div>`;
+
+  const groupStripEl = peopleGroup.querySelector('#batch-group-strip');
+  const groupStripPills = peopleGroup.querySelector('#batch-group-strip-pills');
+  const fieldsetEl = peopleGroup.querySelector('#batch-people-fieldset');
+  const pageInfoEl = peopleGroup.querySelector('#batch-people-page-info');
+  const pagerEl = peopleGroup.querySelector('#batch-people-pager');
+
   const duration = oldCount.closest('.form-group');
   if (state.config.agent.mode === 'local') {
     duration.innerHTML = `<label class="field-label" for="target-duration">每条目标时长（秒）</label>
@@ -75,7 +89,8 @@ renderCreate=function(){
     duration.hidden = true;
     duration.closest('.form-row').classList.add('batch-title-row');
   }
-  const chosen=()=>[...f.querySelectorAll('[data-queue-person]:checked')].map(x=>({id:x.dataset.queuePerson,count:Number(f.querySelector('[data-queue-count="'+CSS.escape(x.dataset.queuePerson)+'"]').value)}));
+  const chosen=()=>people.filter(p=>selectedMap.has(p.id)).map(p=>({id:p.id,count:selectedMap.get(p.id)||1}));
+  window.getBatchSelectedPersonIds=()=>chosen().map(x=>x.id);
   const submit = f.querySelector('[type=submit]');
   $('#create-error').insertAdjacentHTML('beforebegin', '<p class="queue-connection" id="create-setup" role="status" hidden></p>');
   const paintSubmission = () => {
@@ -85,10 +100,161 @@ renderCreate=function(){
     submit.formNoValidate = Boolean(setup);
     submit.innerHTML = setup ? E(setup.action) + icon('arrow-right') : icon('plus') + ` 提交 ${slots.length} 条，加入队尾 ` + icon('arrow-right');
   };
-  const paint=()=>{const selected=chosen();slots=[];for(const p of selected){const person=people.find(x=>x.id===p.id);for(let i=0;i<p.count;i++)slots.push({key:p.id+':'+i,name:person.name,number:i+1});}const boxes=[...f.querySelectorAll('[data-queue-person]')];boxes.forEach(x=>{const row=x.closest('.batch-person');row.classList.toggle('is-selected',x.checked);row.querySelector('select').disabled=!x.checked;});if(toggleAllBtn){const allSelected=boxes.length>0&&boxes.every(x=>x.checked);toggleAllBtn.textContent=allSelected?'取消全选':'全选';toggleAllBtn.setAttribute('aria-pressed',String(allSelected));toggleAllBtn.title=allSelected?'取消勾选全部数字人':'一键勾选全部数字人';}let preview=$('#batch-order-preview');if(!preview){duration.closest('.form-row').insertAdjacentHTML('afterend','<div id="batch-order-preview" class="batch-order-preview"></div>');preview=$('#batch-order-preview');}preview.innerHTML=`<strong>本批次 ${slots.length} 条</strong><p>${selected.map(x=>E(people.find(p=>p.id===x.id).name)+' '+x.count+' 条').join(' → ')||'先选择出镜人物'}</p><small>按上方顺序追加到队尾，同一时刻只制作一条。</small>`;paintSubmission();window.refreshBatchMusicPreview?.();createDraft.people=selected;createDraft.person=selected[0]?.id;createDraft.count=slots.length;};
-  if(toggleAllBtn){toggleAllBtn.onclick=()=>{const boxes=[...f.querySelectorAll('[data-queue-person]')];const shouldSelect=!(boxes.length>0&&boxes.every(x=>x.checked));boxes.forEach(x=>{x.checked=shouldSelect;});paint();saveDraft();};}
+
+  function personRowHtml(p) {
+    const checked = selectedMap.has(p.id);
+    const cnt = selectedMap.get(p.id) || countMemory.get(p.id) || 1;
+    const tags=[];
+    if(p.cover_template_id){const cv=state.styles?.covers?.find(x=>x.id===p.cover_template_id);if(cv)tags.push('封面：'+cv.name);}
+    if(p.video_style_id){const vd=state.styles?.videos?.find(x=>x.id===p.video_style_id);if(vd)tags.push('视频：'+vd.name);}
+    if(p.music_track_id){const tr=(state.music?.tracks||[]).find(t=>!t.archived&&t.id===p.music_track_id);tags.push(tr?'配乐：'+tr.name:'配乐待重选');}
+    if(p.opening_avatar_enabled===false)tags.push('无开场数字人');
+    else if(p.openingAsset?.status==='ready')tags.push('开场视频就绪');
+    else if(p.opening_hook_text)tags.push('已绑片头');
+    if(p.closing_hook)tags.push('已绑片尾');
+    const platformCount=[p.xiaohongshu_account_id||p.platform_bindings?.xiaohongshu?.accountId,p.douyin_account_id||p.platform_bindings?.douyin?.accountId,p.channels_account_id||p.platform_bindings?.channels?.accountId,p.kuaishou_account_id||p.platform_bindings?.kuaishou?.accountId].filter(Boolean).length;
+    if(platformCount)tags.push(platformCount+' 个平台账号');
+    const subtitle=tags.length?tags.join(' · '):(p.ready?'已就绪 · 默认视觉风格':'待配置音色');
+    const gids = pgApi ? pgApi.groupIdsOf(p) : [];
+    const gObjs = gids.map(id => pgApi.byId(id)).filter(Boolean);
+    const gBadges = gObjs.slice(0, 2).map(g => `<span class="pg-tag">${E(g.name)}</span>`).join('')
+      + (gObjs.length > 2 ? `<span class="pg-tag is-muted">+${gObjs.length - 2}</span>` : '');
+    return `<div class="batch-person ${checked?'is-selected':''}"><label class="batch-person-choice"><input type="checkbox" data-queue-person="${E(p.id)}" aria-label="选择${E(p.name)}" ${checked?'checked':''}>${p.hasPortrait?`<img data-person-portrait="${E(p.id)}" src="${E(personPortraitUrl(p))}" alt="">`:icon('person')}<span><span class="batch-person-name-row"><strong>${E(p.name)}</strong>${gBadges}</span><small>${E(subtitle)}</small></span></label><div class="batch-person-count"><label class="sr-only" for="quantity-${E(p.id)}">${E(p.name)}制作数量</label><select data-search="false" id="quantity-${E(p.id)}" data-queue-count="${E(p.id)}" ${checked?'':'disabled'}>${Array.from({length:20},(_,i)=>i+1).map(n=>`<option value="${n}" ${n===cnt?'selected':''}>${n} 条</option>`).join('')}</select></div></div>`;
+  }
+
+  function renderGroupStrip() {
+    const groups = pgApi ? pgApi.list() : [];
+    if (!groups.length) {
+      groupStripEl.hidden = true;
+      return;
+    }
+    groupStripEl.hidden = false;
+    groupStripPills.innerHTML = groups.map(g => {
+      const members = pgApi.membersOf(g.id);
+      const total = members.length;
+      const hit = members.filter(p => selectedMap.has(p.id)).length;
+      const isFull = total > 0 && hit === total;
+      const isPartial = hit > 0 && hit < total;
+      const cls = isFull ? 'is-active' : (isPartial ? 'is-partial' : '');
+      const mark = isFull ? '☑' : (isPartial ? '⊟' : '☐');
+      const ratio = total ? `${hit}/${total}` : '0';
+      return `<button type="button" class="pg-pill ${cls}" data-batch-group="${E(g.id)}" ${total === 0 ? 'disabled' : ''}><span>${mark}</span><span>${E(g.name)}</span><span class="pg-pill-count">(${ratio})</span></button>`;
+    }).join('');
+    groupStripPills.querySelectorAll('[data-batch-group]').forEach(btn => {
+      btn.onclick = () => {
+        const gid = btn.dataset.batchGroup;
+        const members = pgApi.membersOf(gid);
+        if (!members.length) return;
+        const allIn = members.every(p => selectedMap.has(p.id));
+        if (allIn) {
+          members.forEach(p => selectedMap.delete(p.id));
+        } else {
+          members.forEach(p => {
+            if (!selectedMap.has(p.id)) selectedMap.set(p.id, countMemory.get(p.id) || 1);
+          });
+          currentPage = 1;
+        }
+        paint();
+        saveDraft();
+      };
+    });
+  }
+
+  function renderPeopleListPage() {
+    const matched = people.filter(p => pgApi ? pgApi.matchesSearch(p, searchQuery) : (!searchQuery.trim() || (p.name || '').toLowerCase().includes(searchQuery.trim().toLowerCase())));
+    // Selected people ALWAYS sorted first, unselected after (stable original order inside each partition)
+    const sorted = [
+      ...matched.filter(p => selectedMap.has(p.id)),
+      ...matched.filter(p => !selectedMap.has(p.id)),
+    ];
+    const total = sorted.length;
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    if (currentPage > totalPages) currentPage = totalPages;
+    const startIdx = (currentPage - 1) * PAGE_SIZE;
+    const pageItems = sorted.slice(startIdx, startIdx + PAGE_SIZE);
+
+    fieldsetEl.innerHTML = `<legend class="sr-only">选择出镜数字人与每人制作数量</legend>`
+      + (pageItems.length
+        ? pageItems.map(personRowHtml).join('')
+        : `<div class="batch-people-empty">${searchQuery.trim() ? `无匹配「${E(searchQuery.trim())}」的数字人` : '暂无数字人'}</div>`);
+
+    if (typeof refreshControls === 'function') refreshControls();
+
+    pageInfoEl.textContent = total
+      ? `第 ${startIdx + 1}–${startIdx + pageItems.length} 位 / 共 ${total} 位（每页 ${PAGE_SIZE} 位）`
+      : '共 0 位';
+    pagerEl.innerHTML = pgApi ? pgApi.buildPagerHtml(currentPage, totalPages) : '';
+    pagerEl.querySelectorAll('[data-pg-page]').forEach(btn => {
+      btn.onclick = () => {
+        const next = Number(btn.dataset.pgPage);
+        if (next >= 1 && next <= totalPages && next !== currentPage) {
+          currentPage = next;
+          renderPeopleListPage();
+        }
+      };
+    });
+  }
+
+  const paint=()=>{
+    const selected=chosen();
+    slots=[];
+    for(const p of selected){const person=people.find(x=>x.id===p.id);for(let i=0;i<p.count;i++)slots.push({key:p.id+':'+i,name:person.name,number:i+1});}
+    if(selectedPill) selectedPill.textContent=`已选 ${selected.length} / ${people.length}`;
+    if(toggleAllBtn){
+      const allSelected=people.length>0&&people.every(p=>selectedMap.has(p.id));
+      toggleAllBtn.textContent=allSelected?'取消全选':'全选';
+      toggleAllBtn.setAttribute('aria-pressed',String(allSelected));
+    }
+    if(clearAllBtn) clearAllBtn.disabled=selected.length===0;
+    renderGroupStrip();
+    renderPeopleListPage();
+    let preview=$('#batch-order-preview');if(!preview){duration.closest('.form-row').insertAdjacentHTML('afterend','<div id="batch-order-preview" class="batch-order-preview"></div>');preview=$('#batch-order-preview');}
+    preview.innerHTML=`<strong>本批次 ${slots.length} 条</strong><p>${selected.map(x=>E(people.find(p=>p.id===x.id).name)+' '+x.count+' 条').join(' → ')||'先选择出镜人物'}</p><small>按上方顺序追加到队尾，同一时刻只制作一条。</small>`;
+    paintSubmission();window.refreshBatchMusicPreview?.();createDraft.people=selected;createDraft.person=selected[0]?.id;createDraft.count=slots.length;
+  };
+  if(toggleAllBtn){toggleAllBtn.onclick=()=>{const allSelected=people.length>0&&people.every(p=>selectedMap.has(p.id));if(allSelected){selectedMap.clear();}else{people.forEach(p=>{if(!selectedMap.has(p.id))selectedMap.set(p.id,countMemory.get(p.id)||1);});currentPage=1;}paint();saveDraft();};}
+  if(clearAllBtn){clearAllBtn.onclick=()=>{selectedMap.clear();currentPage=1;paint();saveDraft();};}
+  if(searchInput){
+    searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+    searchInput.addEventListener('input', ()=>{
+      searchQuery = searchInput.value;
+      if(searchClearBtn) searchClearBtn.hidden = !searchQuery;
+      currentPage = 1;
+      renderPeopleListPage();
+    });
+  }
+  if(searchClearBtn){
+    searchClearBtn.onclick = ()=>{
+      searchQuery = '';
+      if(searchInput) searchInput.value = '';
+      searchClearBtn.hidden = true;
+      currentPage = 1;
+      renderPeopleListPage();
+      searchInput?.focus();
+    };
+  }
+  fieldsetEl.addEventListener('change', e => {
+    const t = e.target;
+    if (t.matches('[data-queue-person]')) {
+      const pid = t.dataset.queuePerson;
+      if (t.checked) {
+        selectedMap.set(pid, countMemory.get(pid) || 1);
+      } else {
+        selectedMap.delete(pid);
+      }
+      paint();
+      saveDraft();
+    } else if (t.matches('[data-queue-count]')) {
+      const pid = t.dataset.queueCount;
+      const val = Math.max(1, Math.min(20, Number(t.value) || 1));
+      countMemory.set(pid, val);
+      if (selectedMap.has(pid)) selectedMap.set(pid, val);
+      paint();
+      saveDraft();
+    }
+  });
   paint();const oldInput=f.oninput;
-  f.oninput=e=>{oldInput(e);createDraft.people=chosen();createDraft.person=createDraft.people[0]?.id;if(e.target.matches('[data-queue-person],[data-queue-count]'))paint();createDraft.count=slots.length;saveDraft();};
+  f.oninput=e=>{if(e.target.matches('#batch-people-search,[data-queue-person],[data-queue-count]'))return;oldInput?.(e);createDraft.people=chosen();createDraft.person=createDraft.people[0]?.id;createDraft.count=slots.length;saveDraft();};
   const note=f.querySelector('.inline-note');
   if(note&&state.config.agent.mode==='local')note.remove();
   else if(note&&hasServices()&&hasPerson())note.textContent=state.config.agent.mode==='local'?'提交后由本机工作台按顺序制作。':'提交后由 Agent 按顺序接单。';

@@ -1,0 +1,613 @@
+/* Digital Human Groups (数字人分组) - People Management & Create Task Picker */
+
+/* ===== People Management Toolbar ===== */
+.pg-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0 0 20px;
+  padding: 16px 18px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.pg-toolbar-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pg-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.pg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--ground);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, color .15s ease;
+}
+.pg-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.pg-pill.is-active {
+  background: var(--pine);
+  border-color: var(--pine);
+  color: #f4f9ec;
+  font-weight: 600;
+}
+.pg-pill.is-partial {
+  background: var(--soft);
+  border-color: var(--accent);
+  color: var(--pine-deep);
+  font-weight: 600;
+}
+.pg-pill .pg-pill-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.pg-toolbar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pg-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.pg-search-wrap > svg {
+  position: absolute;
+  left: 11px;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.pg-search-input {
+  height: 36px;
+  width: 200px;
+  padding: 0 30px 0 33px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--ground);
+  color: var(--ink);
+  font-size: 13px;
+}
+.pg-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--paper);
+}
+.pg-search-clear {
+  position: absolute;
+  right: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.pg-search-clear:hover {
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.pg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--ground);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, color .15s ease;
+}
+.pg-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--soft);
+}
+.pg-btn.is-primary {
+  background: var(--pine);
+  border-color: var(--pine);
+  color: #f4f9ec;
+  font-weight: 600;
+}
+.pg-btn.is-primary:hover:not(:disabled) {
+  background: var(--primary-hover, #1f5149);
+  border-color: var(--primary-hover, #1f5149);
+}
+.pg-btn.is-active {
+  background: var(--soft);
+  border-color: var(--accent);
+  color: var(--pine-deep);
+  font-weight: 600;
+}
+.pg-btn.is-danger {
+  color: var(--danger);
+}
+.pg-btn.is-danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: rgba(180, 62, 47, 0.07);
+}
+.pg-btn.is-sm {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.pg-group-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.pg-group-meta-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.pg-group-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Batch Assignment Bar */
+.pg-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--soft);
+}
+.pg-batch-left,
+.pg-batch-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.pg-batch-count strong {
+  color: var(--pine);
+  font-variant-numeric: tabular-nums;
+}
+.pg-batch-link {
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.pg-batch-select {
+  height: 32px;
+  min-width: 148px;
+  max-width: 220px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+/* Card Group Badges & Batch Selection State */
+.person-card {
+  position: relative;
+}
+.person-card.pg-selectable {
+  cursor: pointer;
+  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+}
+.person-card.pg-selectable:hover {
+  border-color: var(--accent);
+}
+.person-card.pg-batch-checked {
+  border-color: var(--pine);
+  box-shadow: 0 0 0 2px rgba(22, 61, 55, 0.18);
+}
+.pg-card-check {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 4;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1.5px solid var(--pine);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+}
+.pg-card-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--pine);
+  cursor: pointer;
+}
+
+.person-card-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+}
+.pg-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  background: #edf3e7;
+  color: var(--pine-deep);
+  border: 1px solid #d5e2ca;
+  white-space: nowrap;
+}
+.pg-tag.is-muted {
+  background: var(--ground);
+  color: var(--muted);
+  border-color: var(--line);
+}
+
+.pg-empty {
+  grid-column: 1 / -1;
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+
+/* ===== Group Create / Rename / Delete Dialogs ===== */
+dialog.pg-dialog {
+  width: min(540px, calc(100vw - 32px));
+  max-width: 540px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 24px 60px rgba(15, 36, 32, 0.22);
+  overflow: hidden;
+}
+dialog.pg-dialog::backdrop {
+  background: rgba(16, 34, 30, 0.45);
+  backdrop-filter: blur(3px);
+}
+dialog.pg-dialog.is-compact {
+  width: min(440px, calc(100vw - 32px));
+  max-width: 440px;
+}
+.pg-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--line);
+}
+.pg-dialog-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.pg-dialog-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  cursor: pointer;
+}
+.pg-dialog-close:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+.pg-dialog-body {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.pg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.pg-field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.pg-field input.input {
+  height: 40px;
+  margin: 0;
+}
+.pg-field input.input.is-error {
+  border-color: var(--danger);
+}
+.pg-field-error {
+  margin: 0;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+.pg-existing-box {
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--ground);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pg-existing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pg-existing-head strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+.pg-existing-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pg-existing-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font-size: 12px;
+  min-width: 0;
+}
+.pg-existing-item > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.pg-existing-item > span:last-child {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.pg-existing-item.is-dup {
+  border-color: var(--danger);
+  background: rgba(180, 62, 47, 0.08);
+}
+.pg-existing-item.is-dup > span:last-child {
+  color: var(--danger);
+  font-weight: 600;
+}
+.pg-existing-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 12px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pg-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 22px 18px;
+  border-top: 1px solid var(--line);
+}
+.pg-dialog-foot .secondary,
+.pg-dialog-foot .primary {
+  min-height: 38px;
+  padding: 0 18px;
+  font-size: 13px;
+}
+
+/* Shared Compact Pager */
+.pg-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.pg-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.pg-pager-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.pg-pager-btn.is-active {
+  background: var(--pine);
+  border-color: var(--pine);
+  color: #f4f9ec;
+  font-weight: 600;
+}
+.pg-pager-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* ===== Create Task: Group Quick-Select, Search, Checked-First 20/page ===== */
+.batch-people-header-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 12px;
+}
+.batch-people-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.batch-selected-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: #edf3e7;
+  color: var(--pine-deep);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.batch-people-header-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-group-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  margin: 0 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--ground);
+}
+.batch-group-strip-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.batch-group-strip-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.batch-person-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.batch-person-choice .batch-person-name-row strong {
+  display: inline;
+}
+
+.batch-people-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-people-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--ground);
+}
+
+@media (max-width: 760px) {
+  .pg-toolbar {
+    padding: 14px;
+  }
+  .pg-search-input {
+    width: 100%;
+    min-width: 160px;
+  }
+  .pg-toolbar-controls,
+  .batch-people-header-right {
+    width: 100%;
+  }
+  .pg-search-wrap {
+    flex: 1 1 160px;
+  }
+  .pg-existing-grid {
+    grid-template-columns: 1fr;
+  }
+}

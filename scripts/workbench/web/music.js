@@ -55,7 +55,9 @@ renderCreate=function(){
       $('#batch-music-preview').innerHTML=t?`<div class="batch-music-caption">${E(t.name)}（整批统一覆盖）<span>${musicDuration(t.duration)}</span></div><audio data-duration="${t.duration}" controls preload="none" aria-label="试听本批次背景音乐" src="${E(t.url)}"></audio>`:'<p class="inline-error">这首配乐已收起，请重新选择。</p>';
       return;
     }
-    const checkedIds=[...f.querySelectorAll('[data-queue-person]:checked')].map(el=>el.dataset.queuePerson);
+    const checkedIds=typeof window.getBatchSelectedPersonIds==='function'
+      ? window.getBatchSelectedPersonIds()
+      : [...f.querySelectorAll('[data-queue-person]:checked')].map(el=>el.dataset.queuePerson);
     const chosenPeople=(checkedIds.length?checkedIds:[createDraft.person||state.config.defaultPerson].filter(Boolean)).map(pid=>state.config.people.find(p=>p.id===pid)).filter(Boolean);
     const def=musicDefault();
     if(!chosenPeople.length){
