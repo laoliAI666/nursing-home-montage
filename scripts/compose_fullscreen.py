@@ -180,7 +180,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'double-pill':
         ts, tw = _fit_text_size(metrics_typo, headline, 56, 36, 740)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 32, 740)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 24, 740)
         pw1 = max(420, min(920, tw + 110))
         pw2 = max(380, min(900, bw + 100))
         parts = [
@@ -195,7 +195,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'minimal-corner':
         ts, tw = _fit_text_size(metrics_typo, headline, 42, 30, 520)
-        bs, bw = _fit_text_size(metrics_typo, brand, 38, 28, 520)
+        bs, bw = _fit_text_size(metrics_typo, brand, 38, 22, 520)
         card_w = max(380, min(680, max(tw, bw) + (150 if sticker_key else 84)))
         tx = 166 if sticker_key else 90
         parts = [
@@ -209,7 +209,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
     if variant == 'split-badge':
         badge_text = h.get('badgeText', '实探')
         ts, tw = _fit_text_size(metrics_typo, headline, 50, 34, 640)
-        bs, bw = _fit_text_size(metrics_typo, brand, 46, 32, 640)
+        bs, bw = _fit_text_size(metrics_typo, brand, 46, 24, 640)
         card_w = 944
         bx = 68
         parts = [
@@ -223,7 +223,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'editorial-lines':
         ts, tw = _fit_text_size(metrics_typo, headline, 58, 38, 860)
-        bs, bw = _fit_text_size(metrics_typo, brand, 50, 34, 860)
+        bs, bw = _fit_text_size(metrics_typo, brand, 50, 26, 860)
         lc = h.get('lineColor', '#FFFFFF')
         st = h.get('stroke', '#000000')
         parts = [
@@ -238,7 +238,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'vlog-underline':
         ts, tw = _fit_text_size(metrics_typo, headline, 58, 38, 820)
-        bs, bw = _fit_text_size(metrics_typo, brand, 50, 34, 820)
+        bs, bw = _fit_text_size(metrics_typo, brand, 50, 26, 820)
         st = h.get('stroke', '#1E3A2F')
         lc = h.get('lineColor', '#A7D796')
         parts = [
@@ -252,7 +252,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'glow-band':
         ts, tw = _fit_text_size(metrics_typo, headline, 58, 38, 880)
-        bs, bw = _fit_text_size(metrics_typo, brand, 50, 34, 880)
+        bs, bw = _fit_text_size(metrics_typo, brand, 50, 26, 880)
         bc = border or '#FF6B4A'
         parts = [
             f'<rect x="44" y="134" width="992" height="184" rx="22" fill="{esc(bg)}"/>',
@@ -265,7 +265,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'glass-left-bar':
         ts, tw = _fit_text_size(metrics_typo, headline, 54, 36, 760)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 32, 760)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 24, 760)
         parts = [
             f'<rect x="64" y="132" width="952" height="182" rx="20" fill="{esc(bg)}" stroke="{esc(border or "#DCEABC88")}" stroke-width="3"/>',
             f'<rect x="64" y="132" width="16" height="182" rx="8" fill="{esc(h.get("bar","#DCEABC"))}"/>',
@@ -278,7 +278,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'icon-card':
         ts, tw = _fit_text_size(metrics_typo, headline, 52, 34, 700)
-        bs, bw = _fit_text_size(metrics_typo, brand, 46, 32, 700)
+        bs, bw = _fit_text_size(metrics_typo, brand, 46, 24, 700)
         icon_key = h.get('icon', '')
         parts = [
             f'<rect x="64" y="132" width="952" height="182" rx="{radius}" fill="{esc(bg)}" stroke="{esc(border or "#C89B54")}" stroke-width="{border_w}"/>',
@@ -290,7 +290,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'taped-card':
         ts, tw = _fit_text_size(metrics_typo, headline, 54, 36, 800)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 34, 800)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 26, 800)
         sh = h.get('shadow', '#D96B43')
         parts = [
             f'<rect x="82" y="146" width="932" height="176" rx="16" fill="{esc(sh)}"/>',
@@ -306,7 +306,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant in ('comic-flag', 'comic-card'):
         ts, tw = _fit_text_size(metrics_typo, headline, 56, 36, 800)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 34, 800)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 26, 800)
         sh = h.get('shadow', '#181818')
         rot = -1.5 if variant == 'comic-flag' else 0
         body = [
@@ -322,7 +322,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'hazard-card':
         ts, tw = _fit_text_size(metrics_typo, headline, 54, 36, 800)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 34, 800)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 26, 800)
         ac = border or '#FFD426'
         stripes = ''.join(
             f'<polygon points="{x},132 {x+24},132 {x+10},152 {x-14},152" fill="#181A1E"/>'
@@ -341,7 +341,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'viewfinder':
         ts, tw = _fit_text_size(metrics_typo, headline, 52, 34, 820)
-        bs, bw = _fit_text_size(metrics_typo, brand, 46, 32, 820)
+        bs, bw = _fit_text_size(metrics_typo, brand, 46, 26, 820)
         cc = h.get('cornerColor', '#FFFFFF')
         dc = h.get('dotColor', '#FF3B30')
         parts = [
@@ -358,7 +358,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'live-pill':
         ts, tw = _fit_text_size(metrics_typo, headline, 52, 34, 780)
-        bs, bw = _fit_text_size(metrics_typo, brand, 46, 32, 780)
+        bs, bw = _fit_text_size(metrics_typo, brand, 46, 24, 780)
         dc = h.get('dotColor', '#4ADE80')
         parts = [
             f'<rect x="64" y="132" width="952" height="182" rx="91" fill="{esc(bg)}" stroke="{esc(border or dc)}" stroke-width="4"/>',
@@ -370,7 +370,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'top-bottom-bar':
         ts, tw = _fit_text_size(metrics_typo, headline, 56, 36, 840)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 34, 840)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 26, 840)
         lc = h.get('lineColor') or border or '#E5C07B'
         parts = [
             f'<rect x="64" y="132" width="952" height="184" rx="14" fill="{esc(bg)}"/>',
@@ -385,7 +385,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     if variant == 'bottom-bar-card':
         ts, tw = _fit_text_size(metrics_typo, headline, 54, 36, 820)
-        bs, bw = _fit_text_size(metrics_typo, brand, 48, 34, 820)
+        bs, bw = _fit_text_size(metrics_typo, brand, 48, 26, 820)
         bar = h.get('bar', '#5CE1E6')
         parts = [
             f'<rect x="64" y="132" width="952" height="184" rx="18" fill="{esc(bg)}"/>',
@@ -399,7 +399,7 @@ def _svg_header(vspec, headline, brand, metrics_typo, stickers):
 
     # Default 'card-border'
     ts, tw = _fit_text_size(metrics_typo, headline, 54, 36, 820)
-    bs, bw = _fit_text_size(metrics_typo, brand, 48, 34, 820)
+    bs, bw = _fit_text_size(metrics_typo, brand, 48, 26, 820)
     stroke_attr = f' stroke="{esc(border)}" stroke-width="{border_w}"' if border else ''
     parts = [
         f'<rect x="64" y="132" width="952" height="184" rx="{radius}" fill="{esc(bg)}"{stroke_attr}/>',
@@ -705,19 +705,32 @@ def compose(job):
     all_text=''.join(''.join(c['lines']) for c in cues)+_rendered_subtitle_corpus(job)+json.dumps(inst,ensure_ascii=False)+''.join(str(c[2]) for c in timeline['chapters'])
     font_styles=font_subset(job,'OrangeRounded',match['file'],match.get('index'),all_text)
     label_metrics=None
+    brand_metrics=None
     roles=cfg['template'].get('overrides',{}).get('fonts',{})
     for role,family in [('body','OrangeLabel'),('title','TitleFace'),('subtitle','BrandFace')]:
         definition=roles.get(role,{})
         path=definition.get('file') or str(SKILL/'assets/NotoSansSC-Black.otf');index=definition.get('index')
         font_styles+=font_subset(job,family,path,index,all_text)
         if role=='body':label_metrics=Typography(path,index,cap)
+        elif role=='subtitle':brand_metrics=Typography(path,index,cap)
     esc=lambda s:html.escape(str(s),quote=True)
     styles='#root{position:absolute;inset:0;pointer-events:none}.overlay{position:absolute;inset:0;width:100%;height:100%}'
     def document(ident,body):
         return f'<template><style>{styles}</style><div id="root" data-composition-id="{ident}" data-width="1080" data-height="1920"><svg class="overlay" width="1080" height="1920" viewBox="0 0 916 1717" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">{body}</svg></div><script>const tl=gsap.timeline({{paused:true}});window.__timelines["{ident}"]=tl;</script></template>'
     inst=read(job/'institution.json');h=spec['header'];hx,hy=h['translation']
     brand=re.sub(r'\s*·\s*',' · ',inst['displayName']).strip()
-    ui=f'''<g transform="translate({hx*916/1080} {hy*1717/1920}) scale({h['scale']})"><text x="458" y="220" text-anchor="middle" font-family="TitleFace" font-size="86" font-weight="900" font-style="italic" textLength="{h['title_width']}" lengthAdjust="spacingAndGlyphs" fill="white" stroke="#14100C" stroke-width="10" paint-order="stroke fill" stroke-linejoin="round" style="text-shadow:0 4px 6px #0008">{esc(inst['headline'])}</text><path fill="#FF941F" d="M58 265L788 251L856 265L829 278L877 288L853 304L887 316L871 330L883 344L858 354L871 370L827 383L92 401L38 383L51 369L24 351L45 337L26 321L55 306L42 291L76 281Z"/><text x="458" y="353" text-anchor="middle" font-family="BrandFace" font-weight="900" font-style="italic" font-size="82" textLength="{h['brand_width']}" lengthAdjust="spacingAndGlyphs" fill="white" stroke="#111" stroke-width="10" paint-order="stroke fill" stroke-linejoin="round">{esc(brand)}</text></g>'''
+    brand_max_w=float(h['brand_width'])
+    brand_natural=_measure_text(brand_metrics,brand,82) if brand_metrics else 0.0
+    if brand_metrics and brand_natural>brand_max_w:
+        fitted_size,fitted_len=_fit_text_size(brand_metrics,brand,82,34,brand_max_w)
+        brand_size_str=f'{fitted_size:.2f}'.rstrip('0').rstrip('.')
+        brand_len_str=f'{fitted_len:.2f}'.rstrip('0').rstrip('.')
+        brand_y_str=f'{353.0-(82.0-fitted_size)*0.34:.1f}'.rstrip('0').rstrip('.')
+    else:
+        brand_size_str='82'
+        brand_len_str=str(h['brand_width'])
+        brand_y_str='353'
+    ui=f'''<g transform="translate({hx*916/1080} {hy*1717/1920}) scale({h['scale']})"><text x="458" y="220" text-anchor="middle" font-family="TitleFace" font-size="86" font-weight="900" font-style="italic" textLength="{h['title_width']}" lengthAdjust="spacingAndGlyphs" fill="white" stroke="#14100C" stroke-width="10" paint-order="stroke fill" stroke-linejoin="round" style="text-shadow:0 4px 6px #0008">{esc(inst['headline'])}</text><path fill="#FF941F" d="M58 265L788 251L856 265L829 278L877 288L853 304L887 316L871 330L883 344L858 354L871 370L827 383L92 401L38 383L51 369L24 351L45 337L26 321L55 306L42 291L76 281Z"/><text x="458" y="{brand_y_str}" text-anchor="middle" font-family="BrandFace" font-weight="900" font-style="italic" font-size="{brand_size_str}" textLength="{brand_len_str}" lengthAdjust="spacingAndGlyphs" fill="white" stroke="#111" stroke-width="10" paint-order="stroke fill" stroke-linejoin="round">{esc(brand)}</text></g>'''
     timeline=read(job/'natural-timeline.json');x,y,w,height=spec['chapter']['rect']
     for i,(st,du,label) in enumerate(timeline['chapters']):
         if not str(label or '').strip():continue

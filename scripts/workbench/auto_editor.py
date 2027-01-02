@@ -470,28 +470,44 @@ class Editor:
             del sentences[index]
 
     def fit_institution_labels(self, institution, context, candidate):
-        fields = ('displayName', 'headline')
-        invalid = [key for key in fields if not self.short_label(institution.get(key))]
+        locked_name = re.sub(r'[\r\n]+', '', str((context or {}).get('institutionName') or '')).strip()
+        if locked_name:
+            institution['name'] = locked_name
+            institution['displayName'] = locked_name
+        invalid = []
+        if not locked_name and not self.short_brand_label(institution.get('displayName')):
+            invalid.append('displayName')
+        if not self.short_label(institution.get('headline')):
+            invalid.append('headline')
         if not invalid:
             return
         labels = self.ask(
-            '只修正片中标题条的字段，每项 1 至 12 个字符，空格和标点也计数。'
-            'displayName 用真实机构简称，headline 用简短的实地探访主题。保留原意和原文限定，'
-            '禁止新增事实。按 labels 给出的键返回 JSON，值是字符串。',
+            '只修正片中标题条的字段：headline 为 1 至 12 个字符的简短实地探访主题；'
+            'displayName 为完整准确的真实机构名称（1 至 24 个字符，保留括号内院区或地名，禁止缩写删地名）。'
+            '保留原意和原文限定，禁止新增事实。按 labels 给出的键返回 JSON，值是字符串。',
             {'institutionName': institution.get('name', ''), 'labels': {key: institution.get(key) for key in invalid},
              'requirements': context['requirements']}, max_tokens=256)
         for key in invalid:
             label = labels.get(key)
-            if self.short_label(label):
+            if key == 'headline':
+                if self.short_label(label):
+                    institution[key] = label.strip()
+                else:
+                    institution[key] = '养老机构实地探访'
+            elif self.short_brand_label(label):
                 institution[key] = label.strip()
-            elif key == 'headline':
-                institution[key] = '养老机构实地探访'
+            elif self.short_brand_label(institution.get('name')):
+                institution[key] = str(institution['name']).strip()
             else:
-                raise PlanError('请给出最多 12 字、能对应真实机构名称的 displayName。', candidate)
+                raise PlanError('请给出准确完整的机构名称作为 displayName（不超过 24 字）。', candidate)
 
     @staticmethod
     def short_label(value):
         return isinstance(value, str) and bool(value.strip()) and len(value) <= 12 and not any(c in value for c in '\r\n')
+
+    @staticmethod
+    def short_brand_label(value):
+        return isinstance(value, str) and bool(value.strip()) and len(value.strip()) <= 24 and not any(c in value for c in '\r\n')
 
     def complete_common_facts(self, sentences, facts, missing, media, length):
         needed = {row['id']: row for row in facts if row['id'] in missing}
@@ -1141,9 +1157,11 @@ class Editor:
             '"coverAngle":"本条封面主题","topicAuthorization":""}。三项角度均填写具体内容，只基于已提供资料完成，不要向用户提问。'
             'plan 必须同时包含 institution、sentences、cover 和 publication。'
             'asrPrompt 可给出本稿实际出现的少见专名，供配音识别复核使用，不能换掉任何口播用词。'
-            'institution.displayName 和 institution.headline 各最多 12 字，标点也计入。'
+            'institution.displayName 必须原样保留完整机构名称（含括号内院区/地名，禁止缩删地名）；institution.headline 最多 12 字（标点计入）。'
+            '章节角标 label 固定规范：第 1 句（开头钩子）填 "实地探访"；最后 1 句（片尾咨询引导）填 ""（不显示角标）；'
+            '中间正文小节必须且只能从 ["院区概览","交通区位","医养配套","照护服务","居住环境","膳食服务","院内生活"] 中按句意选择，均不贴合时填兜底词 "院区介绍"，严禁自造其他词或跨行业词。'
             '封面放在 plan.cover，包含 main_title 和三个 labels；发布文案放在 plan.publication，'
-            '包含 title、description 和五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁填写 f1/e1/M1 等内部编号）。两个字段都按同一条完整口播撰写。'
+            '包含 title、description（提及机构时使用完整正式机构名，保留括号内院区/地名）和五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁填写 f1/e1/M1 等内部编号）。两个字段都按同一条完整口播撰写。'
             + (
                 f'结尾最后一句（kind=cta）须以该数字人绑定的固定片尾钩子为蓝本，严格保留人物称呼、数字、引流关键词与原意，并转为地道广东话（粤语）口语（禁括号）：「{bound_hook}」。\n'
                 if adapt_hook else
@@ -1192,7 +1210,9 @@ class Editor:
         if visual_style.get('videoStyleId'):
             plan['settings'].setdefault('template', {})['id'] = visual_style['videoStyleId']
         if context['institutionName']:
-            plan['institution']['name'] = context['institutionName']
+            full_inst_name = re.sub(r'[\r\n]+', '', str(context['institutionName'])).strip()
+            plan['institution']['name'] = full_inst_name
+            plan['institution']['displayName'] = full_inst_name
         self.fit_institution_labels(plan['institution'], context, result)
         selected = {x['path']: x for x in context['media']}
         fact_media = {fact['id']: fact.get('mediaPaths', []) for fact in facts}
@@ -1207,15 +1227,22 @@ class Editor:
                 raise PlanError(f'分镜须按锁定的 {len(spoken)} 个段落逐一返回。')
             for i, (row, text) in enumerate(zip(sentences, spoken)):
                 row.update(text=text,kind='hook' if i == 0 else 'cta' if i == len(spoken) - 1 else 'fact')
+        from media_normalize import normalize_chapter_label
+        total_sentences = len(sentences)
         for i, sentence in enumerate(sentences):
             if not isinstance(sentence, dict) or not isinstance(sentence.get('text'), str) or not isinstance(sentence.get('shots'), list):
                 raise PlanError(f'第 {i + 1} 句须包含口播 text 和 shots 数组。')
             # Layout uses the measured speech and glyph geometry in the render engine.
             sentence.pop('captions', None)
             raw_label = re.sub(r'[\r\n]+', '', str(sentence.get('label') or '')).strip()
-            if not raw_label:
-                raw_label = '开场介绍' if i == 0 else '咨询引导' if sentence.get('kind') == 'cta' else '要点介绍'
-            sentence['label'] = raw_label
+            sent_kind = str(sentence.get('kind') or ('hook' if i == 0 else 'fact')).strip().lower()
+            sentence['label'] = normalize_chapter_label(
+                raw_label,
+                kind=sent_kind,
+                index=i,
+                total=total_sentences,
+                sentence_text=sentence.get('text', ''),
+            )
             if bound_hook and i == len(sentences) - 1 and sentence.get('kind') == 'cta':
                 if adapt_hook:
                     adapted_cta = sentence['text'].strip() or bound_hook
@@ -1469,9 +1496,9 @@ class Editor:
             '给已经定稿的口播小节选镜头、绑定原文、编写封面和发布文案。spokenSegments 的每个编号恰好返回一次，'
             '用 segments 对象相同的数字键，禁止合并、拆分或改写台词。每条记录含 label、factIds、shots'
             + ('、subtitleText' if need_mandarin_subs else '') + '；'
-            'label 为该小节的简短章节标签（2 至 10 个常用汉字，不含换行、括号或特殊符号）；'
-            '【角标防错配硬规则】只有当该小节至少有一个 match="direct" 的对应实拍镜头时，label 才允许写具体物理场所名（如“居住空间”“营养餐厅”“户外花园”）；'
-            '若该小节所有镜头均为 match="context"（无直拍画面，用院区通用空镜作背景），label 禁止写具体场所名，必须改用非空间主题词（如“医养配套”“交通区位”“照护服务”“院内生活”“入住说明”）或留空字符串 ""！'
+            '【角标固定白名单规则】第 1 小节（开头钩子）label 固定填 "实地探访"；最后 1 小节（片尾咨询引导）label 固定填 ""（不显示角标）；'
+            '中间所有正文小节的 label 必须且只能从固定安全主题白名单 ["院区概览","交通区位","医养配套","照护服务","居住环境","膳食服务","院内生活"] 中按该小节口播内容选择，若均不贴合则填兜底词 "院区介绍"；'
+            '严禁自造白名单之外的词、具体物理房间名或跨行业词/错别字（如“入学说明”）！'
             '选镜时优先匹配与台词主题一致的实拍画面（例如提到户外广场、花园、步道、散步时优先选 sceneType 为 garden 的户外庭院/广场/步道视频，即使 lowRes 为 true 也优于拿大门招牌墙硬撑）；无直拍素材作 context 背景时优先选 lowRes 为 false 且 genericSafe 为 true 的院区环境/大堂/走廊/公区空镜，严禁拿卫生间、特写或无关科室镜头垫背景。'
             + sub_rule +
             'factIds 根据实际台词匹配，核心事实优先用 f 编号，其他可用 e 编号。每个事实小节需有来源。'
@@ -1480,12 +1507,12 @@ class Editor:
             '【剪辑防重与时长硬约束】对照 segmentEstimatedSeconds 和各视频的 duration：每小节所选镜头的可用时长合计必须不少于该小节的预估秒数；'
             '第 1 小节（开头）配约 2 秒一个的快切运动实拍混剪（例如 6–8 秒开头配 3–4 个不同运动视频，吸引观众停留）；正文单镜头不超过 4 秒，长句配 2–4 个不同素材，避免单段视频长时间停留、循环播放或短闪切；'
             '相邻两个小节的首尾以及同一小节内部，禁止连续使用同一段素材（同一 M 编号）或同一 sceneGroup（拍同一面大门/同一机位的不同视频），优先轮换本机构其他相关实拍。'
-            'plan.institution 填 name、displayName、headline，后两项最多 12 字。'
+            'plan.institution 填 name、displayName、headline：name 和 displayName 必须原样保留完整机构名称（含括号内院区/地名，禁止缩删地名），headline 最多 12 字。'
             'plan.cover 填不带分行标记（严禁使用 / 或换行符）的 main_title 字符串和恰好三个 labels，每项含 text、source 和视频提帧秒 time。'
             '每枚封面标签 text 严格控制在 2 至 5 个汉字内（如“院区环境”“居住空间”“活动空间”），超过 5 个汉字会放不下。'
             '封面 source 填能直接支持标签的 M 开头素材编号，不使用 f 或 e 开头的事实编号。'
             '按锁定稿实际开场确定封面标题，综合带看稿（特别是通用带看开场时）封面主标题和发布标题必须使用综合探访口径（如“带你实地看看这家养老院”），严禁用某个细分小点（如“看看文娱安排”）重新限定整条主题。'
-            'plan.publication 填 title、description、五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁把 f1/f2/e1/M1 等内部编号放进 topics），数字用 factIds 引用原文。'
+            'plan.publication 填 title、description（提及机构时使用完整正式机构名，保留括号内院区/地名）、五个不同的中文社媒 topics（如“养老院探访”“适老化设计”，严禁把 f1/f2/e1/M1 等内部编号放进 topics），数字用 factIds 引用原文。'
             '三项策划角度填具体语义。综合稿的 topicAuthorization 必须为空字符串；用户明确要求专题时才填对应原话。'
             '返回 {"segments":{"1":{"label":"小节",' + ('"subtitleText":"标准普通话字幕",' if need_mandarin_subs else '') + '"factIds":["f1"],"shots":[]}},'
             '"plan":{"institution":{},"cover":{},"publication":{}},"openingAngle":"","structure":"","coverAngle":"",'
@@ -1712,12 +1739,13 @@ class Editor:
             '打回时在审核说明中用 audit 的 sentences[下标] 精确指明需要修改的句子。'
             '环境背景已在分镜备注标注，且口播未把镜头中的场所说成事实现场时，可直接通过，不要求口播念出处或画面说明。'
             '若必讲提纲或原文中的服务、交通、周边医疗、活动室名称在本机构实拍素材中本就无直拍镜头，只要分镜已标 match=context 作院内环境背景且口播未宣称“镜头/画面可见该现场”，不得以“缺少直拍画面/文画关系弱”将 hardChecksPassed 判为 false，有优化建议只写入 styleIssues。'
-            '【五条硬红线】只要出现以下五类问题之一，必须将 hardChecksPassed 设为 false 硬打回并精确指出 sentences[下标]：'
+            '【六条硬红线】只要出现以下六类问题之一，必须将 hardChecksPassed 设为 false 硬打回并精确指出 sentences[下标]：'
             '1）编造文字原文不存在的事实、数字、机构名、明显事实错误，或把仅出现在视频/图片画面识别里但文字原文未提及的物件/牌匾/设施（如按摩床、扶手、展板等）写进口播；'
             '2）医疗治愈/疗效/改善认知/延缓衰退等夸大或未经核实的效果承诺；'
             '3）口播把仅作环境背景的画面硬说成对应房间或服务正在发生的实拍现场；'
             '4）漏掉用户明确指定的要求或主题；'
-            '5）篇内相邻句或跨句重复念同一核心事实或近乎相同的句子（如连续两句重复“中央空调和新风系统、居室通透明亮”）。'
+            '5）篇内相邻句或跨句重复念同一核心事实或近乎相同的句子（如连续两句重复“中央空调和新风系统、居室通透明亮”）；'
+            '6）顶部机构展示名（institution.displayName）与资料库正式机构名不一致或删漏括号内院区/地名，或章节角标（sentences[i].label）出现错别字/跨行业违和词（如“入学说明”）/片尾误挂角标。'
             '若首句（kind=hook）来自工作台固定开头钩子模板库，或末句（kind=cta）来自数字人绑定的固定片尾钩子（含广东话口语转换版），其中的出镜人称呼、探访系列口径及互动引导属于既定模板设定，不得判为事实错误或硬打回。'
             '轻微的口语化缩略（例如把“10分钟即可抵达就医”简说成“10分钟可达”、口语省去“最大程度”等修饰语）、服务清单长短、段落节奏或背景镜头贴合度优化，均属于风格建议，必须将 hardChecksPassed 设为 true，仅写入 styleIssues，不得硬打回。'
             '审核口语质量、覆盖范围、结尾咨询、封面及发布文案。'
@@ -1760,7 +1788,8 @@ class Editor:
 
         _HARD_NOTE_RE = re.compile(
             r'黑屏|全黑|裂图|破图|空白画面|错人|换人|脸部严重变形|严重裁切|严重遮挡|'
-            r'角标.*错|标签.*错|室内.*户外|户外.*室内|场景.*不符|指鹿为马|图文严重不符'
+            r'角标.*错|标签.*错|室内.*户外|户外.*室内|场景.*不符|指鹿为马|图文严重不符|'
+            r'入学|错别字|机构名.*缺|院名.*缺|压扁|误挂角标'
         )
         _BENIGN_WARNING_RE = re.compile(r'无明显|未见明显|无异常|无硬缺陷|无错配|无冲突|清晰可读|合规|正常过渡')
         _ACTIONABLE_WARNING_RE = re.compile(r'建议|提醒|注意|偏弱|略|模糊|裁切|遮挡|突兀|重叠|闪切|不符|错位|异常|变形')
@@ -1772,7 +1801,8 @@ class Editor:
                 instructions
                 + '查看每张图，区分硬缺陷（blocking）与一般提醒（warnings）：\n'
                 + '1) 仅当出现【硬缺陷】时才记入 blocking 并将 ok 设为 false：黑屏/破图（black_frame/broken_image）、'
-                + '错挂具体场所角标（如室内大厅或餐桌却挂“户外休闲广场”角标，category="wrong_scene_label"）、'
+                + '错挂具体场所角标或角标出现错别字/非养老跨行业违和词（如养老院出现“入学说明”、片尾留言引导句误挂角标，category="wrong_scene_label"）、'
+                + '顶部机构名称缺失院区/地名或被严重压扁溢出（category="text_defect"）、'
                 + '数字人错人或严重畸变（wrong_person）、字幕/标题被严重裁切或遮挡导致不可读（severe_occlusion）。\n'
                 + '2) 【不得误杀】合法背景垫镜（口播讲服务/区位/医疗/费用，画面放院区大堂/走廊/公区通用空镜，角标为抽象主题词如“医养配套/交通区位/院内生活”或无角标）完全合规，'
                 + '单帧自然眨眼或同场景静态过渡也不算硬缺陷。\n'

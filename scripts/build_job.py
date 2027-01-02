@@ -394,8 +394,11 @@ def build(job):
         classify_media_semantics,
         compute_scene_groups,
         ensure_compatible_media,
+        infer_body_chapter_label,
         infer_sentence_scene_types,
+        is_off_domain_chapter_label,
         is_specific_place_label,
+        normalize_chapter_label,
         safe_context_label,
     )
     sem_by_path = {}
@@ -569,29 +572,28 @@ def build(job):
             chapters[-1][1] += du
         else:
             chapters.append([st, du, lb])
+    total_sentences = len(plan['sentences'])
     for i,s in enumerate(plan['sentences']):
         st,du,lb=boundaries[i],boundaries[i+1]-boundaries[i],str(s.get('label') or '').strip()
-        if not lb:continue
         if not guard_labels:
+            if not lb:
+                continue
+            if is_off_domain_chapter_label(lb):
+                lb = infer_body_chapter_label(s.get('text', ''), lb)
             if chapters and chapters[-1][2]==lb:chapters[-1][1]+=du
             else:chapters.append([st,du,lb])
             continue
-        spans = sentence_shot_spans.get(i) or []
-        has_direct = any(mk == 'direct' and not is_fb for _, _, mk, is_fb in spans)
-        has_explicit_match = any(mk is not None for _, _, mk, _ in spans)
-        if is_specific_place_label(lb):
-            if has_explicit_match and not has_direct:
-                # No direct footage supports this specific place label; downgrade to a safe non-spatial topic label.
-                _push_chapter(st, du, safe_context_label(lb, s.get('text', '')))
-            elif any(is_fb or (mk == 'context') for _, _, mk, is_fb in spans) and has_direct:
-                # Only show specific place label on direct-matched spans; suppress on fallback/context B-roll.
-                for sp_st, sp_du, mk, is_fb in spans:
-                    if not is_fb and mk == 'direct':
-                        _push_chapter(sp_st, sp_du, lb)
-            else:
-                _push_chapter(st, du, lb)
-        else:
-            _push_chapter(st, du, lb)
+        kind = str(s.get('kind') or ('hook' if i == 0 else 'fact')).strip().lower()
+        normalized_lb = normalize_chapter_label(
+            lb,
+            kind=kind,
+            index=i,
+            total=total_sentences,
+            sentence_text=s.get('text', ''),
+        )
+        if not normalized_lb:
+            continue
+        _push_chapter(st, du, normalized_lb)
     timeline={'duration':total,'voiceStart':offset,'voiceDuration':duration,'audio':'assets/voice/narration-master.wav','audioSha256':sha(voice_dir/'narration-master.wav'),'rawAudio':'assets/voice/narration.mp3','rawAudioSha256':sha(raw),'constantGainDB':gain,'speaker':cfg['voice']['speaker'],'speechRate':cfg['voice']['speech_rate'],'outroStart':total,'outroDuration':0,'holdLastCaption':True,'chapters':chapters}
     write(job/'natural-timeline.json',timeline)
     if cfg['music'].get('enabled') and cfg['music'].get('resource'):

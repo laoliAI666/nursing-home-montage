@@ -491,32 +491,145 @@ _SPECIFIC_PLACE_LABEL_RE = re.compile(
     r"大厅|大堂|前厅|走廊|浴室|卫生间|洗手间"
 )
 
+CHAPTER_HOOK_LABEL = "实地探访"
+CHAPTER_CTA_LABEL = ""
+CHAPTER_BODY_WHITELIST: tuple[str, ...] = (
+    "院区概览",
+    "交通区位",
+    "医养配套",
+    "照护服务",
+    "居住环境",
+    "膳食服务",
+    "院内生活",
+)
+CHAPTER_BODY_FALLBACK = "院区介绍"
+CHAPTER_BODY_ALLOWED = frozenset((*CHAPTER_BODY_WHITELIST, CHAPTER_BODY_FALLBACK))
+
+_OFF_DOMAIN_LABEL_RE = re.compile(
+    r"入学|升学|开学|招生|学费|校区|校园|教务|班级|年级|学生|小学|中学|高中|大学|幼儿园|学校|考学|补习|培训班"
+)
+
+_BODY_CHAPTER_TOPIC_RULES: tuple[tuple[str, re.Pattern], ...] = (
+    (
+        "交通区位",
+        re.compile(
+            r"地址|坐落|位于|位置|区位|交通|地铁|轻轨|公交|车站|出口|步行|车程|开车|自驾|探望方便|探视方便|紧邻|毗邻|附近|周边|路线"
+        ),
+    ),
+    (
+        "医养配套",
+        re.compile(
+            r"医疗|医养|医务室|医院|康复|理疗|诊室|科室|医保|定点|护理院|护士站|护理站|慢病|体检|急救|绿通|绿色通道|中医|用药|服药|医生|医师|巡诊|临终关怀|安宁疗护"
+        ),
+    ),
+    (
+        "照护服务",
+        re.compile(
+            r"照护|护理|失能|半失能|自理|失智|认知|介护|日托|短托|长托|长期托管|全周期|24小时|一对一|陪护|评估|分级|生活照料|护理团队|护工|专业团队|托管"
+        ),
+    ),
+    (
+        "居住环境",
+        re.compile(
+            r"居住|居室|房间|房型|卧室|单间|单人间|标间|双人间|多人间|夫妻间|套房|样板间|适老|适老化|无障碍|扶手|呼叫器|采光|通风|空调|新风|床位|装修|环境清新|居住空间"
+        ),
+    ),
+    (
+        "膳食服务",
+        re.compile(
+            r"膳食|餐饮|餐厅|食堂|厨房|营养餐|营养师|三餐|早中晚|点心|加餐|菜品|软食|流食|低糖|低盐|饮食|用餐|就餐|饭菜|配餐"
+        ),
+    ),
+    (
+        "院内生活",
+        re.compile(
+            r"活动|社工|文娱|娱乐|书画|棋牌|影音|电影|阅览|图书|钢琴|唱歌|合唱|手工|健身|广场|庭院|空中花园|花园|步道|散步|社交|精神需求|老有所乐|老有所学|兴趣课|生日会|节日|党员活动|多功能厅|茶吧|休闲"
+        ),
+    ),
+    (
+        "院区概览",
+        re.compile(
+            r"五星|四星|星级|始建|开业|占地|建筑面积|规模|简介|品牌|连锁|认证|ISO|理念|运营|定位|综合|养老机构|养老家园|老年公寓|福利中心|总床位|概况|概览"
+        ),
+    ),
+)
+
 
 def is_specific_place_label(label: str) -> bool:
     text = str(label or "").strip()
     return bool(text and _SPECIFIC_PLACE_LABEL_RE.search(text))
 
 
-def safe_context_label(label: str, sentence_text: str = "") -> str:
-    """Downgrade a specific physical-place chapter label to a non-spatial topic label (or empty)
-    when a sentence has no direct visual match."""
+def is_off_domain_chapter_label(label: str) -> bool:
     text = str(label or "").strip()
-    if not text or not is_specific_place_label(text):
+    return bool(text and _OFF_DOMAIN_LABEL_RE.search(text))
+
+
+def _score_body_topic(text: str) -> tuple[str | None, int]:
+    src = str(text or "").strip()
+    if not src:
+        return None, 0
+    best_label: str | None = None
+    best_score = 0
+    for topic_label, pat in _BODY_CHAPTER_TOPIC_RULES:
+        hits = {m.group(0) for m in pat.finditer(src)}
+        score = len(hits)
+        if score > best_score:
+            best_score = score
+            best_label = topic_label
+    return best_label, best_score
+
+
+def infer_body_chapter_label(sentence_text: str, raw_label: str = "") -> str:
+    """Resolve a body-section chapter label strictly into CHAPTER_BODY_WHITELIST or CHAPTER_BODY_FALLBACK.
+
+    1. Keep ``raw_label`` directly if it is already in ``CHAPTER_BODY_WHITELIST``.
+    2. Otherwise deterministically classify ``sentence_text`` into one of the 7 whitelist topics.
+    3. If ``sentence_text`` gives no keyword hit and ``raw_label`` is not off-domain, try mapping ``raw_label``.
+    4. Always fall back to ``CHAPTER_BODY_FALLBACK`` ("院区介绍") so labels are never empty or hallucinated.
+    """
+    cleaned = re.sub(r"[\r\n\s]+", "", str(raw_label or ""))
+    if cleaned in CHAPTER_BODY_WHITELIST:
+        return cleaned
+    topic, score = _score_body_topic(sentence_text)
+    if topic and score > 0:
+        return topic
+    if cleaned and not is_off_domain_chapter_label(cleaned):
+        raw_topic, raw_score = _score_body_topic(cleaned)
+        if raw_topic and raw_score > 0:
+            return raw_topic
+    return CHAPTER_BODY_FALLBACK
+
+
+def normalize_chapter_label(
+    label: str,
+    *,
+    kind: str = "fact",
+    index: int = 1,
+    total: int = 3,
+    sentence_text: str = "",
+) -> str:
+    """Enforce Scheme-B chapter badge policy:
+    - Opening hook (kind=='hook' or index==0): fixed '实地探访'
+    - Closing CTA (kind=='cta'): hidden ''
+    - Body sentences: strictly from the 7-item whitelist with deterministic fallback '院区介绍'
+    """
+    k = str(kind or "").strip().lower()
+    if k == "cta":
+        return CHAPTER_CTA_LABEL
+    if k == "hook" or index == 0:
+        return CHAPTER_HOOK_LABEL
+    return infer_body_chapter_label(sentence_text, label)
+
+
+def safe_context_label(label: str, sentence_text: str = "") -> str:
+    """Downgrade a specific physical-place or invalid chapter label to a safe whitelist topic label."""
+    text = str(label or "").strip()
+    if not text:
+        return CHAPTER_BODY_FALLBACK
+    if text in CHAPTER_BODY_ALLOWED and not is_specific_place_label(text):
         return text
-    combined = f"{text} {sentence_text or ''}"
-    if re.search(r"医|康|理疗|护|诊|药|失智|认知", combined):
-        return "医养配套"
-    if re.search(r"餐|食|膳|饭|营养", combined):
-        return "膳食服务"
-    if re.search(r"交|地铁|公交|车程|地址|位置|区位", combined):
-        return "交通区位"
-    if re.search(r"费|价|钱|月|元|床位", combined):
-        return "入住说明"
-    if re.search(r"活动|书画|棋牌|影音|娱乐|社交|课程|广场|花园|庭院|户外", combined):
-        return "院内生活"
-    if re.search(r"居室|房间|卧室|单人间|双人间|套房|适老", combined):
-        return "居住配套"
-    return "院区实景"
+    return infer_body_chapter_label(sentence_text, text)
 
 
 _COVERAGE_BUCKETS: tuple[tuple[str, str, re.Pattern], ...] = (

@@ -1206,10 +1206,14 @@ class Production:
         inv_files = self.read(self.job / 'inventory.json', {}).get('files') or []
         media_rev = self.read(self.job / 'independent-media-review.json', {})
         from media_normalize import (
+            CHAPTER_BODY_ALLOWED,
+            CHAPTER_HOOK_LABEL,
             classify_media_semantics,
             compute_scene_groups,
             infer_sentence_scene_types,
+            is_off_domain_chapter_label,
             is_specific_place_label,
+            normalize_chapter_label,
             safe_context_label,
         )
 
@@ -1235,7 +1239,15 @@ class Production:
         )
         if has_label_issue and not affected_indices:
             for idx, sent in enumerate(sentences):
-                if is_specific_place_label(sent.get('label', '')):
+                cur_lb = str(sent.get('label') or '').strip()
+                kind = str(sent.get('kind') or ('hook' if idx == 0 else 'fact')).strip().lower()
+                if (
+                    is_specific_place_label(cur_lb)
+                    or is_off_domain_chapter_label(cur_lb)
+                    or (kind == 'cta' and cur_lb)
+                    or (kind == 'hook' and cur_lb != CHAPTER_HOOK_LABEL)
+                    or (kind == 'fact' and cur_lb not in CHAPTER_BODY_ALLOWED)
+                ):
                     affected_indices.add(idx)
         if not affected_indices:
             return False
@@ -1284,8 +1296,15 @@ class Production:
                 continue
             sent = sentences[idx]
             cur_label = str(sent.get('label') or '').strip()
-            if has_label_issue and is_specific_place_label(cur_label):
-                new_label = safe_context_label(cur_label, sent.get('text', ''))
+            if has_label_issue:
+                sent_kind = str(sent.get('kind') or ('hook' if idx == 0 else 'fact')).strip().lower()
+                new_label = normalize_chapter_label(
+                    cur_label,
+                    kind=sent_kind,
+                    index=idx,
+                    total=len(sentences),
+                    sentence_text=sent.get('text', ''),
+                )
                 if new_label != cur_label:
                     sent['label'] = new_label
                     changed = True
