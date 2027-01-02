@@ -271,7 +271,9 @@ renderCreate=function(){
         delete createDraft.videoPreferences;
         delete createDraft.videoPreferenceMap;
         Object.assign(createDraft, values);
-        await api('/api/draft', values);
+        if (values.institutionId) createDraft.titleInstitutionId = values.institutionId;
+        else delete createDraft.titleInstitutionId;
+        await api('/api/draft', {...values, titleInstitutionId: values.institutionId || ''});
         await refresh(false);
         const setup = creationSetup(people);
         if (setup) {
@@ -281,6 +283,9 @@ renderCreate=function(){
         if (!people.length) throw new Error('请选择至少一位出镜数字人');
         if (!f.reportValidity()) return;
         const task = await api('/api/tasks', {...values, start:true});
+        delete createDraft.title;
+        delete createDraft.titleInstitutionId;
+        await api('/api/draft', createDraft).catch(() => {});
         await refresh(false);
         setRoute('task/' + task.id);
       } catch (error) {

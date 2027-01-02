@@ -1422,7 +1422,7 @@ class App:
             raise ValueError("素材中至少需要一段实拍视频")
         if not source["counts"]["text"] and not v.get("facts", "").strip():
             raise ValueError("请填写机构事实介绍，或在素材中加入 TXT、Word、PDF 介绍")
-        title = str(v.get("title", "")).strip()[:100] or ((snapshot["institutionName"] + " · 探访视频") if snapshot else Path(source["folder"]).name)
+        title = str(v.get("title", "")).strip()[:100] or (snapshot["institutionName"] if snapshot else Path(source["folder"]).name)
         from workspace import workspace_path
         workspace = workspace_path(self.project, str(self.workspace()))
         job = workspace / ("批次_" + ident)
@@ -2749,7 +2749,7 @@ class Handler(BaseHTTPRequestHandler):
             # Per-user draft
             if url.path == "/api/draft":
                 self.require_perm(actor, "tasks.create")
-                allowed = {"institutionId", "requirements", "title", "person", "people", "count", "music", "facts", "videoPreferences", "videoPreferenceMap", "musicTrackId", "targetDurationSeconds", "textStyleId", "textStyleOverride"}
+                allowed = {"institutionId", "requirements", "title", "titleInstitutionId", "person", "people", "count", "music", "facts", "videoPreferences", "videoPreferenceMap", "musicTrackId", "targetDurationSeconds", "textStyleId", "textStyleOverride"}
                 self.app.auth.save_draft(actor.user_id, {k: v[k] for k in allowed if k in v})
                 return self.reply(200, {"saved": True})
 
