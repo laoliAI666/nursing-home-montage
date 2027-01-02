@@ -258,12 +258,74 @@
     dlg.showModal();
   }
 
+  function toggleBatchPerson(pid) {
+    if (!pid) return;
+    if (pgState.batchSelected.has(pid)) pgState.batchSelected.delete(pid);
+    else pgState.batchSelected.add(pid);
+    paintPeopleGroupToolbar();
+    applyPeopleGridFilterAndBadges();
+  }
+
+  function exitBatchMode() {
+    pgState.batchMode = false;
+    pgState.batchSelected.clear();
+    main.classList.remove('pg-batch-active');
+    // Restore card checkboxes back to unchecked (acceptance.js delete state is untouched & clean)
+    main.querySelectorAll('.people-grid .person-card .manage-selection input[type="checkbox"]').forEach(cb => {
+      cb.checked = false;
+    });
+    main.querySelectorAll('.people-grid .pg-fallback-bar').forEach(el => el.remove());
+  }
+
+  function ensureGridBatchDelegation(grid) {
+    if (!grid || grid.dataset.pgBatchBound === '1') return;
+    grid.dataset.pgBatchBound = '1';
+    // Capture click inside .people-grid while in batchMode so BOTH clicking the existing
+    // top-left "选择" checkbox AND clicking anywhere on the card drive ONE unified selection state.
+    grid.addEventListener('click', e => {
+      if (!pgState.batchMode) return;
+      const card = e.target.closest('.person-card');
+      if (!card || card.hidden) return;
+      const pid = card.dataset.personId || card.querySelector('[data-action="edit-person"]')?.dataset?.id || '';
+      if (!pid) return;
+      e.stopImmediatePropagation();
+      if (e.target.matches('input[type="checkbox"]')) {
+        // Browser already toggled e.target.checked before dispatching click; do NOT call preventDefault()
+        // or the browser will roll back e.target.checked after dispatch finishes.
+        if (e.target.checked) pgState.batchSelected.add(pid);
+        else pgState.batchSelected.delete(pid);
+        paintPeopleGroupToolbar();
+        applyPeopleGridFilterAndBadges();
+        return;
+      }
+      e.preventDefault();
+      toggleBatchPerson(pid);
+    }, true);
+    grid.addEventListener('change', e => {
+      if (!pgState.batchMode) return;
+      const card = e.target.closest('.person-card');
+      if (!card) return;
+      const pid = card.dataset.personId || card.querySelector('[data-action="edit-person"]')?.dataset?.id || '';
+      if (!pid) return;
+      e.stopImmediatePropagation();
+      if (e.target.matches('input[type="checkbox"]')) {
+        e.target.checked = pgState.batchSelected.has(pid);
+      }
+    }, true);
+  }
+
   function applyPeopleGridFilterAndBadges() {
     const grid = main.querySelector('.people-grid');
     if (!grid) return;
+    ensureGridBatchDelegation(grid);
+
     const people = state?.config?.people || [];
     const byId = new Map(people.map(p => [p.id, p]));
     const groups = personGroupsList();
+    if (!groups.length && pgState.batchMode) {
+      exitBatchMode();
+    }
+    main.classList.toggle('pg-batch-active', pgState.batchMode);
     if (pgState.activeFilter !== 'all' && pgState.activeFilter !== 'ungrouped' && !personGroupById(pgState.activeFilter)) {
       pgState.activeFilter = 'all';
     }
@@ -304,32 +366,28 @@
           : '<span class="pg-tag is-muted">未分组</span>';
       }
 
-      // Batch selection overlay
-      let checkEl = card.querySelector('.pg-card-check');
+      // Unified single-checkbox selection in batchMode: reuse existing .manage-item-bar checkbox
       const checked = pgState.batchSelected.has(pid);
       card.classList.toggle('pg-selectable', pgState.batchMode);
       card.classList.toggle('pg-batch-checked', pgState.batchMode && checked);
+      const existingCb = card.querySelector('.manage-item-bar .manage-selection input[type="checkbox"]');
+      let fallbackBar = card.querySelector('.pg-fallback-bar');
       if (pgState.batchMode) {
-        if (!checkEl) {
-          checkEl = document.createElement('span');
-          checkEl.className = 'pg-card-check';
-          checkEl.innerHTML = `<input type="checkbox" aria-label="勾选${E(person.name)}">`;
-          card.prepend(checkEl);
+        if (existingCb) {
+          if (fallbackBar) fallbackBar.remove();
+          existingCb.checked = checked;
+        } else {
+          if (!fallbackBar) {
+            fallbackBar = document.createElement('div');
+            fallbackBar.className = 'pg-fallback-bar';
+            fallbackBar.innerHTML = `<label class="manage-selection"><input type="checkbox" aria-label="选择${E(person.name)}"><span>选择</span></label>`;
+            card.prepend(fallbackBar);
+          }
+          const fcb = fallbackBar.querySelector('input[type="checkbox"]');
+          if (fcb) fcb.checked = checked;
         }
-        const cb = checkEl.querySelector('input');
-        if (cb) cb.checked = checked;
-        card.onclick = e => {
-          if (!pgState.batchMode) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (pgState.batchSelected.has(pid)) pgState.batchSelected.delete(pid);
-          else pgState.batchSelected.add(pid);
-          paintPeopleGroupToolbar();
-          applyPeopleGridFilterAndBadges();
-        };
-      } else {
-        if (checkEl) checkEl.remove();
-        card.onclick = null;
+      } else if (fallbackBar) {
+        fallbackBar.remove();
       }
     });
 
@@ -365,7 +423,11 @@
     }
 
     const groups = personGroupsList();
+    const hasGroups = groups.length > 0;
     const people = state?.config?.people || [];
+    if (!hasGroups && pgState.batchMode) {
+      exitBatchMode();
+    }
     if (pgState.activeFilter !== 'all' && pgState.activeFilter !== 'ungrouped' && !personGroupById(pgState.activeFilter)) {
       pgState.activeFilter = 'all';
     }
@@ -382,11 +444,14 @@
       { id: 'ungrouped', name: '未分组', count: ungroupedPeopleList().length },
     ];
 
+    const prevTarget = bar.querySelector('#pg-batch-target')?.value || '';
     const preferredTarget = isCustom
       ? pgState.activeFilter
-      : (pgState.lastCreatedGroupId && personGroupById(pgState.lastCreatedGroupId)
-        ? pgState.lastCreatedGroupId
-        : (groups[0]?.id || ''));
+      : (prevTarget && personGroupById(prevTarget)
+        ? prevTarget
+        : (pgState.lastCreatedGroupId && personGroupById(pgState.lastCreatedGroupId)
+          ? pgState.lastCreatedGroupId
+          : (groups[0]?.id || '')));
 
     bar.innerHTML = `
       <div class="pg-toolbar-top">
@@ -399,7 +464,7 @@
             <input id="pg-people-search" class="pg-search-input" type="text" placeholder="搜索数字人" value="${E(pgState.query)}">
             <button type="button" class="pg-search-clear" id="pg-people-search-clear" ${pgState.query ? '' : 'hidden'} aria-label="清空搜索">✕</button>
           </div>
-          <button type="button" class="pg-btn ${pgState.batchMode ? 'is-active' : ''}" id="pg-toggle-batch">${pgState.batchMode ? '退出批量' : '批量分组'}</button>
+          <button type="button" class="pg-btn ${pgState.batchMode ? 'is-active' : ''}" id="pg-toggle-batch" ${hasGroups ? '' : 'disabled title="请先新建分组"'}>${pgState.batchMode ? '退出批量' : '批量分组'}</button>
           <button type="button" class="pg-btn is-primary" id="pg-open-create">+ 新建分组</button>
         </div>
       </div>
@@ -418,16 +483,23 @@
           <button type="button" class="pg-batch-link" id="pg-batch-all">全选当前</button>
           <button type="button" class="pg-batch-link" id="pg-batch-none">清空</button>
         </div>
+        <span class="pg-batch-divider" aria-hidden="true"></span>
         <div class="pg-batch-right">
-          <select class="pg-batch-select" id="pg-batch-target" aria-label="目标分组">
-            ${groups.length ? groups.map(g => `<option value="${E(g.id)}" ${g.id === preferredTarget ? 'selected' : ''}>${E(g.name)}</option>`).join('') : '<option value="">请先新建分组</option>'}
-          </select>
-          <button type="button" class="pg-btn is-sm is-primary" id="pg-batch-add" ${groups.length ? '' : 'disabled'}>加入分组</button>
-          <button type="button" class="pg-btn is-sm is-danger" id="pg-batch-remove" ${activeGroup ? '' : 'hidden'}>移出当前组</button>
+          <span class="pg-batch-select-label">目标分组</span>
+          <div class="pg-batch-select-wrap">
+            <select class="pg-batch-select" id="pg-batch-target" data-compact data-search="false" aria-label="目标分组">
+              ${groups.map(g => `<option value="${E(g.id)}" ${g.id === preferredTarget ? 'selected' : ''}>${E(g.name)}</option>`).join('')}
+            </select>
+          </div>
+          <button type="button" class="pg-btn is-sm is-primary" id="pg-batch-add" ${pgState.batchSelected.size ? '' : 'disabled'}>加入分组</button>
+          <button type="button" class="pg-btn is-sm is-danger" id="pg-batch-remove" ${activeGroup ? '' : 'hidden'} ${pgState.batchSelected.size ? '' : 'disabled'}>移出当前组</button>
           <button type="button" class="pg-btn is-sm" id="pg-batch-done">完成</button>
         </div>
       </div>
     `;
+    if (pgState.batchMode && typeof refreshControls === 'function') {
+      refreshControls();
+    }
 
     // Bind filter pills
     bar.querySelectorAll('[data-pg-filter]').forEach(btn => {
@@ -474,8 +546,14 @@
     const toggleBatchBtn = bar.querySelector('#pg-toggle-batch');
     if (toggleBatchBtn) {
       toggleBatchBtn.onclick = () => {
-        pgState.batchMode = !pgState.batchMode;
-        if (!pgState.batchMode) pgState.batchSelected.clear();
+        if (!personGroupsList().length) return;
+        if (pgState.batchMode) {
+          exitBatchMode();
+        } else {
+          pgState.batchMode = true;
+          pgState.batchSelected.clear();
+          main.classList.add('pg-batch-active');
+        }
         paintPeopleGroupToolbar();
         applyPeopleGridFilterAndBadges();
       };
@@ -483,8 +561,7 @@
     const batchDoneBtn = bar.querySelector('#pg-batch-done');
     if (batchDoneBtn) {
       batchDoneBtn.onclick = () => {
-        pgState.batchMode = false;
-        pgState.batchSelected.clear();
+        exitBatchMode();
         paintPeopleGroupToolbar();
         applyPeopleGridFilterAndBadges();
       };
@@ -546,6 +623,13 @@
     }
   }
 
+  window.addEventListener('hashchange', () => {
+    const nextRoute = (location.hash.slice(1) || 'library').split('/')[0];
+    if (nextRoute !== 'people' && (pgState.batchMode || main.classList.contains('pg-batch-active'))) {
+      exitBatchMode();
+    }
+  });
+
   // Wrap renderPeople to attach group toolbar & card badges cleanly without cluttering app.js
   if (typeof renderPeople === 'function') {
     const baseRenderPeople = renderPeople;
@@ -556,6 +640,10 @@
       if (headSub) headSub.hidden = true;
       paintPeopleGroupToolbar();
       applyPeopleGridFilterAndBadges();
+      // Sync once more after acceptance.js enhanceManagement() injects .manage-item-bar
+      requestAnimationFrame(() => {
+        if (route === 'people') applyPeopleGridFilterAndBadges();
+      });
     };
   }
 

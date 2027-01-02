@@ -189,16 +189,18 @@
   gap: 8px;
 }
 
-/* Batch Assignment Bar */
+/* Batch Assignment Bar - compact single-row, fit-content, zero wasted gap */
 .pg-batch-bar {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
+  justify-content: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  gap: 10px 12px;
+  padding: 9px 14px;
   border-radius: 10px;
-  border: 1px solid var(--accent);
+  border: 1px solid #b9ccb0;
   background: var(--soft);
 }
 .pg-batch-left,
@@ -209,6 +211,15 @@
   gap: 10px;
   font-size: 12px;
 }
+.pg-batch-divider {
+  width: 1px;
+  height: 18px;
+  background: #c7d4c1;
+  flex-shrink: 0;
+}
+.pg-batch-count {
+  white-space: nowrap;
+}
 .pg-batch-count strong {
   color: var(--pine);
   font-variant-numeric: tabular-nums;
@@ -218,12 +229,40 @@
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 3px;
+  white-space: nowrap;
   cursor: pointer;
+}
+.pg-batch-select-label {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pg-batch-select-wrap {
+  width: 168px;
+  flex: 0 0 168px;
+}
+.pg-batch-select-wrap .field-select {
+  width: 100%;
+  font-size: 12px;
+}
+.pg-batch-select-wrap .select-trigger {
+  min-height: 32px;
+  height: 32px;
+  padding: 4px 10px;
+  gap: 8px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.pg-batch-select-wrap .select-value {
+  line-height: 1.4;
+}
+.pg-batch-select-wrap .select-trigger > svg {
+  width: 14px;
+  height: 14px;
 }
 .pg-batch-select {
   height: 32px;
-  min-width: 148px;
-  max-width: 220px;
+  width: 100%;
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -232,41 +271,49 @@
   font-size: 12px;
 }
 
+/* Batch Mode Clean Integration with Existing Card Selection Bar */
+main.pg-batch-active .management-toolbar {
+  display: none !important;
+}
+main.pg-batch-active .people-grid .manage-delete {
+  display: none !important;
+}
+main.pg-batch-active .people-grid .person-card [data-action="edit-person"] {
+  pointer-events: none;
+  opacity: 0.55;
+}
+
 /* Card Group Badges & Batch Selection State */
 .person-card {
   position: relative;
 }
 .person-card.pg-selectable {
   cursor: pointer;
-  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+  transition: border-color .15s ease, box-shadow .15s ease;
 }
 .person-card.pg-selectable:hover {
   border-color: var(--accent);
 }
 .person-card.pg-batch-checked {
   border-color: var(--pine);
-  box-shadow: 0 0 0 2px rgba(22, 61, 55, 0.18);
+  box-shadow: 0 0 0 2px rgba(22, 61, 55, 0.22);
 }
-.pg-card-check {
-  position: absolute;
-  top: 12px;
-  left: 12px;
-  z-index: 4;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.95);
-  border: 1.5px solid var(--pine);
+.person-card.pg-batch-checked .manage-item-bar {
+  background: #edf4e7;
+}
+.pg-fallback-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.pg-fallback-bar label {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
-}
-.pg-card-check input {
-  width: 15px;
-  height: 15px;
-  margin: 0;
-  accent-color: var(--pine);
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
   cursor: pointer;
 }
 
