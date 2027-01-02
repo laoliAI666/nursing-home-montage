@@ -65,7 +65,12 @@ def shot_audit(job):
         usage.setdefault(shot['asset'],[]).append(shot)
     adjacent_overlaps=[o for o in overlaps if o.get('adjacent')]
     short_shots=[{'id':s['id'],'duration':round(s['duration'],3)} for s in shots if s['duration']<1.0]
+    assets=[s['asset'] for s in shots]
+    ping_pong=sum(1 for i in range(len(assets)-3) if assets[i]==assets[i+2] and assets[i+1]==assets[i+3] and assets[i]!=assets[i+1])
     result={'sourceUsageSeconds':{k:round(sum(s['duration'] for s in v),3) for k,v in usage.items()},
+            'totalShots':len(shots),'uniqueAssets':len(usage),
+            'maxAssetRepeats':max((len(v) for v in usage.values()),default=0),
+            'pingPongTransitions':ping_pong,
             'overlaps':overlaps,'adjacentOverlaps':adjacent_overlaps,'adjacentSameAsset':adjacent_same,
             'shortShots':short_shots,'requiresVisualReview':True}
     write(job/'shot-audit.json',result);return result

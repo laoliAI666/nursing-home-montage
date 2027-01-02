@@ -1089,7 +1089,8 @@ class Production:
                 plan, angles = self.editor.plan(task, index, context, facts, [], '', evidence=evidence, spoken=spoken,
                                                 opening_hook=bound_opening,
                                                 opening_subtitle=opening_subtitle,
-                                                prebaked_opening=opening_prebaked)
+                                                prebaked_opening=opening_prebaked,
+                                                allow_shot_fallback=True)
 
                 def review_best_effort(job):
                     self.invoke('validate-plan', job=job)

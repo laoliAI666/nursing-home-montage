@@ -329,7 +329,7 @@ _STOP_DESC_WORDS = frozenset({
     "门前", "实景", "机构", "养老", "公寓", "老年", "仅作", "同机构",
 })
 
-_SIGNAGE_EXTERIOR_RE = re.compile(r"大门|门头|门牌|招牌|金属字|石材墙面|院墙|园区入口")
+_SIGNAGE_EXTERIOR_RE = re.compile(r"大门|门头|门牌|招牌|金属字|石材墙面|院墙|园区入口|入口|门禁")
 
 
 def infer_sentence_scene_types(text: str) -> tuple[str, ...]:

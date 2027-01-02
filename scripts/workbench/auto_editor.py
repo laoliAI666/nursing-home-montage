@@ -550,23 +550,171 @@ class Editor:
         insertion = len(sentences) - (sentences[-1].get('kind') == 'cta')
         sentences[insertion:insertion] = additions
 
+    _SHOT_REF_KEYS = ('path', 'source', 'mediaId', 'media_id', 'asset', 'id', 'clip')
+    _MEDIA_ID_EXACT_RE = re.compile(r'^[\[\(\s]*(?:mediaById\.)?[mM]0*([1-9]\d*)[\]\)\s]*$')
+    _MEDIA_ID_PREFIX_RE = re.compile(r'^[mM]0*([1-9]\d*)(?:\s*[-:：/（(].*)?$')
+
+    @classmethod
+    def resolve_media_ref(cls, raw, media_by_id=None, valid_paths=None):
+        """Normalize a model-emitted media reference (M-id, prefixed M-id, path, or unique basename)."""
+        if not isinstance(raw, str):
+            return None
+        text = raw.strip()
+        if not text:
+            return None
+        media_map = media_by_id or {}
+        if text in media_map:
+            return media_map[text]['path']
+        valid = valid_paths if valid_paths is not None else {row['path'] for row in media_map.values()}
+        if text in valid:
+            return text
+        if valid:
+            name = text.replace('\\', '/').rsplit('/', 1)[-1]
+            matches = [p for p in valid if p.rsplit('/', 1)[-1] == name]
+            if len(matches) == 1:
+                return matches[0]
+        if media_map:
+            m = cls._MEDIA_ID_EXACT_RE.match(text) or cls._MEDIA_ID_PREFIX_RE.match(text)
+            if m:
+                key = f'M{int(m.group(1))}'
+                if key in media_map:
+                    return media_map[key]['path']
+        return None
+
+    @classmethod
+    def normalize_sentence_shots(cls, shots, media_by_id=None, valid_paths=None):
+        """Coerce minor model formatting drift in shot lists while reporting (normalized_shots, total, invalid)."""
+        if not isinstance(shots, list):
+            return [], 0, 0
+        normalized = []
+        invalid = 0
+        for item in shots:
+            if isinstance(item, str):
+                resolved = cls.resolve_media_ref(item, media_by_id, valid_paths)
+                if resolved:
+                    normalized.append({'path': resolved, 'sourceStart': 0, 'weight': 1, 'match': 'context', 'description': ''})
+                else:
+                    invalid += 1
+                    normalized.append({'path': item.strip(), 'sourceStart': 0, 'weight': 1, 'match': 'context', 'description': ''})
+                continue
+            if not isinstance(item, dict):
+                invalid += 1
+                normalized.append({})
+                continue
+            shot = dict(item)
+            resolved = None
+            for key in cls._SHOT_REF_KEYS:
+                cand = shot.get(key)
+                if isinstance(cand, str) and cand.strip():
+                    resolved = cls.resolve_media_ref(cand, media_by_id, valid_paths)
+                    if resolved:
+                        break
+            if resolved:
+                shot['path'] = resolved
+            else:
+                invalid += 1
+            normalized.append(shot)
+        return normalized, len(normalized), invalid
+
     @staticmethod
-    def repair_shots(sentence, selected, fact_media, *, moving=False, avoid_paths=()):
+    def _build_media_semantics(selected):
+        from media_normalize import classify_media_semantics, compute_scene_groups
+        sem_by_path = {}
+        group_inputs = []
+        for path, row in selected.items():
+            sem = classify_media_semantics(
+                row.get('description', ''),
+                path,
+                scene_type=row.get('sceneType'),
+                generic_safe=row.get('genericSafe') if isinstance(row.get('genericSafe'), bool) else None,
+            )
+            sem_by_path[path] = {**sem, 'lowRes': bool(row.get('lowRes'))}
+            group_inputs.append({'path': path, 'name': Path(path).name, 'description': row.get('description', ''), 'sceneType': sem['sceneType']})
+        scene_groups = compute_scene_groups(group_inputs)
+        return sem_by_path, scene_groups
+
+    @staticmethod
+    def repair_shots(
+        sentence,
+        selected,
+        fact_media,
+        *,
+        moving=False,
+        avoid_paths=(),
+        used_counts=None,
+        sem_by_path=None,
+        scene_groups=None,
+        sentence_scenes=None,
+        is_opening=False,
+    ):
+        from media_normalize import infer_sentence_scene_types
         available = {path: row for path, row in selected.items() if not moving or row['motion']}
         if not available and moving:
             videos = {path: row for path, row in selected.items() if row.get('kind') == 'video'}
             available = videos or dict(selected)
         if not available:
             raise PlanError('当前工程缺少可用实拍素材。')
+        if sem_by_path is None or scene_groups is None:
+            sem_by_path, scene_groups = Editor._build_media_semantics(selected)
+        if sentence_scenes is None:
+            sentence_scenes = infer_sentence_scene_types(sentence.get('text', ''))
+        counts = used_counts if used_counts is not None else Counter()
         avoid = set(avoid_paths)
-        preferred = [path for ident in sentence.get('factIds', []) if isinstance(ident, str)
-                     for path in fact_media.get(ident, []) if path in available]
-        entrances = [path for path, row in available.items()
-                     if any(word in row['description'] for word in ('门头', '门牌', '入口', '外立面'))]
-        ordered = list(dict.fromkeys([*preferred, *entrances, *available]))
-        fallback = next((p for p in ordered if p not in avoid), ordered[0])
+        preferred = {path for ident in sentence.get('factIds', []) if isinstance(ident, str)
+                     for path in fact_media.get(ident, []) if path in available}
+        entrances = {path for path, row in available.items()
+                     if any(word in row.get('description', '') for word in ('门头', '门牌', '入口', '外立面'))}
+        specific_room = ('浴室', '淋浴', '卫生间', '洗手间', '马桶', '洗手台', '浴椅', '扶手', '拉绳', '卧室', '床铺', '衣柜')
+        room_topics = ('居室', '卧室', '房间', '房型', '住', '卫浴', '浴室', '卫生间', '淋浴', '适老', '扶手', '床')
+        allow_specific = any(word in sentence.get('text', '') for word in room_topics)
         shots = sentence['shots'] or [{}]
         repaired = []
+        used_in_sentence = set()
+
+        def pick_replacement():
+            prev = repaired[-1]['path'] if repaired else None
+            avoid_now = avoid | ({prev} if prev else set())
+            avoid_groups = {scene_groups.get(p) for p in avoid_now if scene_groups.get(p)}
+            opening_first = is_opening and not repaired
+
+            def _rank(p):
+                row = available[p]
+                info = sem_by_path.get(p, {})
+                st = info.get('sceneType')
+                gid = scene_groups.get(p)
+                same_prev = 1 if p in avoid_now else 0
+                same_group = 1 if (gid and gid in avoid_groups) else 0
+                in_sent = 1 if p in used_in_sentence else 0
+                in_pref = 0 if p in preferred else 1
+                if sentence_scenes and st in sentence_scenes:
+                    topic_fit = 0
+                    scene_rank = sentence_scenes.index(st)
+                else:
+                    topic_fit = 1
+                    scene_rank = 10
+                opening_bonus = 0 if (opening_first and p in entrances) else 1
+                over_soft_cap = 1 if counts.get(p, 0) >= 2 else 0
+                is_spec = any(w in row.get('description', '') for w in specific_room)
+                safe_rank = 0 if (topic_fit == 0 or info.get('genericSafe') or (allow_specific and is_spec) or (not is_spec and st not in ('bathroom', 'detail'))) else 1
+                low_res = 1 if info.get('lowRes') else 0
+                return (
+                    same_prev,
+                    same_group,
+                    in_sent,
+                    in_pref,
+                    opening_bonus,
+                    over_soft_cap,
+                    topic_fit,
+                    scene_rank,
+                    safe_rank,
+                    counts.get(p, 0),
+                    low_res,
+                    0 if row.get('kind') == 'video' else 1,
+                    -float(row.get('duration', 0)),
+                )
+
+            return min(available.keys(), key=_rank)
+
         for shot in shots:
             path = shot.get('path') if isinstance(shot, dict) else None
             if isinstance(path, str):
@@ -577,10 +725,12 @@ class Editor:
                     if len(matches) == 1:
                         path = matches[0]
             if not isinstance(path, str) or path not in available:
-                chosen_path = next((p for p in ordered if p not in avoid and (not repaired or p != repaired[-1]['path'])), fallback)
+                chosen_path = pick_replacement()
                 chosen = available[chosen_path]
+                counts[chosen_path] += 1
+                used_in_sentence.add(chosen_path)
                 repaired.append({'path': chosen_path, 'sourceStart': 0, 'weight': 1, 'match': 'context',
-                                 'description': chosen['description']})
+                                 'description': '仅作同机构环境背景。' + chosen['description']})
                 continue
             source_start = shot.get('sourceStart', 0)
             try:
@@ -592,6 +742,7 @@ class Editor:
             weight = shot.get('weight', 1)
             if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
                 weight = 1
+            used_in_sentence.add(path)
             repaired.append({**shot, 'path': path, 'sourceStart': start, 'weight': weight})
         sentence['shots'] = repaired
 
@@ -749,6 +900,69 @@ class Editor:
                     sh['weight'] = 1
 
             prev_path = shots[-1]['path']
+
+        # 3. Global repetition cap & intra-sentence anti-pingpong guard.
+        total_shots = sum(len(s['shots']) for s in sentences)
+        pool_size = len(selected)
+        max_per_asset = max(3, math.ceil(total_shots / max(1, pool_size)) + 1)
+        used = Counter(sh['path'] for s in sentences for sh in s['shots'])
+        seen_so_far = Counter()
+        prev_path = None
+        for i, sentence in enumerate(sentences):
+            moving = i == 0 or sentence.get('kind') == 'cta'
+            available = {p: row for p, row in selected.items() if not moving or row['motion']}
+            if not available and moving:
+                videos = {p: row for p, row in selected.items() if row.get('kind') == 'video'}
+                available = videos or dict(selected)
+            preferred = [p for ident in sentence.get('factIds', []) if isinstance(ident, str)
+                         for p in fact_media.get(ident, []) if p in available]
+            allow_specific = any(word in sentence.get('text', '') for word in room_topics)
+            sentence_scenes = infer_sentence_scene_types(sentence.get('text', ''))
+            next_first = (sentences[i + 1]['shots'][0]['path']
+                          if i + 1 < len(sentences) and sentences[i + 1].get('shots') else None)
+            shots = sentence['shots']
+            seen_in_sent = set()
+            for j, shot in enumerate(shots):
+                cur = shot['path']
+                over_global_cap = seen_so_far[cur] >= max_per_asset
+                intra_dup = (
+                    cur in seen_in_sent
+                    and len(available) >= 4
+                    and (shot.get('match') != 'direct' or used[cur] > max_per_asset)
+                )
+                if over_global_cap or intra_dup:
+                    prev = prev_path if j == 0 else shots[j - 1]['path']
+                    after = shots[j + 1]['path'] if j + 1 < len(shots) else next_first
+                    avoid = seen_in_sent | {cur} | ({prev} if prev else set()) | ({after} if after else set())
+                    avoid_g = {group_of(prev), group_of(after)}
+                    # Only consider strictly less-used, safe/topic-fit candidates within the global cap.
+                    eligible = {
+                        p: row for p, row in available.items()
+                        if p not in avoid
+                        and used.get(p, 0) < max_per_asset
+                        and used.get(p, 0) + 1 < used.get(cur, 0) + (0 if over_global_cap else 1)
+                        and (
+                            (sentence_scenes and sem_by_path.get(p, {}).get('sceneType') in sentence_scenes)
+                            or sem_by_path.get(p, {}).get('genericSafe')
+                            or (allow_specific and is_specific_room(row))
+                            or (not is_specific_room(row) and sem_by_path.get(p, {}).get('sceneType') not in ('bathroom', 'detail'))
+                        )
+                    }
+                    alt = pick(
+                        eligible, used, avoid, preferred,
+                        allow_specific=allow_specific,
+                        avoid_groups=avoid_g,
+                        sentence_scenes=sentence_scenes,
+                    )
+                    if alt and group_of(alt) not in avoid_g:
+                        used[cur] = max(0, used[cur] - 1)
+                        used[alt] += 1
+                        shots[j] = make_shot(alt, available, preferred, shot.get('weight', 1))
+                        cur = alt
+                seen_so_far[cur] += 1
+                seen_in_sent.add(cur)
+            if shots:
+                prev_path = shots[-1]['path']
 
     def rebuild_narration(self, reference_plan, context, facts, evidence, previous, index, preference, *, dialect=None):
         dialect_note = ''
@@ -1088,7 +1302,8 @@ class Editor:
         return updated
 
     def plan(self, task, index, context, facts, previous, feedback='', *, evidence=None, candidate=None,
-             reference_plan=None, spoken=None, opening_hook=None, opening_subtitle=None, prebaked_opening=None):
+             reference_plan=None, spoken=None, opening_hook=None, opening_subtitle=None, prebaked_opening=None,
+             allow_shot_fallback=False):
         prefs = (task.get('videoPreferences') or [''] * task['count'])[index]
         person = (task.get('videoSpecs') or [{'person': task['person']}] * task['count'])[index]['person']
         revised = task.get('revisedNarration', '')
@@ -1229,9 +1444,50 @@ class Editor:
                 row.update(text=text,kind='hook' if i == 0 else 'cta' if i == len(spoken) - 1 else 'fact')
         from media_normalize import normalize_chapter_label
         total_sentences = len(sentences)
+        media_by_id = {f'M{idx + 1}': shot for idx, shot in enumerate(context.get('media', []))}
+        valid_paths = set(selected.keys())
+        total_model_shots = 0
+        invalid_model_shots = 0
+        all_invalid_sentences = []
         for i, sentence in enumerate(sentences):
             if not isinstance(sentence, dict) or not isinstance(sentence.get('text'), str) or not isinstance(sentence.get('shots'), list):
                 raise PlanError(f'第 {i + 1} 句须包含口播 text 和 shots 数组。')
+            norm_shots, s_total, s_invalid = self.normalize_sentence_shots(sentence['shots'], media_by_id, valid_paths)
+            sentence['shots'] = norm_shots
+            if s_total == 0:
+                total_model_shots += 1
+                invalid_model_shots += 1
+                all_invalid_sentences.append(i + 1)
+            else:
+                total_model_shots += s_total
+                invalid_model_shots += s_invalid
+                if s_invalid == s_total:
+                    all_invalid_sentences.append(i + 1)
+        if not allow_shot_fallback and len(selected) >= 2 and total_model_shots > 0 and (
+            invalid_model_shots == total_model_shots
+            or (total_model_shots >= 4 and invalid_model_shots * 2 >= total_model_shots)
+            or len(all_invalid_sentences) >= 2
+        ):
+            sent_label = '、'.join(str(n) for n in all_invalid_sentences[:6]) if all_invalid_sentences else '多'
+            if spoken is not None and task.get('narrationPolicy') == COMPLETE_NARRATION_POLICY:
+                raise PlanError(
+                    f'分镜素材编号大面积未命中（{invalid_model_shots}/{total_model_shots} 个无效，涉及第 {sent_label} 句）。'
+                    '请严格将 mediaById 中的 M 开头编号（如 "M1"）填入每个 shot 的 "path" 字段，不要写成 source/mediaId 或自造编号。',
+                    result,
+                )
+            raise PlanError(
+                f'分镜素材路径大面积未命中（{invalid_model_shots}/{total_model_shots} 个无效，涉及第 {sent_label} 句）。'
+                '请严格从已提供的素材清单选择真实存在的 path。',
+                result,
+            )
+        sem_by_path, scene_groups = self._build_media_semantics(selected)
+        shared_used_counts = Counter(
+            sh['path']
+            for s in sentences
+            for sh in s.get('shots', [])
+            if isinstance(sh, dict) and isinstance(sh.get('path'), str) and sh['path'] in selected
+        )
+        for i, sentence in enumerate(sentences):
             # Layout uses the measured speech and glyph geometry in the render engine.
             sentence.pop('captions', None)
             raw_label = re.sub(r'[\r\n]+', '', str(sentence.get('label') or '')).strip()
@@ -1259,8 +1515,17 @@ class Editor:
             if related:
                 sentence['factIds'] = list(dict.fromkeys([*ids, *(key for fact in ids for key in related.get(fact, []))]))
             prev_paths = (sentences[i - 1]['shots'][-1]['path'],) if i > 0 and sentences[i - 1].get('shots') else ()
-            self.repair_shots(sentence, selected, fact_media, moving=i == 0 or sentence.get('kind') == 'cta',
-                              avoid_paths=prev_paths)
+            self.repair_shots(
+                sentence,
+                selected,
+                fact_media,
+                moving=i == 0 or sentence.get('kind') == 'cta',
+                avoid_paths=prev_paths,
+                used_counts=shared_used_counts,
+                sem_by_path=sem_by_path,
+                scene_groups=scene_groups,
+                is_opening=i == 0,
+            )
         self.ensure_shot_variety_and_coverage(sentences, selected, fact_media)
         if bound_dialect:
             from voice_dialects import uses_mandarin_subtitles_for_dialect
@@ -1529,14 +1794,16 @@ class Editor:
             question(result)
             raise PlanError('请按 spokenSegments 的所有数字键逐一返回分镜对象，一条也不能缺。', result)
         plan['sentences'] = [bindings[key] for key in segments]
+        valid_paths = {row['path'] for row in media.values()}
         for sentence in plan['sentences']:
             shots = sentence.get('shots')
-            for shot in shots if isinstance(shots, list) else []:
-                if isinstance(shot, dict) and isinstance(shot.get('path'), str) and shot['path'] in media:
-                    shot['path'] = media[shot['path']]['path']
-                if isinstance(shot, dict) and shot.get('match') not in ('direct', 'context'):
-                    shot['match'] = 'context'
-                    shot['description'] = '仅作同机构环境背景。' + str(shot.get('description') or '')
+            if isinstance(shots, list):
+                norm_shots, _, _ = self.normalize_sentence_shots(shots, media, valid_paths)
+                for shot in norm_shots:
+                    if isinstance(shot, dict) and shot.get('match') not in ('direct', 'context'):
+                        shot['match'] = 'context'
+                        shot['description'] = '仅作同机构环境背景。' + str(shot.get('description') or '')
+                sentence['shots'] = norm_shots
         if media:
             self.bind_cover_media(plan, media, result)
         return result
