@@ -32,6 +32,9 @@ DEFAULT_API_BASE = "https://api.github.com"
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SUPPORTED_INTERVALS = (30, 60, 360, 1440)
+SUPPORTED_ACCELERATION_MODES = ("auto", "mirror", "direct")
+DEFAULT_MIN_SPEED_BPS = 50 * 1024
+DEFAULT_SLOW_GRACE_SECONDS = 5.0
 SUPPORTED_CONFIG_SCHEMA = 1
 MAX_BACKUPS = 3
 MAX_HISTORY = 15
@@ -50,6 +53,8 @@ DEFAULT_SETTINGS = {
     "autoCheck": True,
     "checkIntervalMinutes": 60,
     "ignoredVersion": "",
+    "downloadAcceleration": "auto",
+    "downloadMirrors": "",
 }
 
 
@@ -141,29 +146,135 @@ _GITHUB_ASSET_HOSTS = frozenset({
 
 _DEFAULT_FALLBACK_MIRRORS = (
     "https://gh-proxy.com",
-    "https://mirror.ghproxy.com",
+    "https://edgeone.gh-proxy.com",
+    "https://gh-proxy.org",
 )
 
 
-def _candidate_download_urls(url: str) -> list[str]:
-    """Return ordered download URLs:
-    - If MONTAGE_GITHUB_MIRROR is configured: configured mirrors first, then direct official URL.
-    - Otherwise for GitHub release assets: official URL first, then public acceleration fallbacks
-      (still strictly SHA256SUMS-verified before any extraction or swap).
+class _SlowDownloadError(IOError):
+    """Raised when an active download source stays below min_speed_bps and another source is available."""
+
+
+def _normalize_mirror_list(raw: Any, *, strict: bool = True) -> list[str]:
+    """Parse comma/newline-separated mirror URL prefixes and validate http(s) scheme + hostname."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        items = [str(x or "").strip() for x in raw]
+    else:
+        items = [part.strip() for part in re.split(r"[\s,]+", str(raw or "").strip()) if part.strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not item:
+            continue
+        cleaned = item.rstrip("/")
+        parsed = urllib.parse.urlsplit(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            if strict:
+                raise ValueError(f"无效的加速镜像地址「{item}」：必须以 https:// 或 http:// 开头并包含有效域名。")
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _env_mirror_list() -> list[str]:
+    raw_mirrors = str(os.environ.get("MONTAGE_GITHUB_MIRROR") or "").strip()
+    if not raw_mirrors:
+        return []
+    return _normalize_mirror_list(raw_mirrors, strict=False)
+
+
+def _download_source_label(url: str) -> str:
+    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    if not host:
+        return "GitHub"
+    if host in _GITHUB_ASSET_HOSTS:
+        return "github.com"
+    return host
+
+
+def _resolve_min_speed_bps(override: int | None = None) -> int:
+    if override is not None:
+        return max(0, int(override))
+    raw = str(os.environ.get("MONTAGE_UPDATE_MIN_SPEED_BPS") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_MIN_SPEED_BPS
+
+
+def _resolve_slow_grace_seconds(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.5, float(override))
+    raw = str(os.environ.get("MONTAGE_UPDATE_SLOW_GRACE_SEC") or "").strip()
+    if raw:
+        try:
+            return max(0.5, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_SLOW_GRACE_SECONDS
+
+
+def _candidate_download_urls(
+    url: str,
+    *,
+    custom_mirrors: list[str] | tuple[str, ...] | None = None,
+    mirror_mode: str = "auto",
+    include_default_fallbacks: bool = False,
+) -> list[str]:
+    """Return ordered download URLs for a GitHub release asset.
+
+    Modes:
+    - direct: official URL only.
+    - mirror: custom mirrors -> MONTAGE_GITHUB_MIRROR -> built-in mirrors -> official URL.
+    - auto (default):
+      * If custom mirrors or MONTAGE_GITHUB_MIRROR are configured: configured mirrors first
+        (plus built-in fallbacks when include_default_fallbacks=True), then official URL.
+      * Otherwise: official URL first (with automatic slow-speed failover), then built-in mirrors.
     """
     parsed = urllib.parse.urlsplit(url)
     if parsed.hostname not in _GITHUB_ASSET_HOSTS:
         return [url]
-    raw_mirrors = str(os.environ.get("MONTAGE_GITHUB_MIRROR") or "").strip()
-    if raw_mirrors:
-        candidates: list[str] = []
-        for item in raw_mirrors.split(","):
-            prefix = item.strip().rstrip("/")
-            if prefix:
-                candidates.append(f"{prefix}/{url}")
-        candidates.append(url)
-        return candidates
-    if str(os.environ.get("MONTAGE_DISABLE_DEFAULT_MIRRORS") or "").strip() == "1":
+    mode = str(mirror_mode or "auto").strip().lower()
+    if mode not in SUPPORTED_ACCELERATION_MODES:
+        mode = "auto"
+    if mode == "direct":
+        return [url]
+
+    disable_defaults = str(os.environ.get("MONTAGE_DISABLE_DEFAULT_MIRRORS") or "").strip() == "1"
+    custom_list = _normalize_mirror_list(custom_mirrors, strict=False) if custom_mirrors else []
+    env_list = _env_mirror_list()
+
+    def _dedup_prefixes(groups: list[list[str] | tuple[str, ...]]) -> list[str]:
+        merged: list[str] = []
+        seen_p: set[str] = set()
+        for grp in groups:
+            for p in grp:
+                p_clean = str(p or "").strip().rstrip("/")
+                if p_clean and p_clean not in seen_p:
+                    seen_p.add(p_clean)
+                    merged.append(p_clean)
+        return merged
+
+    if mode == "mirror":
+        prefixes = _dedup_prefixes([custom_list, env_list, () if disable_defaults else _DEFAULT_FALLBACK_MIRRORS])
+        return [*(f"{p}/{url}" for p in prefixes), url]
+
+    if custom_list or env_list:
+        groups: list[list[str] | tuple[str, ...]] = [custom_list, env_list]
+        if include_default_fallbacks and not disable_defaults:
+            groups.append(_DEFAULT_FALLBACK_MIRRORS)
+        prefixes = _dedup_prefixes(groups)
+        return [*(f"{p}/{url}" for p in prefixes), url]
+
+    if disable_defaults:
         return [url]
     return [url, *(f"{prefix}/{url}" for prefix in _DEFAULT_FALLBACK_MIRRORS)]
 
@@ -271,6 +382,7 @@ class WorkbenchUpdater:
         self._dirty_files: list[str] = []
         self._target_version = ""
         self._download_info: dict[str, Any] | None = None
+        self._active_download_source = ""
         self._scheduled = False
         self._scheduled_version = ""
         self._scheduled_by = ""
@@ -330,10 +442,42 @@ class WorkbenchUpdater:
             interval = 60
         if interval not in SUPPORTED_INTERVALS:
             interval = 60
+        accel = str(raw.get("downloadAcceleration") or DEFAULT_SETTINGS["downloadAcceleration"]).strip().lower()
+        if accel not in SUPPORTED_ACCELERATION_MODES:
+            accel = "auto"
+        mirrors_list = _normalize_mirror_list(raw.get("downloadMirrors") or "", strict=False)
         return {
             "autoCheck": bool(raw.get("autoCheck", True)),
             "checkIntervalMinutes": interval,
             "ignoredVersion": str(raw.get("ignoredVersion") or "").strip(),
+            "downloadAcceleration": accel,
+            "downloadMirrors": ",".join(mirrors_list),
+        }
+
+    def acceleration_info(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        cfg = settings if isinstance(settings, dict) else self.load_settings()
+        mode = str(cfg.get("downloadAcceleration") or "auto")
+        custom = _normalize_mirror_list(cfg.get("downloadMirrors") or "", strict=False)
+        env_mirrors = _env_mirror_list()
+        sample_url = f"https://github.com/{self.repo_slug()}/releases/download/v0.0.0/SHA256SUMS"
+        cands = _candidate_download_urls(
+            sample_url,
+            custom_mirrors=custom,
+            mirror_mode=mode,
+            include_default_fallbacks=True,
+        )
+        effective_sources: list[str] = []
+        for c in cands:
+            lbl = _download_source_label(c)
+            if lbl not in effective_sources:
+                effective_sources.append(lbl)
+        return {
+            "mode": mode,
+            "customMirrors": custom,
+            "envMirrors": env_mirrors,
+            "defaultMirrors": list(_DEFAULT_FALLBACK_MIRRORS),
+            "effectiveSources": effective_sources,
+            "slowFailoverThresholdKbps": int(_resolve_min_speed_bps() // 1024),
         }
 
     def save_settings(self, patch: dict[str, Any], *, actor=None, ip: str = "") -> dict[str, Any]:
@@ -356,13 +500,23 @@ class WorkbenchUpdater:
                 if ign and parse_semver(ign) is None:
                     raise ValueError("忽略版本号格式不正确。")
                 cur["ignoredVersion"] = ign
+            if "downloadAcceleration" in patch:
+                mode = str(patch.get("downloadAcceleration") or "").strip().lower()
+                if mode not in SUPPORTED_ACCELERATION_MODES:
+                    raise ValueError("下载加速模式仅支持智能加速（auto）、优先国内镜像（mirror）或仅直连（direct）。")
+                cur["downloadAcceleration"] = mode
+            if "downloadMirrors" in patch:
+                raw_m = patch.get("downloadMirrors")
+                mirrors = _normalize_mirror_list(raw_m, strict=True) if str(raw_m or "").strip() else []
+                cur["downloadMirrors"] = ",".join(mirrors)
             self.write(self.settings_path, cur)
             if actor is not None and hasattr(self.app, "auth"):
+                mode_cn = {"auto": "智能加速", "mirror": "优先国内镜像", "direct": "仅直连 GitHub"}.get(cur["downloadAcceleration"], cur["downloadAcceleration"])
                 self.app.auth.log_audit(
                     actor,
                     action="system.update_settings",
                     resource_type="system",
-                    summary=f"调整版本更新配置（自动检查：{'开启' if cur['autoCheck'] else '关闭'}，周期 {cur['checkIntervalMinutes']} 分钟）",
+                    summary=f"调整版本更新配置（自动检查：{'开启' if cur['autoCheck'] else '关闭'}，周期 {cur['checkIntervalMinutes']} 分钟，下载：{mode_cn}）",
                     detail=cur,
                     ip=ip,
                 )
@@ -940,15 +1094,43 @@ class WorkbenchUpdater:
         progress_cb=None,
         max_retries: int = 2,
         chunk_timeout: int = 15,
+        custom_mirrors: list[str] | tuple[str, ...] | None = None,
+        mirror_mode: str | None = None,
+        min_speed_bps: int | None = None,
+        slow_grace_seconds: float | None = None,
+        candidates_override: list[str] | None = None,
     ):
-        candidates = _candidate_download_urls(url)
+        if candidates_override is not None:
+            candidates = list(candidates_override)
+        else:
+            settings = self.load_settings()
+            eff_mode = mirror_mode if mirror_mode is not None else settings.get("downloadAcceleration", "auto")
+            eff_custom = custom_mirrors if custom_mirrors is not None else _normalize_mirror_list(settings.get("downloadMirrors") or "", strict=False)
+            candidates = _candidate_download_urls(
+                url,
+                custom_mirrors=eff_custom,
+                mirror_mode=eff_mode,
+                include_default_fallbacks=True,
+            )
+
+        min_speed = _resolve_min_speed_bps(min_speed_bps)
+        grace_sec = _resolve_slow_grace_seconds(slow_grace_seconds)
         token = str(os.environ.get("MONTAGE_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
         opener = _build_opener()
         last_exc: Exception | None = None
 
-        for target_url in candidates:
+        for idx, target_url in enumerate(candidates):
+            has_fallback = idx < len(candidates) - 1
             host = urllib.parse.urlsplit(target_url).hostname or ""
-            for attempt in range(1, max(1, int(max_retries)) + 1):
+            source_label = _download_source_label(target_url)
+            with self.lock:
+                self._active_download_source = source_label
+            # When another mirror/source is waiting in line, fail fast on dead connections
+            # and keep full retry allowance for the final source or resumed partial transfers.
+            eff_timeout = min(chunk_timeout, 8) if has_fallback else chunk_timeout
+            eff_retries = 1 if has_fallback else max(1, int(max_retries))
+
+            for attempt in range(1, eff_retries + 1):
                 existing = dest.stat().st_size if dest.is_file() else 0
                 if existing > max_bytes:
                     dest.unlink(missing_ok=True)
@@ -962,7 +1144,7 @@ class WorkbenchUpdater:
 
                 req = urllib.request.Request(target_url, headers=headers, method="GET")
                 try:
-                    with opener.open(req, timeout=chunk_timeout) as resp:
+                    with opener.open(req, timeout=eff_timeout) as resp:
                         status = getattr(resp, "status", None) or resp.getcode()
                         if status == 206 and existing > 0:
                             resumed = True
@@ -987,6 +1169,8 @@ class WorkbenchUpdater:
                         started_at = time.monotonic()
                         session_bytes = 0
                         last_emit = 0.0
+                        # Only enforce slow-speed failover for meaningful payloads when a backup source exists
+                        check_slow = bool(has_fallback and min_speed > 0 and (total_bytes == 0 or total_bytes >= 128 * 1024))
                         if progress_cb:
                             progress_cb(written, total_bytes, 0.0, attempt, resumed)
 
@@ -1000,12 +1184,18 @@ class WorkbenchUpdater:
                                 if written > max_bytes:
                                     raise ValueError("下载的更新包体积异常过大，已中止。")
                                 out.write(chunk)
+                                now_m = time.monotonic()
+                                elapsed = max(0.05, now_m - started_at)
+                                avg_speed = session_bytes / elapsed
                                 if progress_cb:
-                                    now_m = time.monotonic()
                                     if (now_m - last_emit) >= 0.2 or (total_bytes > 0 and written >= total_bytes):
-                                        elapsed = max(0.05, now_m - started_at)
-                                        progress_cb(written, total_bytes, session_bytes / elapsed, attempt, resumed)
+                                        progress_cb(written, total_bytes, avg_speed, attempt, resumed)
                                         last_emit = now_m
+                                if check_slow and elapsed >= grace_sec and (total_bytes == 0 or written < total_bytes):
+                                    if avg_speed < min_speed:
+                                        raise _SlowDownloadError(
+                                            f"下载源 {source_label} 速度过慢（{_format_speed(avg_speed)} < {_format_speed(min_speed)}），自动切换备用加速源"
+                                        )
 
                         if total_bytes > 0 and written < total_bytes:
                             raise IOError(f"下载连接提前中断（已接收 {written}/{total_bytes} 字节）")
@@ -1013,6 +1203,10 @@ class WorkbenchUpdater:
                             elapsed = max(0.05, time.monotonic() - started_at)
                             progress_cb(written, total_bytes or written, session_bytes / elapsed, attempt, resumed)
                         return
+                except _SlowDownloadError as exc:
+                    last_exc = exc
+                    dest.unlink(missing_ok=True)
+                    break
                 except urllib.error.HTTPError as exc:
                     if exc.code == 416 and existing > 0:
                         dest.unlink(missing_ok=True)
@@ -1023,14 +1217,14 @@ class WorkbenchUpdater:
                     if 400 <= exc.code < 500 and exc.code not in (408, 429):
                         dest.unlink(missing_ok=True)
                         break
-                    if attempt < max_retries:
+                    if attempt < eff_retries:
                         time.sleep(min(4.0, float(attempt)))
                 except ValueError:
                     dest.unlink(missing_ok=True)
                     raise
                 except Exception as exc:
                     last_exc = exc
-                    if attempt < max_retries:
+                    if attempt < eff_retries:
                         time.sleep(min(4.0, float(attempt)))
             # Switching mirror/source: discard partial file to avoid cross-origin range mismatch
             dest.unlink(missing_ok=True)
@@ -1442,17 +1636,20 @@ class WorkbenchUpdater:
                     if attempt > 1:
                         parts.append(f"断点续传第 {attempt} 次" if resumed else f"第 {attempt} 次重试")
                     with self.lock:
+                        src_host = self._active_download_source
+                        msg_parts = ([f"经 {src_host}", *parts] if src_host else parts)
                         self._progress = max(self._progress, min(40, pct)) if pkg_kind == "code" else min(40, pct)
                         self._download_info = {
                             "packageKind": pkg_kind,
                             "packageName": pkg_name,
+                            "sourceHost": src_host,
                             "downloadedBytes": written,
                             "totalBytes": eff_total,
                             "speedBps": int(round(speed_bps)),
                             "attempt": attempt,
                             "resumed": resumed,
                         }
-                        self._message = f"正在下载{kind_label} {pkg_name}（{' · '.join(parts)}）"
+                        self._message = f"正在下载{kind_label} {pkg_name}（{' · '.join(msg_parts)}）"
 
                 return _cb
 
@@ -1851,6 +2048,7 @@ class WorkbenchUpdater:
                 "hasUpdate": has_update,
                 "latest": latest,
                 "settings": settings,
+                "acceleration": self.acceleration_info(settings),
                 "checking": self._checking,
                 "upgrading": upgrading,
                 "maintenanceLocked": self._maintenance_lock,

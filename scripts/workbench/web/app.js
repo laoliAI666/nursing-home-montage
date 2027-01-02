@@ -994,7 +994,7 @@ function bindSettingsQuickNav(form) {
 
   const markDirty = e => {
     const t = e.target;
-    if (!t || t.id === 'brand-icon-upload' || t.closest('#settings-update-panel')) return;
+    if (!t || t.id === 'brand-icon-upload' || t.closest('#update-settings-panel, #settings-update-panel')) return;
     if (dirtyHint) dirtyHint.hidden = false;
   };
   form.addEventListener('input', markDirty);

@@ -591,7 +591,14 @@
   function buildSettingsPanelHtml(d) {
     const curVer = d?.currentVersion || state?.config?.version || '…';
     const hasUpdate = Boolean(d?.hasUpdate && d?.latest);
-    const settings = d?.settings || { autoCheck: true, checkIntervalMinutes: 60 };
+    const settings = d?.settings || { autoCheck: true, checkIntervalMinutes: 60, downloadAcceleration: 'auto', downloadMirrors: '' };
+    const accelMode = ['auto', 'mirror', 'direct'].includes(settings.downloadAcceleration) ? settings.downloadAcceleration : 'auto';
+    const customMirrors = String(settings.downloadMirrors || '').trim();
+    const accel = d?.acceleration || {};
+    const effectiveSources = Array.isArray(accel.effectiveSources) ? accel.effectiveSources : [];
+    const envMirrors = Array.isArray(accel.envMirrors) ? accel.envMirrors : [];
+    const slowThreshold = Number(accel.slowFailoverThresholdKbps || 50);
+    const isDirectOnly = accelMode === 'direct';
     const history = Array.isArray(d?.history) ? d.history.slice(0, 5) : [];
     const restartLabel = (d?.restartMode || UPD_STATE.summary?.restartMode) === 'systemd'
       ? 'Linux systemd 自动托管重启'
@@ -672,14 +679,42 @@
         <label for="upd-auto-check">自动检查新版本（检测到后仅温和提醒，不弹窗打断）</label>
         <input type="checkbox" class="switch" id="upd-auto-check" ${settings.autoCheck !== false ? 'checked' : ''} data-upd-setting="autoCheck">
       </div>
-      <div class="form-group" style="margin-top:14px;max-width:280px">
-        <label class="field-label" for="upd-check-interval">自动检查频率</label>
-        <select id="upd-check-interval" class="input" data-search="false" data-upd-setting="checkIntervalMinutes">
-          <option value="30" ${Number(settings.checkIntervalMinutes) === 30 ? 'selected' : ''}>每 30 分钟</option>
-          <option value="60" ${Number(settings.checkIntervalMinutes) === 60 ? 'selected' : ''}>每 1 小时（推荐）</option>
-          <option value="360" ${Number(settings.checkIntervalMinutes) === 360 ? 'selected' : ''}>每 6 小时</option>
-          <option value="1440" ${Number(settings.checkIntervalMinutes) === 1440 ? 'selected' : ''}>每天一次</option>
-        </select>
+      <div class="upd-settings-grid">
+        <div class="form-group">
+          <label class="field-label" for="upd-check-interval">自动检查频率</label>
+          <select id="upd-check-interval" class="input" data-search="false" data-upd-setting="checkIntervalMinutes">
+            <option value="30" ${Number(settings.checkIntervalMinutes) === 30 ? 'selected' : ''}>每 30 分钟</option>
+            <option value="60" ${Number(settings.checkIntervalMinutes) === 60 ? 'selected' : ''}>每 1 小时（推荐）</option>
+            <option value="360" ${Number(settings.checkIntervalMinutes) === 360 ? 'selected' : ''}>每 6 小时</option>
+            <option value="1440" ${Number(settings.checkIntervalMinutes) === 1440 ? 'selected' : ''}>每天一次</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="field-label" for="upd-download-accel">升级包下载加速策略</label>
+          <select id="upd-download-accel" class="input" data-search="false" data-upd-setting="downloadAcceleration">
+            <option value="auto" ${accelMode === 'auto' ? 'selected' : ''}>智能加速（推荐：低速低于 ${slowThreshold} KB/s 自动切源）</option>
+            <option value="mirror" ${accelMode === 'mirror' ? 'selected' : ''}>优先国内加速镜像（适合国内云服务器）</option>
+            <option value="direct" ${accelMode === 'direct' ? 'selected' : ''}>仅直连 GitHub 官方源</option>
+          </select>
+        </div>
+      </div>
+      <div class="upd-accel-box${isDirectOnly ? ' is-disabled' : ''}">
+        <div class="upd-accel-head">
+          <label class="field-label" for="upd-custom-mirrors" style="margin:0">自定义 GitHub 加速镜像（可选）</label>
+          ${envMirrors.length ? `<span class="badge">已启用服务器环境镜像（${envMirrors.length} 个）</span>` : ''}
+        </div>
+        <div class="upd-mirror-row">
+          <input type="text" id="upd-custom-mirrors" class="input" value="${E(customMirrors)}"
+            placeholder="${isDirectOnly ? '已切换为仅直连 GitHub 官方源' : '留空使用内置加速镜像，多个地址用逗号分隔，如 https://gh-proxy.com'}"
+            autocomplete="off" spellcheck="false" ${isDirectOnly ? 'disabled' : ''}>
+          <button type="button" class="secondary" data-upd-action="save-mirrors" ${isDirectOnly ? 'disabled' : ''}>保存镜像</button>
+          ${customMirrors ? `<button type="button" class="text-button" data-upd-action="clear-mirrors" ${isDirectOnly ? 'disabled' : ''}>清空默认</button>` : ''}
+        </div>
+        <p class="upd-accel-route">
+          <span>当前下载顺序：</span>
+          <strong>${E(effectiveSources.length ? effectiveSources.join(' → ') : (isDirectOnly ? 'github.com' : '自动探测'))}</strong>
+          <span>（所有镜像包均强制校验官方 SHA256SUMS，无法被篡改）</span>
+        </p>
       </div>
       ${historyHtml}
     `;
@@ -702,6 +737,7 @@
       }
     }
     panel.innerHTML = buildSettingsPanelHtml(UPD_STATE.detail);
+    if (typeof refreshControls === 'function') refreshControls();
     if (!UPD_STATE.settingsLoaded) {
       fetchFullUpdateStatus();
     }
@@ -711,7 +747,10 @@
     const form = $('#settings-form');
     if (form && route === 'settings' && location.hash !== '#settings/music' && isSuperAdmin()) {
       const panel = $('#update-settings-panel', form);
-      if (panel) panel.innerHTML = buildSettingsPanelHtml(UPD_STATE.detail);
+      if (panel) {
+        panel.innerHTML = buildSettingsPanelHtml(UPD_STATE.detail);
+        if (typeof refreshControls === 'function') refreshControls();
+      }
     }
   }
 
@@ -844,6 +883,21 @@
       });
       return;
     }
+    if (act === 'save-mirrors' || act === 'clear-mirrors') {
+      const input = $('#upd-custom-mirrors');
+      const rawVal = act === 'clear-mirrors' ? '' : String(input?.value || '').trim();
+      await busy(el, async () => {
+        try {
+          const res = await api('/api/update/settings', { downloadMirrors: rawVal });
+          if (res.status) UPD_STATE.detail = res.status;
+          renderSettingsUpdatePanelIfMounted();
+          notify(rawVal ? '自定义加速镜像已保存' : '已清空自定义镜像，恢复默认加速策略');
+        } catch (err) {
+          notify(err.message || '保存加速镜像失败', true);
+        }
+      });
+      return;
+    }
     if (act === 'start-upgrade') {
       await busy(el, async () => {
         try {
@@ -902,14 +956,23 @@
     const settingEl = e.target.closest('[data-upd-setting]');
     if (settingEl) {
       const key = settingEl.dataset.updSetting;
-      const val = settingEl.type === 'checkbox' ? Boolean(settingEl.checked) : Number(settingEl.value);
+      const val = settingEl.type === 'checkbox'
+        ? Boolean(settingEl.checked)
+        : (key === 'checkIntervalMinutes' ? Number(settingEl.value) : String(settingEl.value || '').trim());
       try {
         const res = await api('/api/update/settings', { [key]: val });
         if (res.status) UPD_STATE.detail = res.status;
         renderSettingsUpdatePanelIfMounted();
-        notify(key === 'autoCheck'
-          ? (val ? '已开启自动检查新版本' : '已关闭自动检查，仍可随时手动检查')
-          : '自动检查频率已保存');
+        const toastMap = {
+          autoCheck: val ? '已开启自动检查新版本' : '已关闭自动检查，仍可随时手动检查',
+          checkIntervalMinutes: '自动检查频率已保存',
+          downloadAcceleration: val === 'mirror'
+            ? '已切换为优先国内加速镜像'
+            : val === 'direct'
+              ? '已切换为仅直连 GitHub 官方源'
+              : '已切换为智能加速（低速自动切源）',
+        };
+        notify(toastMap[key] || '更新配置已保存');
       } catch (err) {
         notify(err.message || '保存更新配置失败', true);
       }
@@ -918,6 +981,10 @@
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && UPD_STATE.drawerOpen) closeUpdateDrawer();
+    if (e.key === 'Enter' && e.target && e.target.id === 'upd-custom-mirrors') {
+      e.preventDefault();
+      $('[data-upd-action="save-mirrors"]')?.click();
+    }
   });
 
   // Post-upgrade welcome toast after auto-reload
