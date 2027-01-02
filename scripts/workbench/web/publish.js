@@ -1499,8 +1499,13 @@ document.addEventListener('click', async e => {
         if (playerBadges && res.productStatus) {
           playerBadges.innerHTML = renderProductPublishBadges(res.productStatus, true, pk);
         }
-        if (typeof loadWorksPage === 'function' && currentRoute?.page === 'works') {
+        if (typeof loadWorksPage === 'function' && route === 'works') {
           await loadWorksPage(false);
+        } else if (route === 'works' && $('#works-content')) {
+          $('#works-content').innerHTML = worksContent();
+        } else if (route === 'task' && typeof renderTask === 'function') {
+          await refresh(false);
+          renderTask();
         } else {
           await refreshPublishAfterAction();
         }
